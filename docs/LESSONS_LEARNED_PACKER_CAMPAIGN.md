@@ -1,14 +1,17 @@
 # Lessons learned: benign packer campaign (November 2026)
 
-Living document, updated as the campaign closes. Last update: 2026-11-26 (alienyze demo nag).
+Living document, updated as the campaign closes. Last update: 2026-11-29 (all typed; EMBER started).
 
 **Scope.** These lessons come from re-typing the 105 benign packer conditions with the deterministic Ugarte classifier. They cover what went wrong, how each problem was found and fixed, and what each one means for the EMBER 2024 and malware campaigns that follow.
 
 **Status at this update**
-- 103 of 105 conditions are typed. Each Type is deterministic, measured on neutral payloads, agreed by every run, and backed by runs that end cleanly.
-- 1 is still running: yoda's Protector 1.01.2.
-- alienyze_protector 1.4 is being re-packed. Its original pool is truncated.
-- EMBER is held behind `packers_all_typed.py` until every condition passes.
+- All 105 conditions are typed. Each Type is deterministic, measured on neutral payloads, agreed by every run, and backed by runs that end cleanly. No label is inherited.
+- astral_pe's TYPE_0 is dynamic.
+- alienyze is typed by exact consensus in the VM arm.
+- Final labels are committed in 8f690d1 (`docs/PACKER_RELABEL_2026-11.md`).
+- EMBER started on 2026-11-29 at 04:53 via `ember_gated.sh`:
+  - certified lane on `snap_quiet` with the trace tap;
+  - VM arm on `snap_vmarm_quiet_dismiss`, launcher b3ca3251.
 
 ---
 
@@ -168,12 +171,9 @@ Living document, updated as the campaign closes. Last update: 2026-11-26 (alieny
 
 ## Open items
 
-- yoda's Protector 1.01.2: running (its first pair stalled for 8 hours; it is not a determinism issue).
-- alienyze_protector 1.4: re-packing with GUI neutral payloads (PuTTY puttygen and pageant, PCI-Z), using the corpus wrapper's settings: Compression=Medium; Debugger, VM and Integrity detection=Terminate.
-  - Alienyze rejects console programs ("invalid sub system 0x3"), and the 8 neutral console tools are all subsystem 3.
-  - Forcing the GUI flag crashed the packer.
-  - The packer may be what produced the old pool's truncated files (unconfirmed).
-  - Because its VM check is set to Terminate, expect the VM arm to be needed.
+- §9 item 6 is not implemented yet. `ember_gated.sh` sends every untyped EMBER sample straight to the VM arm. Budget-bound samples should get a higher tier first.
+
+
 - Record per-sample Type distributions for boundary packers (WinUpack, Amber) in their manifests.
 - alienyze 1.4: the demo nag dialog blocks unpacking in every arm and setting (the detections-off diagnostic also waits on it). Typing it needs the nag dismissed (pending decision).
 - Fix the line endings of Themida's `custom_vms/*.vm` in the packers repo (`-text` gitattribute).
