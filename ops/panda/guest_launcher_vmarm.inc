@@ -222,12 +222,15 @@ static void vmarm_ensure_directory(const wchar_t *path) {
     }
 }
 
+static HANDLE vmarm_linked_token(void);
+
 static void vmarm_start_helper(void) {
     wchar_t self[VMARM_PATH];
     wchar_t directory[VMARM_PATH];
     wchar_t helper[VMARM_PATH];
     wchar_t command[VMARM_PATH * 4];
     PROCESS_INFORMATION process;
+    HANDLE elevated;
 
     if (GetModuleFileNameW(NULL, self, VMARM_PATH) == 0) {
         return;
@@ -247,10 +250,15 @@ static void vmarm_start_helper(void) {
                helper, vmarm.windows_file, vmarm.job_file, vmarm.activity_file);
     command[VMARM_PATH * 4 - 1] = L'\0';
     ZeroMemory(&process, sizeof(process));
-    if (vmarm_spawn(vmarm.token, helper, command, vmarm.profile, CREATE_NO_WINDOW, &process)) {
+    elevated = vmarm_linked_token();
+    if (vmarm_spawn(elevated != NULL ? elevated : vmarm.token, helper, command, vmarm.profile,
+                    CREATE_NO_WINDOW, &process)) {
         vmarm.helper_process = process.hProcess;
         vmarm.helper_pid = process.dwProcessId;
         CloseHandle(process.hThread);
+    }
+    if (elevated != NULL) {
+        CloseHandle(elevated);
     }
 }
 
