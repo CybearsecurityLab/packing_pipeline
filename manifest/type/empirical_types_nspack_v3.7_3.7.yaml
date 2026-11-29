@@ -8,7 +8,7 @@ condition_count: 1
 label_status_distribution:
   empirical_exact_trace_consensus: 1
 label_distribution:
-  TYPE_IV: 1
+  TYPE_III: 1
 nas_status_distribution:
   planned: 1
 dynamic_gate_complete_conditions: 0
@@ -38,9 +38,16 @@ conditions:
   original_mapped_distinct_samples: 0
   exact_trace_resolved_runs: 6
   exact_trace_distribution:
-    TYPE_IV: 6
+    TYPE_III: 6
   dynamic_failure_reasons: {}
-  label: TYPE_IV
+  label: TYPE_III
   label_status: empirical_exact_trace_consensus
-  confidence: 0.95
+  confidence: 1.0
   paper_evidence_level: A_exact_layer_frame_trace
+  label_rule: all six runs of two neutral payloads agree; no crash-terminated run
+  label_source:
+    tier: full_matrix_neutral_nspack
+    payloads:
+    - cat_unxutils_X86_portable_en-US.exe
+    - chmod_unxutils_X86_portable_en-US.exe
+    guest: snap_quiet

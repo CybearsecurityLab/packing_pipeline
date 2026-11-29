@@ -42,5 +42,12 @@ conditions:
   dynamic_failure_reasons: {}
   label: TYPE_II
   label_status: empirical_exact_trace_consensus
-  confidence: 0.95
+  confidence: 1.0
   paper_evidence_level: A_exact_layer_frame_trace
+  label_rule: all six runs of two neutral payloads agree; no crash-terminated run
+  label_source:
+    tier: full_matrix_quiet
+    payloads:
+    - ansi2knr_unxutils_X86_portable_en-US.exe
+    - ansi2knr_unxutils_X86_portable_en-US.exe
+    guest: snap_quiet

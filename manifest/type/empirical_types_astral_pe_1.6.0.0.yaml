@@ -6,7 +6,7 @@ minimum_repetitions_per_sample: 3
 minimum_distinct_samples: 2
 condition_count: 1
 label_status_distribution:
-  empirical_mutator_no_unpacking: 1
+  empirical_dynamic_type0: 1
 label_distribution:
   TYPE_0: 1
 nas_status_distribution:
@@ -40,18 +40,14 @@ conditions:
   exact_trace_distribution: {}
   dynamic_failure_reasons: {}
   label: TYPE_0
-  label_status: empirical_mutator_no_unpacking
+  label_status: empirical_dynamic_type0
   confidence: 1.0
   paper_evidence_level: null
-  label_rule: TYPE_0 = transformation without runtime unpacking (PE-header/EP mutator);
-    no W->X exists by design
-  label_carried_forward: true
-  vm_arm:
-    outcome: inconclusive
-    type: null
-    type_rule: null
-    consensus_label: UNRESOLVED
-    evasion_suspected: false
-    evidence:
-    - no_rule_matched
-    done_marker: empirical_results/full_matrix_final1/astral_pe_1.6.0.0.vmarm.done
+  label_rule: all six runs of two neutral payloads agree; no crash-terminated run;
+    ops/qemu/dynamic_type0.py
+  label_source:
+    tier: full_matrix_neutral_astral
+    payloads:
+    - basename_unxutils_X86_portable_en-US.exe
+    - bc_unxutils_X86_portable_en-US.exe
+    guest: snap_quiet

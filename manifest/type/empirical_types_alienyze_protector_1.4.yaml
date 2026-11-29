@@ -6,9 +6,9 @@ minimum_repetitions_per_sample: 3
 minimum_distinct_samples: 2
 condition_count: 1
 label_status_distribution:
-  null: 1
+  empirical_vm_arm_exact_consensus: 1
 label_distribution:
-  null: 1
+  TYPE_I: 1
 nas_status_distribution:
   planned: 1
 dynamic_gate_complete_conditions: 0
@@ -19,7 +19,7 @@ conditions:
 - packer_family: alienyze_protector
   packer_version: '1.4'
   configuration_id: gui-086c6c0e931a
-  test_case_id: .
+  test_case_id: CR_24E8F.tmp
   condition_source: yaml_test_case
   nas_status: planned
   available_nas_samples: 2
@@ -36,16 +36,25 @@ conditions:
   validated_target_events: 0
   target_event_totals: {}
   original_mapped_distinct_samples: 0
-  exact_trace_resolved_runs: 2
-  exact_trace_distribution:
-    TYPE_IV: 2
+  exact_trace_resolved_runs: 0
+  exact_trace_distribution: {}
   dynamic_failure_reasons: {}
-  label: TYPE_IV
-  label_status: empirical_max_observed_complexity
-  confidence: 0.333
+  label: TYPE_I
+  label_status: empirical_vm_arm_exact_consensus
+  confidence: 1.0
   paper_evidence_level: null
-  max_observed_evidence:
-    TYPE_IV: 2
-    UNRESOLVED_NO_UNPACKING_OBSERVED: 4
-  label_rule: 'Ugarte SoK Sec V-C: highest complexity observed; no-observation reps
-    abstain'
+  vm_arm:
+    outcome: evasion_confirmed
+    type: TYPE_I
+    type_rule: exact
+    consensus_label: TYPE_I
+    evasion_suspected: false
+    evidence:
+    - type_only_in_vm_arm
+    done_marker: empirical_results/full_matrix_neutral_az_dismiss/alienyze_protector_1.4.vmarm.done
+  label_rule: all six runs of two neutral payloads agree; no crash-terminated run;
+    hardened VM arm with flagged demo-nag dismissal
+  label_source:
+    tier: full_matrix_neutral_az_dismiss:vmarm
+    payloads: []
+    guest: snap_vmarm_quiet_dismiss
