@@ -408,6 +408,8 @@ static int vmarm_fetch(const char *staged) {
         }
         vmarm_read_name(letters[i], name, 160);
         if (vmarm_place(source, name)) {
+            read_delivery_args(letters[i]);
+            read_delivery_dismiss(letters[i]);
             return 1;
         }
     }

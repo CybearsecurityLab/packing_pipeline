@@ -128,6 +128,8 @@ Living document, updated as the campaign closes. Last update: 2026-11-26 (alieny
 - **Lost evidence.** `run_pair` cleared the runs directory before every attempt, which destroyed the evidence behind sample splits. Attempts are now archived under `<tag>.attempts/<n>/`.
 - **Pipelines must gate on results, not exit codes.** `after_packers.sh` started EMBER because stage 1 returned 0 while 6 conditions were still untyped. `ember_gated.sh` now refuses unless `packers_all_typed.py` passes.
 - **`compare_arms`** called budget-bound runs `evasion_confirmed` because their execution counts differed. Both arms run the same budget, so that is not evidence of evasion.
+- **The VM arm ignored the delivery CD's control files.** In user-session mode, `vmarm_fetch` copies the sample from the CD itself and never read `ARGS.TXT` or `DISMISS.TXT`. EMBER's NSIS `/S /NCRC` would have been silently dropped in every VM-arm run. Fixed in launcher 91e160b3. Test every control channel in both arms, by checking the launched command line or the effect.
+- **Chains must check that each step did its work.** One VM-arm step exited instantly because its run directory did not exist, and the machine sat idle for about two days before anyone noticed. Check that a step produced output, not just its exit code.
 - **Hard limits stall runs.** Very slow GUI samples (puttytel, yoda's Protector) never idle and never reach their budget. Bound them with a host timeout that matches the budget, and prefer console payloads.
 
 ## 8b. Demo builds and interactive dialogs
