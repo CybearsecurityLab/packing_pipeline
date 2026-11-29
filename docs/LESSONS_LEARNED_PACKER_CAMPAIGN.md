@@ -146,6 +146,10 @@ Living document, updated as the campaign closes. Last update: 2026-11-26 (alieny
   - Only flagged runs use it, so no other condition's behavior changes.
 - Result: with detections off and the nag dismissed, all 4 GUI payloads unpack (TYPE_I, 2 layers), so the nag was the only blocker. With the corpus wrapper's Terminate detections, the stub still stops after the nag. One of its Debugger, VM or Integrity checks fires in the certified lane, so this is real detection and a VM-arm case.
 - The VM-arm helper, which runs in the user session, now applies the same dismissal when the launcher passes `dismiss=1` in its job handoff.
+- In the VM arm, 6 of 7 payloads' nags were still not dismissed. A debug log showed `ERROR_ACCESS_DENIED` on every click and post.
+  - The cause is UIPI: a medium-integrity helper cannot message the window of a higher-integrity (elevated) sample.
+  - The helper now runs with the elevated linked token (launcher b3ca3251).
+  - **For EMBER:** before this fix, window captures of elevated malware were also incomplete, because a non-elevated helper cannot read the text of elevated windows.
 
 **For EMBER and malware**
 - Interactive dialogs block the trace and look like "no unpacking". Installers, nag screens, EULAs and error boxes all do this.
