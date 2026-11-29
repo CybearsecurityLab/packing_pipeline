@@ -172,8 +172,5 @@ Living document, updated as the campaign closes. Last update: 2026-11-29 (all ty
 ## Open items
 
 - §9 item 6 is not implemented yet. `ember_gated.sh` sends every untyped EMBER sample straight to the VM arm. Budget-bound samples should get a higher tier first.
-
-
 - Record per-sample Type distributions for boundary packers (WinUpack, Amber) in their manifests.
-- alienyze 1.4: the demo nag dialog blocks unpacking in every arm and setting (the detections-off diagnostic also waits on it). Typing it needs the nag dismissed (pending decision).
 - Fix the line endings of Themida's `custom_vms/*.vm` in the packers repo (`-text` gitattribute).
