@@ -166,7 +166,7 @@ static BOOL CALLBACK press_child(HWND child, LPARAM unused) {
     (void)unused;
     GetClassNameA(child, name, sizeof(name));
     if (_stricmp(name, "Button") == 0) {
-        SendMessageA(child, BM_CLICK, 0, 0);
+        SendMessageTimeoutA(child, BM_CLICK, 0, 0, SMTO_ABORTIFHUNG, 2000, NULL);
     }
     return TRUE;
 }
@@ -193,7 +193,7 @@ static BOOL CALLBACK dismiss_window(HWND window, LPARAM job) {
     }
     EnumChildWindows(window, press_child, 0);
     if (ok != NULL) {
-        SendMessageA(ok, BM_CLICK, 0, 0);
+        SendMessageTimeoutA(ok, BM_CLICK, 0, 0, SMTO_ABORTIFHUNG, 2000, NULL);
     }
     PostMessageA(window, WM_COMMAND, MAKEWPARAM(IDOK, BN_CLICKED), (LPARAM)ok);
     PostMessageA(window, WM_CLOSE, 0, 0);
