@@ -133,6 +133,7 @@ Living document, updated as the campaign closes. Last update: 2026-11-29 (all ty
 - **`compare_arms`** called budget-bound runs `evasion_confirmed` because their execution counts differed. Both arms run the same budget, so that is not evidence of evasion.
 - **The VM arm ignored the delivery CD's control files.** In user-session mode, `vmarm_fetch` copies the sample from the CD itself and never read `ARGS.TXT` or `DISMISS.TXT`. EMBER's NSIS `/S /NCRC` would have been silently dropped in every VM-arm run. Fixed in launcher 91e160b3. Test every control channel in both arms, by checking the launched command line or the effect.
 - **Chains must check that each step did its work.** One VM-arm step exited instantly because its run directory did not exist, and the machine sat idle for about two days before anyone noticed. Check that a step produced output, not just its exit code.
+- **Host `wc -l` dies with SIGILL.** The host is a Xen PV guest that hides AVX, but coreutils `wc -l` still takes its AVX2 path, so `ls | wc -l` prints nothing useful. It has failed this way since boot (29 traps, all `wc`). QEMU and the plugin are unaffected. Count in Python instead.
 - **Hard limits stall runs.** Very slow GUI samples (puttytel, yoda's Protector) never idle and never reach their budget. Bound them with a host timeout that matches the budget, and prefer console payloads.
 
 ## 8b. Demo builds and interactive dialogs
@@ -173,4 +174,5 @@ Living document, updated as the campaign closes. Last update: 2026-11-29 (all ty
 
 - §9 item 6 is not implemented yet. `ember_gated.sh` sends every untyped EMBER sample straight to the VM arm. Budget-bound samples should get a higher tier first.
 - Record per-sample Type distributions for boundary packers (WinUpack, Amber) in their manifests.
+- EMBER at 276 samples: 6 verdicts (2%) are `UNRESOLVED_TRACE_LOSS`. Five are long runs (200M+ exec events) whose `mapped_files` or `file_io` channel failed integrity (for example 134 `mapped_file_failures`); one Themida sample never launched. `--rerun-failed` retries them at the end of the lane. If they fail again, find out why the plugin's mapped-file lookups fail on long multi-process runs.
 - Fix the line endings of Themida's `custom_vms/*.vm` in the packers repo (`-text` gitattribute).
