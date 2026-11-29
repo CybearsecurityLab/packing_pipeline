@@ -175,4 +175,5 @@ Living document, updated as the campaign closes. Last update: 2026-11-29 (all ty
 - §9 item 6 is not implemented yet. `ember_gated.sh` sends every untyped EMBER sample straight to the VM arm. Budget-bound samples should get a higher tier first.
 - Record per-sample Type distributions for boundary packers (WinUpack, Amber) in their manifests.
 - EMBER at 276 samples: 6 verdicts (2%) are `UNRESOLVED_TRACE_LOSS`. Five are long runs (200M+ exec events) whose `mapped_files` or `file_io` channel failed integrity (for example 134 `mapped_file_failures`); one Themida sample never launched. `--rerun-failed` retries them at the end of the lane. If they fail again, find out why the plugin's mapped-file lookups fail on long multi-process runs.
+- EMBER at 429 samples: 110 of 112 `nsis` samples got `/S /NCRC`. The other two contain no NSIS data block (`\xef\xbe\xad\xdeNullsoftInst`), only stub strings, so no arguments is correct. Both idled with no unpacking. The packer label says NSIS, but the file is not a working installer.
 - Fix the line endings of Themida's `custom_vms/*.vm` in the packers repo (`-text` gitattribute).
