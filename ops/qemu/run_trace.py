@@ -144,6 +144,9 @@ def _release_tap(fifo: Path, tap: subprocess.Popen | None) -> None:
         tap.wait()
 
 
+QUIT_FLUSH_SECONDS = float(os.environ.get("PAPER_QUIT_FLUSH_SECONDS", "300"))
+
+
 def _graceful_quit(monitor: Path | None, runas: str | None) -> bool:
     """Ask QEMU to exit via its monitor so the plugin FLUSHES ITS SUMMARY.
 
@@ -180,6 +183,15 @@ def _graceful_quit(monitor: Path | None, runas: str | None) -> bool:
                               stderr=subprocess.DEVNULL, timeout=30).returncode == 0
     except Exception:
         return False
+
+
+def _quit_and_wait(process, monitor: Path | None, runas: str | None,
+                   timeout: float = QUIT_FLUSH_SECONDS) -> None:
+    if _graceful_quit(monitor, runas):
+        try:
+            process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def wait_or_host_idle(
@@ -243,7 +255,7 @@ def wait_or_host_idle(
             and now - stop_seen_at >= stop_grace_seconds
             and now - last_activity_at >= stop_grace_seconds
         ):
-            _graceful_quit(monitor_path, runas_user)
+            _quit_and_wait(process, monitor_path, runas_user)
             process.terminate()
             try:
                 return process.wait(timeout=60), False, False, False, False
@@ -251,7 +263,7 @@ def wait_or_host_idle(
                 process.kill()
                 return process.wait(), False, False, False, False
         if now - started_at >= host_timeout:
-            _graceful_quit(monitor_path, runas_user)
+            _quit_and_wait(process, monitor_path, runas_user)
             process.terminate()
             try:
                 return process.wait(timeout=60), True, False, False, False
@@ -264,7 +276,7 @@ def wait_or_host_idle(
             and no_start_seconds > 0
             and now - started_at >= no_start_seconds
         ):
-            _graceful_quit(monitor_path, runas_user)
+            _quit_and_wait(process, monitor_path, runas_user)
             process.terminate()
             try:
                 return process.wait(timeout=60), False, False, True, False
@@ -277,7 +289,7 @@ def wait_or_host_idle(
             and sample_started
             and now - last_activity_at >= host_idle_seconds
         ):
-            _graceful_quit(monitor_path, runas_user)
+            _quit_and_wait(process, monitor_path, runas_user)
             process.terminate()
             try:
                 return process.wait(timeout=60), False, True, False, False
@@ -291,7 +303,7 @@ def wait_or_host_idle(
             and sample_started
             and now - last_write_at >= write_settled_seconds
         ):
-            _graceful_quit(monitor_path, runas_user)
+            _quit_and_wait(process, monitor_path, runas_user)
             process.terminate()
             try:
                 return process.wait(timeout=60), False, False, False, True
