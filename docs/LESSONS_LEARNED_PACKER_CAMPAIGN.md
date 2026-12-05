@@ -173,6 +173,24 @@ Living document, updated as the campaign closes. Last update: 2026-11-29 (all ty
 5. Verdicts carry `guest_image`, the termination reason, payload-lifetime evidence and the evasion detector output.
 6. Budget-bound EMBER samples go to a higher tier before the VM arm.
 
+## 10. VM-arm comparison on EMBER
+
+**What happened**
+- In the first 52 VM-arm verdicts, 9 were `evasion_confirmed`. Seven of the nine are NSIS.
+- In every one, the VM-arm analysis found no evasion: `evasion_suspected` false, no medium- or high-tier evidence.
+- The "red checks" were about 100 CPUID calls from the sample. That is what normal runtime CPU-feature detection looks like.
+- Six of them hit the instruction budget in both arms with nearly equal exec counts (for example 239.3M vs 238.1M). The verdict came only from `layers_only_in_vm_arm`: 2–4 layers in the VM arm against 1 in the certified lane.
+
+**Why it matters**
+- The two arms differ in more than VM artifacts. The certified lane launches from session 0; the VM arm launches from an elevated user session with a desktop.
+- NSIS installers behave differently with a desktop, so a layer difference with no detection signal is a launch-context difference, not evasion.
+- `compare_arms.compare()` treats any VM-arm Type or extra layer as `evasion_confirmed`.
+
+**For EMBER and malware**
+- Do not report `evasion_confirmed` from `type_only_in_vm_arm` / `layers_only_in_vm_arm` unless the VM arm shows an evasion signal. Call the rest `environment_divergence`.
+- All the fields needed are stored in each verdict's `arm_comparison` and `rep_diag[].evasion`, so the outcome can be recomputed after the run without tracing again.
+- For malware, either make the arms differ only in VM artifacts (same launch path) or keep this distinction.
+
 ## Open items
 
 - §9 item 6 is not implemented yet. `ember_gated.sh` sends every untyped EMBER sample straight to the VM arm. Budget-bound samples should get a higher tier first.
