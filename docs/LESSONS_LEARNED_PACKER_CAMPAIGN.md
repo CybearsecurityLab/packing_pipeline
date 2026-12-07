@@ -191,6 +191,33 @@ Living document, updated as the campaign closes. Last update: 2026-11-29 (all ty
 - All the fields needed are stored in each verdict's `arm_comparison` and `rep_diag[].evasion`, so the outcome can be recomputed after the run without tracing again.
 - For malware, either make the arms differ only in VM artifacts (same launch path) or keep this distinction.
 
+## 11. EMBER results (finished 2026-12-05 19:49)
+
+- **Certified lane, 5,080 samples at 1B:**
+
+  | Outcome | Samples |
+  |---|---|
+  | dynamic Type | 4,241 |
+  | unresolved | 772 |
+  | truncated image | 35 |
+  | crashed | 22 |
+  | would not launch | 7 |
+  | `failed:classify_failed` (classifier hash-table growth) | 3 |
+
+  The retry pass reproduced every deterministic failure and typed 3 of the 6 earlier classifier failures.
+- **VM arm, 690 untyped samples:**
+
+  | Outcome | Samples |
+  |---|---|
+  | unresolved | 656 |
+  | crashed | 23 |
+  | dynamic | 10 |
+  | failed | 1 |
+
+  By arm comparison: `genuine_no_unpacking` 297, `inconclusive` 180, `virtualization_suspected` 157, `evasion_confirmed` 56 (see §10).
+- **Throughput:** 38–39/h certified with 11 guest slots; 26–33/h VM arm. CPU was about 75% used and RAM about 30%, so 14 slots would have been about 25% faster.
+- **The pipeline stopped with nothing queued.** The machine sat idle for about 41 h before the next check-in noticed. Chain any follow-up work (here, the memory retries) onto the pipeline itself.
+
 ## Open items
 
 - §9 item 6 is not implemented yet. `ember_gated.sh` sends every untyped EMBER sample straight to the VM arm. Budget-bound samples should get a higher tier first.
