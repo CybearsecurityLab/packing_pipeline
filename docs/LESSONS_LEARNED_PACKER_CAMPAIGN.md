@@ -217,7 +217,7 @@ Living document, updated as the campaign closes. Last update: 2026-11-29 (all ty
   By arm comparison: `genuine_no_unpacking` 297, `inconclusive` 180, `virtualization_suspected` 157, `evasion_confirmed` 56 (see §10).
 - **Throughput:** 38–39/h certified with 11 guest slots; 26–33/h VM arm. CPU was about 75% used and RAM about 30%, so 14 slots would have been about 25% faster.
 - **The pipeline stopped with nothing queued.** The machine sat idle for about 41 h before the next check-in noticed. Chain any follow-up work (here, the memory retries) onto the pipeline itself.
-- **Memory retry at a 192 GB cap, one classifier at a time:** 5869f52973 got TYPE_VI-F and 6a45de9005 was `unresolved`. 4376c7ba69 (vmprotect|nsis, 230M write events) failed again: the table grew to 2^31 buckets (2^31×57+16 = 122,406,567,952 bytes), about 183 GB at the resize peak. Each larger cap only buys one more doubling. The classifier needs a compact page table, not more memory. One last try is running at 300 GB.
+- **Memory retry at a 192 GB cap, one classifier at a time:** 5869f52973 got TYPE_VI-F and 6a45de9005 was `unresolved`. 4376c7ba69 (vmprotect|nsis, 230M write events) failed again: the table grew to 2^31 buckets (2^31×57+16 = 122,406,567,952 bytes), about 183 GB at the resize peak. Each larger cap only buys one more doubling. The classifier needs a compact page table, not more memory. At 300 GB, 4376c7ba69 completed as `unresolved` after about 3 h. The VM-arm sample 30cb3108c3 hit the same 2^31 table at 192 GB and is being retried at 300 GB.
 
 ## Open items
 
