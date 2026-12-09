@@ -1,0 +1,1654 @@
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index 2572112..9158026 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -442,6 +442,7 @@ cpu_tb_exec(CPUState *cpu, TranslationBlock *itb, int *tb_exit)
+     ret = tcg_qemu_tb_exec(cpu_env(cpu), tb_ptr);
+     cpu->neg.can_do_io = true;
+     qemu_plugin_disable_mem_helpers(cpu);
++    qemu_plugin_flush_mem_buffers(cpu);
+     /*
+      * TODO: Delay swapping back to the read-write region of the TB
+      * until we actually need to modify the TB.  The read-only copy,
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index 7f7c208..76fb8cd 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -1591,6 +1591,7 @@ bool tlb_plugin_lookup(CPUState *cpu, vaddr addr, int mmu_idx,
+ 
+     full = &cpu->neg.tlb.d[mmu_idx].fulltlb[index];
+     data->phys_addr = full->phys_addr | (addr & ~TARGET_PAGE_MASK);
++    data->ram_addr = full->xlat_offset + addr;
+ 
+     /* We must have an iotlb entry for MMIO */
+     if (tlb_addr & TLB_MMIO) {
+diff --git a/accel/tcg/icount-common.c b/accel/tcg/icount-common.c
+index b1b6c00..b7dfc82 100644
+--- a/accel/tcg/icount-common.c
++++ b/accel/tcg/icount-common.c
+@@ -45,6 +45,12 @@
+  * is TCG-specific, and does not need to be built for other accels.
+  */
+ static bool icount_sleep = true;
++bool icount_deterministic;
++
++static bool icount_deterministic_timer_gate(void)
++{
++    return qemu_in_vcpu_thread() || all_cpu_threads_idle();
++}
+ /* Arbitrarily pick 1MIPS as the minimum allowable speed.  */
+ #define MAX_ICOUNT_SHIFT 10
+ 
+@@ -420,6 +426,7 @@ bool icount_configure(QemuOpts *opts, Error **errp)
+     const char *option = qemu_opt_get(opts, "shift");
+     bool sleep = qemu_opt_get_bool(opts, "sleep", true);
+     bool align = qemu_opt_get_bool(opts, "align", false);
++    bool det = qemu_opt_get_bool(opts, "det", false);
+     long time_shift = -1;
+ 
+     if (!option) {
+@@ -449,6 +456,15 @@ bool icount_configure(QemuOpts *opts, Error **errp)
+         return false;
+     }
+ 
++    if (det && (sleep || time_shift < 0)) {
++        error_setg(errp, "det=on requires a fixed shift and sleep=off");
++        return false;
++    }
++    icount_deterministic = det;
++    if (det) {
++        qemu_timer_virtual_gate = icount_deterministic_timer_gate;
++    }
++
+     icount_sleep = sleep;
+     if (icount_sleep) {
+         timers_state.icount_warp_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL_RT,
+@@ -495,6 +511,10 @@ void icount_notify_exit(void)
+ {
+     assert(icount_enabled());
+ 
++    if (icount_deterministic) {
++        return;
++    }
++
+     if (current_cpu) {
+         qemu_cpu_kick(current_cpu);
+         qemu_clock_notify(QEMU_CLOCK_VIRTUAL);
+diff --git a/accel/tcg/plugin-gen.c b/accel/tcg/plugin-gen.c
+index 1ffcb4b..e4d7fd1 100644
+--- a/accel/tcg/plugin-gen.c
++++ b/accel/tcg/plugin-gen.c
+@@ -142,8 +142,10 @@ static TCGv_ptr gen_plugin_u64_ptr(qemu_plugin_u64 entry)
+     size_t entry_size = g_array_get_element_size(arr);
+ 
+     TCGv_i32 cpu_index = gen_cpu_index();
+-    tcg_gen_muli_i32(cpu_index, cpu_index, entry_size);
+-    tcg_gen_ext_i32_ptr(ptr, cpu_index);
++    TCGv_i32 scaled_index = tcg_temp_ebb_new_i32();
++    tcg_gen_muli_i32(scaled_index, cpu_index, entry_size);
++    tcg_gen_ext_i32_ptr(ptr, scaled_index);
++    tcg_temp_free_i32(scaled_index);
+     tcg_temp_free_i32(cpu_index);
+     tcg_gen_addi_ptr(ptr, ptr, (intptr_t) base_ptr);
+ 
+@@ -248,6 +250,70 @@ static void gen_mem_cb(struct qemu_plugin_regular_cb *cb,
+     tcg_temp_free_i32(clear_flags);
+ }
+ 
++static void gen_mem_buffered_cb(struct qemu_plugin_buffered_mem_cb *cb,
++                                qemu_plugin_meminfo_t meminfo, TCGv_i64 addr)
++{
++    qemu_plugin_u64 buffer_base = {
++        .score = cb->buffer->score,
++        .offset = 0,
++    };
++    TCGv_ptr base = gen_plugin_u64_ptr(buffer_base);
++    TCGv_ptr event_ptr = tcg_temp_ebb_new_ptr();
++    TCGv_ptr event_offset = tcg_temp_ebb_new_ptr();
++    TCGv_i64 count = tcg_temp_ebb_new_i64();
++    TCGv_i64 slot = tcg_temp_ebb_new_i64();
++    TCGv_i64 match = tcg_temp_ebb_new_i64();
++    TCGv_i64 next = tcg_temp_ebb_new_i64();
++    TCGv_i64 condition_value = tcg_temp_ebb_new_i64();
++    TCGv_i64 capacity = tcg_constant_i64(cb->buffer->capacity);
++    TCGv_i64 overflow_limit = tcg_constant_i64(cb->buffer->capacity + 1);
++
++    tcg_gen_ld_i64(count, base, 0);
++    tcg_gen_movcond_i64(TCG_COND_LEU, slot, count, capacity,
++                        count, capacity);
++    tcg_gen_muli_i64(slot, slot,
++                     sizeof(struct qemu_plugin_mem_buffer_entry));
++    tcg_gen_trunc_i64_ptr(event_offset, slot);
++    tcg_gen_add_ptr(event_ptr, base, event_offset);
++    tcg_gen_addi_ptr(event_ptr, event_ptr, sizeof(uint64_t));
++
++    tcg_gen_st_i64(addr, event_ptr,
++                   offsetof(struct qemu_plugin_mem_buffer_entry, vaddr));
++    tcg_gen_st_i64(tcg_constant_i64((uintptr_t)cb->f.vcpu_mem), event_ptr,
++                   offsetof(struct qemu_plugin_mem_buffer_entry, callback));
++    tcg_gen_st_i64(tcg_constant_i64((uintptr_t)cb->userp), event_ptr,
++                   offsetof(struct qemu_plugin_mem_buffer_entry, userp));
++    tcg_gen_st_i32(tcg_constant_i32(meminfo), event_ptr,
++                   offsetof(struct qemu_plugin_mem_buffer_entry, meminfo));
++    tcg_gen_st_i32(tcg_constant_i32(
++                       tcg_call_to_qemu_plugin_cb_flags(cb->info->flags)),
++                   event_ptr,
++                   offsetof(struct qemu_plugin_mem_buffer_entry, cb_flags));
++
++    if (cb->cond == QEMU_PLUGIN_COND_ALWAYS) {
++        tcg_gen_movi_i64(match, 1);
++    } else {
++        TCGv_ptr condition_ptr = gen_plugin_u64_ptr(cb->entry);
++        tcg_gen_ld_i64(condition_value, condition_ptr, 0);
++        tcg_gen_setcondi_i64(plugin_cond_to_tcgcond(cb->cond), match,
++                             condition_value, cb->imm);
++        tcg_temp_free_ptr(condition_ptr);
++    }
++    tcg_gen_add_i64(next, count, match);
++    tcg_gen_movcond_i64(TCG_COND_LEU, next, next, overflow_limit,
++                        next, overflow_limit);
++    tcg_gen_st_i64(next, base, 0);
++
++    tcg_temp_free_i64(condition_value);
++    tcg_temp_free_i64(next);
++    tcg_temp_free_i64(match);
++    tcg_temp_free_i64(slot);
++    tcg_temp_free_i64(count);
++    tcg_temp_free_ptr(event_offset);
++    tcg_temp_free_ptr(event_ptr);
++    tcg_temp_free_ptr(base);
++}
++
+ static void inject_cb(struct qemu_plugin_dyn_cb *cb)
+ 
+ {
+@@ -279,6 +345,11 @@ static void inject_mem_cb(struct qemu_plugin_dyn_cb *cb,
+             gen_mem_cb(&cb->regular, meminfo, addr);
+         }
+         break;
++    case PLUGIN_CB_MEM_BUFFERED:
++        if (rw & cb->buffered_mem.rw) {
++            gen_mem_buffered_cb(&cb->buffered_mem, meminfo, addr);
++        }
++        break;
+     case PLUGIN_CB_INLINE_ADD_U64:
+     case PLUGIN_CB_INLINE_STORE_U64:
+         if (rw & cb->inline_insn.rw) {
+diff --git a/accel/tcg/tcg-accel-ops-icount.c b/accel/tcg/tcg-accel-ops-icount.c
+index d0f7b41..b902df6 100644
+--- a/accel/tcg/tcg-accel-ops-icount.c
++++ b/accel/tcg/tcg-accel-ops-icount.c
+@@ -45,10 +45,11 @@ static int64_t icount_get_limit(void)
+          */
+         deadline = qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL,
+                                               QEMU_TIMER_ATTR_ALL);
+-        /* Check realtime timers, because they help with input processing */
+-        deadline = qemu_soonest_timeout(deadline,
+-                qemu_clock_deadline_ns_all(QEMU_CLOCK_REALTIME,
+-                                           QEMU_TIMER_ATTR_ALL));
++        if (!icount_deterministic) {
++            deadline = qemu_soonest_timeout(deadline,
++                    qemu_clock_deadline_ns_all(QEMU_CLOCK_REALTIME,
++                                               QEMU_TIMER_ATTR_ALL));
++        }
+ 
+         /*
+          * Maintain prior (possibly buggy) behaviour where if no deadline
+diff --git a/accel/tcg/tcg-accel-ops-rr.c b/accel/tcg/tcg-accel-ops-rr.c
+index cdaa3e1..6f5b776 100644
+--- a/accel/tcg/tcg-accel-ops-rr.c
++++ b/accel/tcg/tcg-accel-ops-rr.c
+@@ -37,6 +37,9 @@
+ #include "tcg-accel-ops.h"
+ #include "tcg-accel-ops-rr.h"
+ #include "tcg-accel-ops-icount.h"
++#include "qemu/seqlock.h"
++#include "system/cpu-timers-internal.h"
++#include "qemu/timer.h"
+ 
+ /* Kick all RR vCPUs */
+ void rr_kick_vcpu_thread(CPUState *unused)
+@@ -140,6 +143,9 @@ static void rr_deal_with_unplugged_cpus(void)
+ 
+ static void rr_force_rcu(Notifier *notify, void *data)
+ {
++    if (icount_deterministic) {
++        return;
++    }
+     rr_kick_next_cpu();
+ }
+ 
+@@ -178,6 +184,72 @@ static int rr_cpu_count(void)
+  * elsewhere.
+  */
+ 
++void *det_next_vtimer(int64_t *expire);
++static FILE *det_slice_f;
++static int64_t det_slice_base = -1, det_slice_lo, det_slice_hi;
++
++static void det_slice_log(CPUState *cpu, const char *tag, int64_t budget, int r)
++{
++    int64_t ic, exp, vt;
++    void *cb;
++    if (!det_slice_f) {
++        return;
++    }
++    ic = qatomic_read(&timers_state.qemu_icount);
++    if (det_slice_base < 0) {
++        det_slice_base = ic;
++    }
++    if (ic - det_slice_base < det_slice_lo || ic - det_slice_base > det_slice_hi) {
++        return;
++    }
++    cb = det_next_vtimer(&exp);
++    vt = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    fprintf(det_slice_f, "%s cpu=%d ic=%" PRId64 " budget=%" PRId64 " r=%d exitreq=%d irq=%x halted=%d work=%d vt=%" PRId64 " next=%" PRId64 " cb=%p\n",
++            tag, cpu ? cpu->cpu_index : -1, ic - det_slice_base, budget, r,
++            cpu ? qatomic_read(&cpu->exit_request) : -1,
++            cpu ? cpu->interrupt_request : 0, cpu ? cpu->halted : -1,
++            cpu ? !cpu_work_list_empty(cpu) : -1, vt, exp >= 0 ? exp - vt : -1, cb);
++}
++
++#include <execinfo.h>
++void det_vexit(CPUState *target);
++void det_vexit(CPUState *target)
++{
++    void *frames[16];
++    static uint64_t seen[256];
++    int n;
++    uint64_t h = 1469598103934665603ULL;
++    int64_t ic;
++
++    if (!det_slice_f || !current_cpu || !qemu_cpu_is_self(current_cpu)) {
++        return;
++    }
++    ic = qatomic_read(&timers_state.qemu_icount);
++    if (det_slice_base < 0 || ic - det_slice_base < det_slice_lo ||
++        ic - det_slice_base > det_slice_hi) {
++        return;
++    }
++    n = backtrace(frames, 16);
++    for (int i = 1; i < n; i++) {
++        h = (h ^ (uint64_t)(uintptr_t)frames[i]) * 1099511628211ULL;
++    }
++    fprintf(det_slice_f, "K cur=%d target=%d ic=%" PRId64 " vt=%" PRId64 " bt=%016" PRIx64 "\n",
++            current_cpu->cpu_index, target ? target->cpu_index : -1,
++            ic - det_slice_base, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), h);
++    for (int i = 0; i < 256; i++) {
++        if (seen[i] == h) {
++            return;
++        }
++        if (!seen[i]) {
++            seen[i] = h;
++            fflush(det_slice_f);
++            backtrace_symbols_fd(frames, n, fileno(det_slice_f));
++            fputs("END\n", det_slice_f);
++            return;
++        }
++    }
++}
++
+ static void *rr_cpu_thread_fn(void *arg)
+ {
+     Notifier force_rcu;
+@@ -210,6 +282,14 @@ static void *rr_cpu_thread_fn(void *arg)
+ 
+     rr_start_kick_timer();
+ 
++    if (getenv("DET_DEBUG_LOG")) {
++        char *q = g_strdup_printf("%s.slice", getenv("DET_DEBUG_LOG"));
++        det_slice_f = fopen(q, "w");
++        g_free(q);
++        det_slice_lo = getenv("DET_SLICE_LO") ? atoll(getenv("DET_SLICE_LO")) : 0;
++        det_slice_hi = getenv("DET_SLICE_HI") ? atoll(getenv("DET_SLICE_HI")) : INT64_MAX;
++    }
++
+     cpu = first_cpu;
+ 
+     while (1) {
+@@ -252,6 +332,7 @@ static void *rr_cpu_thread_fn(void *arg)
+             icount_handle_deadline();
+ 
+             cpu_budget = icount_percpu_budget(cpu_count);
++            det_slice_log(cpu, "L", cpu_budget, 0);
+         }
+ 
+         replay_mutex_unlock();
+@@ -288,6 +369,7 @@ static void *rr_cpu_thread_fn(void *arg)
+                     icount_process_data(cpu);
+                 }
+                 bql_lock();
++                det_slice_log(cpu, "X", cpu_budget, r);
+ 
+                 if (r == EXCP_DEBUG) {
+                     cpu_handle_guest_debug(cpu);
+diff --git a/block/meson.build b/block/meson.build
+index bc419ae..aaf5065 100644
+--- a/block/meson.build
++++ b/block/meson.build
+@@ -42,6 +42,7 @@ block_ss.add(files(
+ ), zstd, zlib)
+ 
+ system_ss.add(when: 'CONFIG_TCG', if_true: files('blkreplay.c'))
++system_ss.add(when: 'CONFIG_TCG', if_true: files('blkdet.c'))
+ system_ss.add(files('block-ram-registrar.c'))
+ 
+ if get_option('qcow1').allowed()
+diff --git a/hw/core/cpu-common.c b/hw/core/cpu-common.c
+index e314f91..f65e576 100644
+--- a/hw/core/cpu-common.c
++++ b/hw/core/cpu-common.c
+@@ -73,8 +73,13 @@ void cpu_reset_interrupt(CPUState *cpu, int mask)
+     qatomic_and(&cpu->interrupt_request, ~mask);
+ }
+ 
++void det_vexit(CPUState *target) __attribute__((weak));
++
+ void cpu_exit(CPUState *cpu)
+ {
++    if (det_vexit) {
++        det_vexit(cpu);
++    }
+     /* Ensure cpu_exec will see the reason why the exit request was set.  */
+     qatomic_store_release(&cpu->exit_request, true);
+     qemu_cpu_kick(cpu);
+diff --git a/hw/core/irq.c b/hw/core/irq.c
+index 1b610e7..0083e75 100644
+--- a/hw/core/irq.c
++++ b/hw/core/irq.c
+@@ -26,10 +26,15 @@
+ #include "hw/core/irq.h"
+ #include "qom/object.h"
+ 
++void det_debug_event2(const char *what, void *addr) __attribute__((weak));
++
+ void qemu_set_irq(qemu_irq irq, int level)
+ {
+     if (!irq)
+         return;
++    if (det_debug_event2) {
++        det_debug_event2("set_irq", (void *)irq->handler);
++    }
+ 
+     irq->handler(irq->opaque, irq->n, level);
+     if (unlikely(irq->observer)) {
+diff --git a/hw/ide/atapi.c b/hw/ide/atapi.c
+index a42b748..166903b 100644
+--- a/hw/ide/atapi.c
++++ b/hw/ide/atapi.c
+@@ -24,6 +24,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "block/blkdet.h"
+ #include "qemu/cutils.h"
+ #include "hw/scsi/scsi.h"
+ #include "system/block-backend.h"
+@@ -97,6 +98,7 @@ cd_read_sector_sync(IDEState *s)
+ 
+     trace_cd_read_sector_sync(s->lba);
+ 
++    blkdet_sync_depth++;
+     switch (s->cd_sector_size) {
+     case 2048:
+         ret = blk_pread(s->blk, (int64_t)s->lba << ATAPI_SECTOR_BITS,
+@@ -110,9 +112,11 @@ cd_read_sector_sync(IDEState *s)
+         }
+         break;
+     default:
++        blkdet_sync_depth--;
+         block_acct_invalid(blk_get_stats(s->blk), BLOCK_ACCT_READ);
+         return -EIO;
+     }
++    blkdet_sync_depth--;
+ 
+     if (ret < 0) {
+         block_acct_failed(blk_get_stats(s->blk), &s->acct);
+diff --git a/hw/ide/core.c b/hw/ide/core.c
+index f78b002..ef922d7 100644
+--- a/hw/ide/core.c
++++ b/hw/ide/core.c
+@@ -41,6 +41,7 @@
+ #include "qemu/cutils.h"
+ #include "system/replay.h"
+ #include "system/runstate.h"
++#include "exec/icount.h"
+ #include "ide-internal.h"
+ #include "trace.h"
+ 
+@@ -436,6 +437,36 @@ static const AIOCBInfo trim_aiocb_info = {
+     .cancel_async       = trim_aio_cancel,
+ };
+ 
++typedef struct IDEDetOneshot {
++    QEMUTimer *timer;
++    QEMUBHFunc *cb;
++    void *opaque;
++} IDEDetOneshot;
++
++static void ide_det_oneshot_fire(void *opaque)
++{
++    IDEDetOneshot *shot = opaque;
++
++    timer_free(shot->timer);
++    shot->cb(shot->opaque);
++    g_free(shot);
++}
++
++static bool ide_det_schedule(QEMUBHFunc *cb, void *opaque)
++{
++    IDEDetOneshot *shot;
++
++    if (!icount_deterministic || !runstate_is_running()) {
++        return false;
++    }
++    shot = g_new(IDEDetOneshot, 1);
++    shot->cb = cb;
++    shot->opaque = opaque;
++    shot->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ide_det_oneshot_fire, shot);
++    timer_mod_ns(shot->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
++    return true;
++}
++
+ static void ide_trim_bh_cb(void *opaque)
+ {
+     TrimAIOCB *iocb = opaque;
+@@ -505,7 +536,7 @@ static void coroutine_fn ide_trim_co_entry(void *opaque)
+ 
+     iocb->ret = 0;
+ done:
+-    if (iocb->bh) {
++    if (iocb->bh && !ide_det_schedule(ide_trim_bh_cb, iocb)) {
+         replay_bh_schedule_event(iocb->bh);
+     }
+ }
+@@ -2358,8 +2389,10 @@ void ide_ctrl_write(void *opaque, uint32_t addr, uint32_t val)
+             s = &bus->ifs[i];
+             s->status |= BUSY_STAT;
+         }
+-        replay_bh_schedule_oneshot_event(qemu_get_aio_context(),
+-                                         ide_bus_perform_srst, bus);
++        if (!ide_det_schedule(ide_bus_perform_srst, bus)) {
++            replay_bh_schedule_oneshot_event(qemu_get_aio_context(),
++                                             ide_bus_perform_srst, bus);
++        }
+     }
+ 
+     bus->cmd = val;
+diff --git a/include/exec/icount.h b/include/exec/icount.h
+index 7a26b40..d67cb3d 100644
+--- a/include/exec/icount.h
++++ b/include/exec/icount.h
+@@ -24,6 +24,7 @@ typedef enum {
+ 
+ #ifdef CONFIG_TCG
+ extern ICountMode use_icount;
++extern bool icount_deterministic;
+ #define icount_enabled() (use_icount)
+ #else
+ #define icount_enabled() ICOUNT_DISABLED
+diff --git a/include/plugins/qemu-plugin.h b/include/plugins/qemu-plugin.h
+index 3e913cd..7d66f59 100644
+--- a/include/plugins/qemu-plugin.h
++++ b/include/plugins/qemu-plugin.h
+@@ -304,12 +304,25 @@ void qemu_plugin_register_vcpu_discon_cb(qemu_plugin_id_t id,
+                                          qemu_plugin_vcpu_discon_cb_t cb,
+                                          void *userdata);
+ 
++/**
++ * qemu_plugin_vcpu_exception_index() - current architecture exception index
++ *
++ * This is valid only from a QEMU_PLUGIN_DISCON_EXCEPTION callback.  It allows
++ * a system-emulation plugin to distinguish architecturally different
++ * synchronous exceptions (for example, x86 page faults from invalid-opcode
++ * faults) without treating routine demand paging as an application failure.
++ */
++QEMU_PLUGIN_API
++int qemu_plugin_vcpu_exception_index(void);
++
+ /** struct qemu_plugin_tb - Opaque handle for a translation block */
+ struct qemu_plugin_tb;
+ /** struct qemu_plugin_insn - Opaque handle for a translated instruction */
+ struct qemu_plugin_insn;
+ /** struct qemu_plugin_scoreboard - Opaque handle for a scoreboard */
+ struct qemu_plugin_scoreboard;
++/** struct qemu_plugin_mem_buffer - Opaque buffered-memory event queue. */
++struct qemu_plugin_mem_buffer;
+ 
+ /**
+  * typedef qemu_plugin_u64 - uint64_t member of an entry in a scoreboard
+@@ -637,6 +650,29 @@ uint64_t qemu_plugin_insn_vaddr(const struct qemu_plugin_insn *insn);
+ QEMU_PLUGIN_API
+ void *qemu_plugin_insn_haddr(const struct qemu_plugin_insn *insn);
+ 
++/**
++ * qemu_plugin_insn_ram_addr() - return stable RAM identity of instruction
++ * @insn: opaque instruction handle from qemu_plugin_tb_get_insn()
++ *
++ * Returns the RAMBlock offset used by QEMU's translated-code cache. Unlike a
++ * guest physical address, this identity is identical for aliases of the same
++ * RAM byte. Returns UINT64_MAX for I/O or synthetic instructions.
++ */
++QEMU_PLUGIN_API
++uint64_t qemu_plugin_insn_ram_addr(const struct qemu_plugin_insn *insn);
++
++/**
++ * qemu_plugin_insn_ram_addr_at() - return RAM identity at instruction offset
++ * @insn: opaque instruction handle from qemu_plugin_tb_get_insn()
++ * @offset: byte offset within the instruction
++ *
++ * This variant preserves the mapping of an instruction that crosses a guest
++ * virtual page boundary backed by non-contiguous RAM pages.
++ */
++QEMU_PLUGIN_API
++uint64_t qemu_plugin_insn_ram_addr_at(const struct qemu_plugin_insn *insn,
++                                      size_t offset);
++
+ /**
+  * typedef qemu_plugin_meminfo_t - opaque memory transaction handle
+  *
+@@ -734,6 +770,27 @@ bool qemu_plugin_hwaddr_is_io(const struct qemu_plugin_hwaddr *haddr);
+ QEMU_PLUGIN_API
+ uint64_t qemu_plugin_hwaddr_phys_addr(const struct qemu_plugin_hwaddr *haddr);
+ 
++/**
++ * qemu_plugin_hwaddr_ram_addr() - return stable RAM identity for an access
++ * @haddr: address handle from qemu_plugin_get_hwaddr()
++ *
++ * The result is directly comparable to qemu_plugin_insn_ram_addr().
++ */
++QEMU_PLUGIN_API
++uint64_t qemu_plugin_hwaddr_ram_addr(const struct qemu_plugin_hwaddr *haddr);
++
++/**
++ * qemu_plugin_phys_addr_ram_addr() - convert guest physical to RAM identity
++ * @addr: guest physical address in the current vCPU address space
++ *
++ * Returns the stable RAMBlock offset used by translated-code and memory-access
++ * callbacks.  This lets plugins invalidate provenance for pages whose virtual
++ * mappings are about to be removed.  Returns UINT64_MAX for MMIO/unmapped
++ * addresses and in user-mode emulation.
++ */
++QEMU_PLUGIN_API
++uint64_t qemu_plugin_phys_addr_ram_addr(uint64_t addr);
++
+ /*
+  * Returns a string representing the device. The string is valid for
+  * the lifetime of the plugin.
+@@ -780,6 +837,52 @@ void qemu_plugin_register_vcpu_mem_cb(struct qemu_plugin_insn *insn,
+                                       enum qemu_plugin_mem_rw rw,
+                                       void *userdata);
+ 
++/**
++ * qemu_plugin_register_vcpu_mem_buffered_cond_cb() - buffer memory events
++ * @insn: handle for instruction to instrument
++ * @cb: memory callback
++ * @flags: register access required by @cb
++ * @rw: monitor reads, writes or both
++ * @cond: per-vCPU scoreboard condition controlling event retention
++ * @entry: first operand for @cond
++ * @imm: second operand for @cond
++ * @userdata: opaque callback data
++ *
++ * @buffer: buffer created by qemu_plugin_mem_buffer_new()
++ *
++ * Retained events are appended without a mid-instruction branch and delivered
++ * after the translated block returns, before another vCPU can execute.  This
++ * avoids a C call on rejected memory operations while retaining event order.
++ * qemu_plugin_mem_get_value() is not available from buffered callbacks.
++ */
++QEMU_PLUGIN_API
++void qemu_plugin_register_vcpu_mem_buffered_cond_cb(
++    struct qemu_plugin_insn *insn,
++    qemu_plugin_vcpu_mem_cb_t cb,
++    enum qemu_plugin_cb_flags flags,
++    enum qemu_plugin_mem_rw rw,
++    enum qemu_plugin_cond cond,
++    qemu_plugin_u64 entry,
++    uint64_t imm,
++    struct qemu_plugin_mem_buffer *buffer,
++    void *userdata);
++
++/**
++ * qemu_plugin_mem_buffer_new() - allocate per-vCPU memory-event buffers
++ * @capacity: maximum retained events between translated-block exits
++ */
++QEMU_PLUGIN_API
++struct qemu_plugin_mem_buffer *qemu_plugin_mem_buffer_new(size_t capacity);
++
++/** Free a memory-event buffer after execution has stopped. */
++QEMU_PLUGIN_API
++void qemu_plugin_mem_buffer_free(struct qemu_plugin_mem_buffer *buffer);
++
++/** Return the cumulative number of buffer-overflow occurrences. */
++QEMU_PLUGIN_API
++uint64_t qemu_plugin_mem_buffer_overflow_count(
++    const struct qemu_plugin_mem_buffer *buffer);
++
+ /**
+  * qemu_plugin_register_vcpu_mem_inline_per_vcpu() - inline op for mem access
+  * @insn: handle for instruction to instrument
+@@ -799,6 +902,16 @@ void qemu_plugin_register_vcpu_mem_inline_per_vcpu(
+     qemu_plugin_u64 entry,
+     uint64_t imm);
+ 
++/**
++ * qemu_plugin_request_tb_flush() - queue a complete translated-code flush
++ *
++ * The flush runs at a safe CPU work boundary after the current callback.  A
++ * plugin can use this when an instrumentation phase changes and already
++ * translated blocks must be rebuilt with a different callback set.
++ */
++QEMU_PLUGIN_API
++void qemu_plugin_request_tb_flush(void);
++
+ /**
+  * qemu_plugin_request_time_control() - request the ability to control time
+  *
+diff --git a/include/qemu/plugin-memory.h b/include/qemu/plugin-memory.h
+index 6065ec7..3980eec 100644
+--- a/include/qemu/plugin-memory.h
++++ b/include/qemu/plugin-memory.h
+@@ -15,6 +15,7 @@ struct qemu_plugin_hwaddr {
+     bool is_io;
+     bool is_store;
+     hwaddr phys_addr;
++    ram_addr_t ram_addr;
+     MemoryRegion *mr;
+ };
+ 
+diff --git a/include/qemu/plugin.h b/include/qemu/plugin.h
+index 9c2ec8c..38145c6 100644
+--- a/include/qemu/plugin.h
++++ b/include/qemu/plugin.h
+@@ -70,6 +70,7 @@ enum plugin_dyn_cb_type {
+     PLUGIN_CB_REGULAR,
+     PLUGIN_CB_COND,
+     PLUGIN_CB_MEM_REGULAR,
++    PLUGIN_CB_MEM_BUFFERED,
+     PLUGIN_CB_INLINE_ADD_U64,
+     PLUGIN_CB_INLINE_STORE_U64,
+ };
+@@ -96,6 +97,17 @@ struct qemu_plugin_conditional_cb {
+     uint64_t imm;
+ };
+ 
++struct qemu_plugin_buffered_mem_cb {
++    void *userp;
++    union qemu_plugin_cb_sig f;
++    TCGHelperInfo *info;
++    enum qemu_plugin_mem_rw rw;
++    enum qemu_plugin_cond cond;
++    qemu_plugin_u64 entry;
++    uint64_t imm;
++    struct qemu_plugin_mem_buffer *buffer;
++};
++
+ /*
+  * A dynamic callback has an insertion point that is determined at run-time.
+  * Usually the insertion point is somewhere in the code cache; think for
+@@ -106,6 +118,7 @@ struct qemu_plugin_dyn_cb {
+     union {
+         struct qemu_plugin_regular_cb regular;
+         struct qemu_plugin_conditional_cb cond;
++        struct qemu_plugin_buffered_mem_cb buffered_mem;
+         struct qemu_plugin_inline_cb inline_insn;
+     };
+ };
+@@ -128,6 +141,21 @@ struct qemu_plugin_scoreboard {
+     QLIST_ENTRY(qemu_plugin_scoreboard) entry;
+ };
+ 
++struct qemu_plugin_mem_buffer_entry {
++    uint64_t vaddr;
++    uint64_t callback;
++    uint64_t userp;
++    uint32_t meminfo;
++    uint32_t cb_flags;
++};
++
++struct qemu_plugin_mem_buffer {
++    struct qemu_plugin_scoreboard *score;
++    size_t capacity;
++    uint64_t overflows;
++    QLIST_ENTRY(qemu_plugin_mem_buffer) entry;
++};
++
+ /* Internal context for this TranslationBlock */
+ struct qemu_plugin_tb {
+     GPtrArray *insns;
+@@ -179,6 +207,8 @@ void qemu_plugin_vcpu_mem_cb(CPUState *cpu, uint64_t vaddr,
+                              uint64_t value_high,
+                              MemOpIdx oi, enum qemu_plugin_mem_rw rw);
+ 
++void qemu_plugin_flush_mem_buffers(CPUState *cpu);
++
+ void qemu_plugin_flush_cb(void);
+ 
+ void qemu_plugin_atexit_cb(void);
+@@ -300,6 +330,9 @@ static inline void qemu_plugin_vcpu_mem_cb(CPUState *cpu, uint64_t vaddr,
+                                            enum qemu_plugin_mem_rw rw)
+ { }
+ 
++static inline void qemu_plugin_flush_mem_buffers(CPUState *cpu)
++{ }
++
+ static inline void qemu_plugin_flush_cb(void)
+ { }
+ 
+diff --git a/include/qemu/timer.h b/include/qemu/timer.h
+index 9a62ac8..eab505a 100644
+--- a/include/qemu/timer.h
++++ b/include/qemu/timer.h
+@@ -976,4 +976,6 @@ static inline int64_t cpu_get_host_ticks(void)
+ }
+ #endif
+ 
++extern bool (*qemu_timer_virtual_gate)(void);
++
+ #endif
+diff --git a/plugins/api-system.c b/plugins/api-system.c
+index fbf905c..ba0ab02 100644
+--- a/plugins/api-system.c
++++ b/plugins/api-system.c
+@@ -17,6 +17,7 @@
+ #include "hw/core/boards.h"
+ #include "qemu/plugin-memory.h"
+ #include "qemu/plugin.h"
++#include "exec/tb-flush.h"
+ 
+ /*
+  * In system mode we cannot trace the binary being executed so the
+@@ -80,6 +81,43 @@ uint64_t qemu_plugin_hwaddr_phys_addr(const struct qemu_plugin_hwaddr *haddr)
+     return 0;
+ }
+ 
++uint64_t qemu_plugin_hwaddr_ram_addr(const struct qemu_plugin_hwaddr *haddr)
++{
++    if (haddr && !haddr->is_io) {
++        return haddr->ram_addr;
++    }
++    return UINT64_MAX;
++}
++
++uint64_t qemu_plugin_phys_addr_ram_addr(uint64_t addr)
++{
++    CPUState *cpu = current_cpu;
++    hwaddr translated;
++    hwaddr length = 1;
++    int as_idx;
++    AddressSpace *as;
++    MemoryRegion *mr;
++
++    g_assert(cpu);
++    as_idx = cpu_asidx_from_attrs(cpu, MEMTXATTRS_UNSPECIFIED);
++    as = cpu_get_address_space(cpu, as_idx);
++    if (!as) {
++        return UINT64_MAX;
++    }
++    mr = address_space_translate(as, addr, &translated, &length, false,
++                                 MEMTXATTRS_UNSPECIFIED);
++    if (!mr || !memory_region_is_ram(mr)) {
++        return UINT64_MAX;
++    }
++    return memory_region_get_ram_addr(mr) + translated;
++}
++
++void qemu_plugin_request_tb_flush(void)
++{
++    g_assert(current_cpu);
++    queue_tb_flush(current_cpu);
++}
++
+ const char *qemu_plugin_hwaddr_device_name(const struct qemu_plugin_hwaddr *h)
+ {
+     if (h && h->is_io) {
+diff --git a/plugins/api-user.c b/plugins/api-user.c
+index 28704a8..8d7027d 100644
+--- a/plugins/api-user.c
++++ b/plugins/api-user.c
+@@ -35,6 +35,22 @@ uint64_t qemu_plugin_hwaddr_phys_addr(const struct qemu_plugin_hwaddr *haddr)
+     return 0;
+ }
+ 
++uint64_t qemu_plugin_hwaddr_ram_addr(const struct qemu_plugin_hwaddr *haddr)
++{
++    return UINT64_MAX;
++}
++
++uint64_t qemu_plugin_phys_addr_ram_addr(uint64_t addr)
++{
++    return UINT64_MAX;
++}
++
++void qemu_plugin_request_tb_flush(void)
++{
++    qemu_log_mask(LOG_UNIMP,
++                  "user-mode cannot request a system translation flush");
++}
++
+ const char *qemu_plugin_hwaddr_device_name(const struct qemu_plugin_hwaddr *h)
+ {
+     return g_intern_static_string("Invalid");
+diff --git a/plugins/api.c b/plugins/api.c
+index eb982f9..d1269f2 100644
+--- a/plugins/api.c
++++ b/plugins/api.c
+@@ -185,6 +185,24 @@ void qemu_plugin_register_vcpu_mem_cb(struct qemu_plugin_insn *insn,
+     plugin_register_vcpu_mem_cb(&insn->mem_cbs, cb, flags, rw, udata);
+ }
+ 
++void qemu_plugin_register_vcpu_mem_buffered_cond_cb(
++    struct qemu_plugin_insn *insn,
++    qemu_plugin_vcpu_mem_cb_t cb,
++    enum qemu_plugin_cb_flags flags,
++    enum qemu_plugin_mem_rw rw,
++    enum qemu_plugin_cond cond,
++    qemu_plugin_u64 entry,
++    uint64_t imm,
++    struct qemu_plugin_mem_buffer *buffer,
++    void *udata)
++{
++    if (cond == QEMU_PLUGIN_COND_NEVER || !buffer) {
++        return;
++    }
++    plugin_register_vcpu_mem_buffered_cond_cb(
++        &insn->mem_cbs, cb, flags, rw, cond, entry, imm, buffer, udata);
++}
++
+ void qemu_plugin_register_vcpu_mem_inline_per_vcpu(
+     struct qemu_plugin_insn *insn,
+     enum qemu_plugin_mem_rw rw,
+@@ -315,6 +333,37 @@ void *qemu_plugin_insn_haddr(const struct qemu_plugin_insn *insn)
+     }
+ }
+ 
++uint64_t qemu_plugin_insn_ram_addr_at(const struct qemu_plugin_insn *insn,
++                                      size_t offset)
++{
++    const DisasContextBase *db = tcg_ctx->plugin_db;
++    vaddr page0_last = db->pc_first | ~qemu_target_page_mask();
++    tb_page_addr_t page;
++    vaddr base;
++    vaddr address;
++
++    if (db->fake_insn || offset >= insn->len) {
++        return UINT64_MAX;
++    }
++    address = insn->vaddr + offset;
++    if (address <= page0_last) {
++        page = tb_page_addr0(db->tb);
++        base = db->pc_first & qemu_target_page_mask();
++    } else {
++        page = tb_page_addr1(db->tb);
++        base = page0_last + 1;
++    }
++    if (page == (tb_page_addr_t)-1) {
++        return UINT64_MAX;
++    }
++    return page + address - base;
++}
++
++uint64_t qemu_plugin_insn_ram_addr(const struct qemu_plugin_insn *insn)
++{
++    return qemu_plugin_insn_ram_addr_at(insn, 0);
++}
++
+ char *qemu_plugin_insn_disas(const struct qemu_plugin_insn *insn)
+ {
+     return plugin_disas(tcg_ctx->cpu, tcg_ctx->plugin_db,
+@@ -642,6 +691,16 @@ bool qemu_plugin_translate_vaddr(uint64_t vaddr, uint64_t *hwaddr)
+ #endif
+ }
+ 
++int qemu_plugin_vcpu_exception_index(void)
++{
++#ifdef CONFIG_SOFTMMU
++    g_assert(current_cpu);
++    return current_cpu->exception_index;
++#else
++    return -1;
++#endif
++}
++
+ struct qemu_plugin_scoreboard *qemu_plugin_scoreboard_new(size_t element_size)
+ {
+     return plugin_scoreboard_new(element_size);
+@@ -652,6 +711,22 @@ void qemu_plugin_scoreboard_free(struct qemu_plugin_scoreboard *score)
+     plugin_scoreboard_free(score);
+ }
+ 
++struct qemu_plugin_mem_buffer *qemu_plugin_mem_buffer_new(size_t capacity)
++{
++    return plugin_mem_buffer_new(capacity);
++}
++
++void qemu_plugin_mem_buffer_free(struct qemu_plugin_mem_buffer *buffer)
++{
++    plugin_mem_buffer_free(buffer);
++}
++
++uint64_t qemu_plugin_mem_buffer_overflow_count(
++    const struct qemu_plugin_mem_buffer *buffer)
++{
++    return buffer ? qatomic_read(&buffer->overflows) : 0;
++}
++
+ void *qemu_plugin_scoreboard_find(struct qemu_plugin_scoreboard *score,
+                                   unsigned int vcpu_index)
+ {
+@@ -694,4 +769,3 @@ uint64_t qemu_plugin_u64_sum(qemu_plugin_u64 entry)
+     }
+     return total;
+ }
+-
+diff --git a/plugins/core.c b/plugins/core.c
+index 1113bfe..321f72c 100644
+--- a/plugins/core.c
++++ b/plugins/core.c
+@@ -471,6 +471,38 @@ void plugin_register_vcpu_mem_cb(GArray **arr,
+     dyn_cb->regular = regular_cb;
+ }
+ 
++void plugin_register_vcpu_mem_buffered_cond_cb(
++    GArray **arr,
++    qemu_plugin_vcpu_mem_cb_t cb,
++    enum qemu_plugin_cb_flags flags,
++    enum qemu_plugin_mem_rw rw,
++    enum qemu_plugin_cond cond,
++    qemu_plugin_u64 entry,
++    uint64_t imm,
++    struct qemu_plugin_mem_buffer *buffer,
++    void *udata)
++{
++    static TCGHelperInfo info[4] = {
++        [QEMU_PLUGIN_CB_NO_REGS].flags = TCG_CALL_NO_RWG,
++        [QEMU_PLUGIN_CB_R_REGS].flags = TCG_CALL_NO_WG,
++        [QEMU_PLUGIN_CB_RW_REGS].flags = 0,
++        [QEMU_PLUGIN_CB_RW_REGS_PC].flags = 0,
++        [0 ... 3].typemask =
++            (dh_typemask(void, 0) | dh_typemask(i32, 1) |
++             (__builtin_types_compatible_p(qemu_plugin_meminfo_t, uint32_t)
++              ? dh_typemask(i32, 2) : dh_typemask(s32, 2)) |
++             dh_typemask(i64, 3) | dh_typemask(ptr, 4))
++    };
++    assert((unsigned)flags < ARRAY_SIZE(info));
++    struct qemu_plugin_dyn_cb *dyn_cb = plugin_get_dyn_cb(arr);
++    struct qemu_plugin_buffered_mem_cb buffered_cb = {
++        .userp = udata, .f.vcpu_mem = cb, .cond = cond, .entry = entry,
++        .imm = imm, .rw = rw, .info = &info[flags], .buffer = buffer,
++    };
++    dyn_cb->type = PLUGIN_CB_MEM_BUFFERED;
++    dyn_cb->buffered_mem = buffered_cb;
++}
++
+ /*
+  * Disable CFI checks.
+  * The callback function has been loaded from an external library so we do not
+@@ -712,6 +744,125 @@ void exec_inline_op(enum plugin_dyn_cb_type type,
+     }
+ }
+ 
++static bool plugin_cond_matches(enum qemu_plugin_cond cond,
++                                qemu_plugin_u64 entry, uint64_t imm,
++                                int cpu_index)
++{
++    char *ptr = entry.score->data->data;
++    size_t elem_size = g_array_get_element_size(entry.score->data);
++    uint64_t val = *(uint64_t *)(ptr + entry.offset +
++                                cpu_index * elem_size);
++
++    switch (cond) {
++    case QEMU_PLUGIN_COND_EQ:
++        return val == imm;
++    case QEMU_PLUGIN_COND_NE:
++        return val != imm;
++    case QEMU_PLUGIN_COND_LT:
++        return val < imm;
++    case QEMU_PLUGIN_COND_LE:
++        return val <= imm;
++    case QEMU_PLUGIN_COND_GT:
++        return val > imm;
++    case QEMU_PLUGIN_COND_GE:
++        return val >= imm;
++    case QEMU_PLUGIN_COND_ALWAYS:
++        return true;
++    case QEMU_PLUGIN_COND_NEVER:
++        return false;
++    default:
++        g_assert_not_reached();
++    }
++}
++
++static void plugin_mem_buffer_append(
++    struct qemu_plugin_buffered_mem_cb *cb, int cpu_index,
++    qemu_plugin_meminfo_t meminfo, uint64_t vaddr)
++{
++    char *element;
++    uint64_t *count;
++    size_t slot;
++    struct qemu_plugin_mem_buffer_entry *events;
++
++    if (!plugin_cond_matches(cb->cond, cb->entry, cb->imm, cpu_index)) {
++        return;
++    }
++    element = cb->buffer->score->data->data +
++              cpu_index * g_array_get_element_size(cb->buffer->score->data);
++    count = (uint64_t *)element;
++    slot = MIN(*count, cb->buffer->capacity);
++    events = (struct qemu_plugin_mem_buffer_entry *)(element +
++                                                     sizeof(*count));
++    events[slot] = (struct qemu_plugin_mem_buffer_entry){
++        .vaddr = vaddr,
++        .callback = (uintptr_t)cb->f.vcpu_mem,
++        .userp = (uintptr_t)cb->userp,
++        .meminfo = meminfo,
++        .cb_flags = tcg_call_to_qemu_plugin_cb_flags(cb->info->flags),
++    };
++    if (*count <= cb->buffer->capacity) {
++        (*count)++;
++    }
++}
++
++QEMU_DISABLE_CFI
++void qemu_plugin_flush_mem_buffers(CPUState *cpu)
++{
++    struct qemu_plugin_mem_buffer *buffer, *next;
++
++    QLIST_FOREACH_SAFE_RCU(buffer, &plugin.mem_buffers, entry, next) {
++        char *element = buffer->score->data->data +
++            cpu->cpu_index * g_array_get_element_size(buffer->score->data);
++        uint64_t *count = (uint64_t *)element;
++        uint64_t retained = MIN(*count, buffer->capacity);
++        struct qemu_plugin_mem_buffer_entry *events =
++            (struct qemu_plugin_mem_buffer_entry *)(element + sizeof(*count));
++
++        if (*count > buffer->capacity) {
++            qatomic_inc(&buffer->overflows);
++        }
++        for (uint64_t index = 0; index < retained; index++) {
++            qemu_plugin_vcpu_mem_cb_t cb =
++                (qemu_plugin_vcpu_mem_cb_t)(uintptr_t)events[index].callback;
++            qemu_plugin_set_cb_flags(cpu, events[index].cb_flags);
++            cb(cpu->cpu_index, events[index].meminfo,
++               events[index].vaddr,
++               (void *)(uintptr_t)events[index].userp);
++        }
++        *count = 0;
++    }
++    qemu_plugin_set_cb_flags(cpu, QEMU_PLUGIN_CB_NO_REGS);
++}
++
++struct qemu_plugin_mem_buffer *plugin_mem_buffer_new(size_t capacity)
++{
++    struct qemu_plugin_mem_buffer *buffer;
++    size_t element_size;
++
++    g_return_val_if_fail(capacity > 0, NULL);
++    g_return_val_if_fail(capacity <
++                         (SIZE_MAX - sizeof(uint64_t)) /
++                         sizeof(struct qemu_plugin_mem_buffer_entry), NULL);
++    element_size = sizeof(uint64_t) +
++                   (capacity + 1) *
++                   sizeof(struct qemu_plugin_mem_buffer_entry);
++    buffer = g_new0(struct qemu_plugin_mem_buffer, 1);
++    buffer->capacity = capacity;
++    buffer->score = plugin_scoreboard_new(element_size);
++    QLIST_INSERT_HEAD_RCU(&plugin.mem_buffers, buffer, entry);
++    return buffer;
++}
++
++void plugin_mem_buffer_free(struct qemu_plugin_mem_buffer *buffer)
++{
++    if (!buffer) {
++        return;
++    }
++    QLIST_REMOVE_RCU(buffer, entry);
++    plugin_scoreboard_free(buffer->score);
++    g_free(buffer);
++}
++
+ QEMU_DISABLE_CFI
+ void qemu_plugin_vcpu_mem_cb(CPUState *cpu, uint64_t vaddr,
+                              uint64_t value_low,
+@@ -744,6 +895,13 @@ void qemu_plugin_vcpu_mem_cb(CPUState *cpu, uint64_t vaddr,
+                 qemu_plugin_set_cb_flags(cpu, QEMU_PLUGIN_CB_NO_REGS);
+             }
+             break;
++        case PLUGIN_CB_MEM_BUFFERED:
++            if (rw & cb->buffered_mem.rw) {
++                plugin_mem_buffer_append(&cb->buffered_mem,
++                                         cpu->cpu_index,
++                                         make_plugin_meminfo(oi, rw), vaddr);
++            }
++            break;
+         case PLUGIN_CB_INLINE_ADD_U64:
+         case PLUGIN_CB_INLINE_STORE_U64:
+             if (rw & cb->inline_insn.rw) {
+@@ -847,6 +1005,7 @@ static void __attribute__((__constructor__)) plugin_init(void)
+     plugin.id_ht = g_hash_table_new(g_int64_hash, g_int64_equal);
+     plugin.cpu_ht = g_hash_table_new(g_int_hash, g_int_equal);
+     QLIST_INIT(&plugin.scoreboards);
++    QLIST_INIT(&plugin.mem_buffers);
+     plugin.scoreboard_alloc_size = 16; /* avoid frequent reallocation */
+     QTAILQ_INIT(&plugin.ctxs);
+     qht_init(&plugin.dyn_cb_arr_ht, plugin_dyn_cb_arr_cmp, 16,
+diff --git a/plugins/plugin.h b/plugins/plugin.h
+index c901016..0a4a27b 100644
+--- a/plugins/plugin.h
++++ b/plugins/plugin.h
+@@ -33,6 +33,7 @@ struct qemu_plugin_state {
+      */
+     GHashTable *cpu_ht;
+     QLIST_HEAD(, qemu_plugin_scoreboard) scoreboards;
++    QLIST_HEAD(, qemu_plugin_mem_buffer) mem_buffers;
+     size_t scoreboard_alloc_size;
+     DECLARE_BITMAP(mask, QEMU_PLUGIN_EV_MAX);
+     /*
+@@ -110,6 +111,17 @@ void plugin_register_vcpu_mem_cb(GArray **arr,
+                                  enum qemu_plugin_mem_rw rw,
+                                  void *udata);
+ 
++void plugin_register_vcpu_mem_buffered_cond_cb(
++    GArray **arr,
++    qemu_plugin_vcpu_mem_cb_t cb,
++    enum qemu_plugin_cb_flags flags,
++    enum qemu_plugin_mem_rw rw,
++    enum qemu_plugin_cond cond,
++    qemu_plugin_u64 entry,
++    uint64_t imm,
++    struct qemu_plugin_mem_buffer *buffer,
++    void *udata);
++
+ void exec_inline_op(enum plugin_dyn_cb_type type,
+                     struct qemu_plugin_inline_cb *cb,
+                     int cpu_index);
+@@ -120,6 +132,10 @@ struct qemu_plugin_scoreboard *plugin_scoreboard_new(size_t element_size);
+ 
+ void plugin_scoreboard_free(struct qemu_plugin_scoreboard *score);
+ 
++struct qemu_plugin_mem_buffer *plugin_mem_buffer_new(size_t capacity);
++
++void plugin_mem_buffer_free(struct qemu_plugin_mem_buffer *buffer);
++
+ /**
+  * qemu_plugin_fillin_mode_info() - populate mode specific info
+  * info: pointer to qemu_info_t structure
+diff --git a/system/cpus.c b/system/cpus.c
+index 97e5a5e..7d403b7 100644
+--- a/system/cpus.c
++++ b/system/cpus.c
+@@ -498,8 +498,91 @@ void cpus_kick_thread(CPUState *cpu)
+ #endif
+ }
+ 
++#include <execinfo.h>
++#include "exec/icount.h"
++#include "qemu/seqlock.h"
++#include "system/cpu-timers-internal.h"
++
++static QemuMutex det_dbg_lock;
++static FILE *det_dbg_file;
++static int det_dbg_state;
++#define DET_DBG_SLOTS 8192
++static uint64_t det_dbg_hash[DET_DBG_SLOTS];
++static uint64_t det_dbg_total;
++static pthread_once_t det_dbg_once = PTHREAD_ONCE_INIT;
++
++static void det_dbg_init(void)
++{
++    const char *path = getenv("DET_DEBUG_LOG");
++    qemu_mutex_init(&det_dbg_lock);
++    det_dbg_file = path ? fopen(path, "w") : NULL;
++    det_dbg_state = det_dbg_file ? 1 : 2;
++}
++
++void det_debug_event2(const char *what, void *addr);
++void det_debug_event2(const char *what, void *addr)
++{
++    void *frames[16];
++    int n;
++    uint64_t h = 1469598103934665603ULL;
++    uint32_t slot;
++    char tname[32] = "?";
++    bool isnew = false;
++
++    if (!icount_deterministic || !first_cpu || !first_cpu->thread ||
++        qemu_thread_is_self(first_cpu->thread)) {
++        return;
++    }
++    pthread_once(&det_dbg_once, det_dbg_init);
++    if (det_dbg_state != 1) {
++        return;
++    }
++    n = backtrace(frames, 16);
++    for (int i = 1; i < n; i++) {
++        h = (h ^ (uint64_t)(uintptr_t)frames[i]) * 1099511628211ULL;
++    }
++    h ^= (uint64_t)(uintptr_t)what;
++    h ^= (uint64_t)(uintptr_t)addr;
++    if (!h) {
++        h = 1;
++    }
++    pthread_getname_np(pthread_self(), tname, sizeof(tname));
++    qemu_mutex_lock(&det_dbg_lock);
++    det_dbg_total++;
++    slot = (uint32_t)(h % DET_DBG_SLOTS);
++    for (int probe = 0; probe < DET_DBG_SLOTS; probe++) {
++        uint32_t k = (slot + probe) % DET_DBG_SLOTS;
++        if (det_dbg_hash[k] == h) {
++            break;
++        }
++        if (!det_dbg_hash[k]) {
++            det_dbg_hash[k] = h;
++            isnew = true;
++            break;
++        }
++    }
++    if (det_dbg_total < 3000000) {
++        fprintf(det_dbg_file, "E %" PRIu64 " %s %016" PRIx64 " thr=%s run=%d icount=%" PRId64 " bias=%" PRId64 " addr=%p\n",
++                det_dbg_total, what, h, tname, runstate_is_running(),
++                (int64_t)qatomic_read(&timers_state.qemu_icount),
++                (int64_t)qatomic_read(&timers_state.qemu_icount_bias), addr);
++    }
++    if (isnew) {
++        fprintf(det_dbg_file, "NEW %s %016" PRIx64 "\n", what, h);
++        fflush(det_dbg_file);
++        if (addr) {
++            backtrace_symbols_fd(&addr, 1, fileno(det_dbg_file));
++        }
++        backtrace_symbols_fd(frames, n, fileno(det_dbg_file));
++        fputs("END\n", det_dbg_file);
++    }
++    fflush(det_dbg_file);
++    qemu_mutex_unlock(&det_dbg_lock);
++}
++
+ void qemu_cpu_kick(CPUState *cpu)
+ {
++    det_debug_event2("kick", NULL);
+     qemu_cond_broadcast(cpu->halt_cond);
+     if (cpus_accel->kick_vcpu_thread) {
+         cpus_accel->kick_vcpu_thread(cpu);
+diff --git a/system/vl.c b/system/vl.c
+index 061cbdf..3fdf037 100644
+--- a/system/vl.c
++++ b/system/vl.c
+@@ -450,6 +450,9 @@ static QemuOptsList qemu_icount_opts = {
+         }, {
+             .name = "sleep",
+             .type = QEMU_OPT_BOOL,
++        }, {
++            .name = "det",
++            .type = QEMU_OPT_BOOL,
+         }, {
+             .name = "rr",
+             .type = QEMU_OPT_STRING,
+diff --git a/util/qemu-timer.c b/util/qemu-timer.c
+index d93a020..23cf6d7 100644
+--- a/util/qemu-timer.c
++++ b/util/qemu-timer.c
+@@ -56,6 +56,7 @@ typedef struct QEMUClock {
+ } QEMUClock;
+ 
+ QEMUTimerListGroup main_loop_tlg;
++bool (*qemu_timer_virtual_gate)(void);
+ static QEMUClock qemu_clocks[QEMU_CLOCK_MAX];
+ 
+ /* A QEMUTimerList is a list of timers attached to a clock. More
+@@ -249,6 +250,26 @@ int64_t timerlist_deadline_ns(QEMUTimerList *timer_list)
+  * ignore whether or not the clock should be used in deadline
+  * calculations.
+  */
++void *det_next_vtimer(int64_t *expire);
++void *det_next_vtimer(int64_t *expire)
++{
++    QEMUClock *clock = qemu_clock_ptr(QEMU_CLOCK_VIRTUAL);
++    QEMUTimerList *timer_list;
++    void *cb = NULL;
++    *expire = -1;
++    QLIST_FOREACH(timer_list, &clock->timerlists, list) {
++        QEMUTimer *ts;
++        qemu_mutex_lock(&timer_list->active_timers_lock);
++        ts = timer_list->active_timers;
++        if (ts && (*expire < 0 || ts->expire_time < *expire)) {
++            *expire = ts->expire_time;
++            cb = (void *)ts->cb;
++        }
++        qemu_mutex_unlock(&timer_list->active_timers_lock);
++    }
++    return cb;
++}
++
+ int64_t qemu_clock_deadline_ns_all(QEMUClockType type, int attr_mask)
+ {
+     int64_t deadline = -1;
+@@ -457,11 +478,17 @@ void timer_del(QEMUTimer *ts)
+ 
+ /* modify the current timer so that it will be fired when current_time
+    >= expire_time. The corresponding callback will be called. */
++void det_debug_event2(const char *what, void *addr) __attribute__((weak));
++
+ void timer_mod_ns(QEMUTimer *ts, int64_t expire_time)
+ {
+     QEMUTimerList *timer_list = ts->timer_list;
+     bool rearm;
+ 
++    if (det_debug_event2 && timer_list->clock->type == QEMU_CLOCK_VIRTUAL) {
++        det_debug_event2("vtimer_mod", (void *)ts->cb);
++    }
++
+     qemu_mutex_lock(&timer_list->active_timers_lock);
+     timer_del_locked(timer_list, ts);
+     rearm = timer_mod_ns_locked(timer_list, ts, expire_time);
+@@ -480,6 +507,10 @@ void timer_mod_anticipate_ns(QEMUTimer *ts, int64_t expire_time)
+     QEMUTimerList *timer_list = ts->timer_list;
+     bool rearm = false;
+ 
++    if (det_debug_event2 && timer_list->clock->type == QEMU_CLOCK_VIRTUAL) {
++        det_debug_event2("vtimer_ant", (void *)ts->cb);
++    }
++
+     WITH_QEMU_LOCK_GUARD(&timer_list->active_timers_lock) {
+         if (ts->expire_time == -1 || ts->expire_time > expire_time) {
+             if (ts->expire_time != -1) {
+@@ -537,6 +568,9 @@ bool timerlist_run_timers(QEMUTimerList *timer_list)
+         break;
+     default:
+     case QEMU_CLOCK_VIRTUAL:
++        if (qemu_timer_virtual_gate && !qemu_timer_virtual_gate()) {
++            goto out;
++        }
+         break;
+     case QEMU_CLOCK_HOST:
+         if (!replay_checkpoint(CHECKPOINT_CLOCK_HOST)) {
+@@ -590,6 +624,9 @@ bool timerlist_run_timers(QEMUTimerList *timer_list)
+ 
+         /* run the callback (the timer list can be modified) */
+         qemu_mutex_unlock(&timer_list->active_timers_lock);
++        if (det_debug_event2 && timer_list->clock->type == QEMU_CLOCK_VIRTUAL) {
++            det_debug_event2("vtimer_run", (void *)cb);
++        }
+         cb(opaque);
+         qemu_mutex_lock(&timer_list->active_timers_lock);
+ 
+diff --git a/block/blkdet.c b/block/blkdet.c
+new file mode 100644
+index 0000000..b4f5b9c
+--- /dev/null
++++ b/block/blkdet.c
+@@ -0,0 +1,260 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++
++#include "qemu/osdep.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "qemu/main-loop.h"
++#include "qemu/coroutine.h"
++#include "qemu/queue.h"
++#include "qemu/aio.h"
++#include "block/block-io.h"
++#include "block/block_int.h"
++#include "block/blkdet.h"
++#include "qapi/error.h"
++#include "system/runstate.h"
++
++#define BLKDET_DELAY_NS 100000
++
++void det_debug_event2(const char *what, void *addr) __attribute__((weak));
++
++static uint64_t blkdet_qiov_hash(QEMUIOVector *qiov)
++{
++    uint64_t h = 1469598103934665603ULL;
++    for (int i = 0; i < qiov->niov; i++) {
++        const uint8_t *b = qiov->iov[i].iov_base;
++        for (size_t j = 0; j < qiov->iov[i].iov_len; j += 8) {
++            uint64_t v;
++            memcpy(&v, b + j, MIN(8, qiov->iov[i].iov_len - j));
++            h = (h ^ v) * 1099511628211ULL;
++        }
++    }
++    return h;
++}
++
++static FILE *blkdet_diag_file(void)
++{
++    static FILE *f;
++    static bool init;
++    if (!init) {
++        const char *p = getenv("DET_DEBUG_LOG");
++        init = true;
++        if (p) {
++            char *q = g_strdup_printf("%s.blk", p);
++            f = fopen(q, "w");
++            g_free(q);
++        }
++    }
++    return f;
++}
++
++static void blkdet_diag(const char *what, BlockDriverState *bs, int64_t off,
++                        int64_t bytes, uint64_t a, uint64_t b, bool imm)
++{
++    FILE *f = blkdet_diag_file();
++    if (f) {
++        fprintf(f, "%s %s off=%" PRId64 " len=%" PRId64 " h0=%016" PRIx64 " h1=%016" PRIx64 " imm=%d vt=%" PRId64 " thr_vcpu=%d\n",
++                what, bs->filename, off, bytes, a, b, imm,
++                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), qemu_in_vcpu_thread());
++        fflush(f);
++    }
++}
++
++int blkdet_sync_depth;
++
++typedef struct DetRequest {
++    Coroutine *co;
++    QEMUTimer *timer;
++    bool io_done;
++    bool parked;
++    bool immediate;
++    QLIST_ENTRY(DetRequest) next;
++} DetRequest;
++
++typedef struct BDRVBlkdetState {
++    QLIST_HEAD(, DetRequest) requests;
++    int drained;
++} BDRVBlkdetState;
++
++static int blkdet_open(BlockDriverState *bs, QDict *options, int flags,
++                       Error **errp)
++{
++    BDRVBlkdetState *s = bs->opaque;
++    int ret = bdrv_open_file_child(NULL, options, "image", bs, errp);
++
++    if (ret < 0) {
++        return ret;
++    }
++    QLIST_INIT(&s->requests);
++    s->drained = 0;
++    bs->supported_write_flags = BDRV_REQ_WRITE_UNCHANGED;
++    bs->supported_zero_flags = BDRV_REQ_WRITE_UNCHANGED;
++    return 0;
++}
++
++static int64_t coroutine_fn GRAPH_RDLOCK
++blkdet_co_getlength(BlockDriverState *bs)
++{
++    return bdrv_co_getlength(bs->file->bs);
++}
++
++static void blkdet_release(DetRequest *req)
++{
++    if (req->parked) {
++        req->parked = false;
++        aio_co_enter(qemu_get_aio_context(), req->co);
++    }
++}
++
++static void blkdet_deliver(void *opaque)
++{
++    DetRequest *req = opaque;
++    AioContext *ctx = qemu_get_aio_context();
++
++    while (!req->io_done) {
++        aio_poll(ctx, true);
++    }
++    blkdet_release(req);
++}
++
++static void coroutine_fn blkdet_arm(BlockDriverState *bs, DetRequest *req)
++{
++    BDRVBlkdetState *s = bs->opaque;
++
++    req->co = qemu_coroutine_self();
++    req->io_done = false;
++    req->parked = false;
++    req->immediate = blkdet_sync_depth > 0 || s->drained > 0 ||
++                     !runstate_is_running();
++    req->timer = NULL;
++    QLIST_INSERT_HEAD(&s->requests, req, next);
++    if (!req->immediate) {
++        req->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, blkdet_deliver, req);
++        timer_mod_ns(req->timer,
++                     qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + BLKDET_DELAY_NS);
++    }
++}
++
++static int coroutine_fn blkdet_finish(DetRequest *req, int ret)
++{
++    req->io_done = true;
++    if (!req->immediate) {
++        req->parked = true;
++        qemu_coroutine_yield();
++    }
++    if (req->timer) {
++        timer_free(req->timer);
++        req->timer = NULL;
++    }
++    QLIST_REMOVE(req, next);
++    return ret;
++}
++
++static void blkdet_drain_begin(BlockDriverState *bs)
++{
++    BDRVBlkdetState *s = bs->opaque;
++    DetRequest *req;
++    DetRequest *tmp;
++
++    s->drained++;
++    QLIST_FOREACH_SAFE(req, &s->requests, next, tmp) {
++        req->immediate = true;
++        if (req->timer) {
++            timer_del(req->timer);
++        }
++        blkdet_release(req);
++    }
++}
++
++static void blkdet_drain_end(BlockDriverState *bs)
++{
++    BDRVBlkdetState *s = bs->opaque;
++
++    s->drained--;
++}
++
++static int coroutine_fn GRAPH_RDLOCK
++blkdet_co_preadv(BlockDriverState *bs, int64_t offset, int64_t bytes,
++                 QEMUIOVector *qiov, BdrvRequestFlags flags)
++{
++    DetRequest req;
++    int ret;
++    uint64_t h1, h2;
++
++    blkdet_arm(bs, &req);
++    ret = bdrv_co_preadv(bs->file, offset, bytes, qiov, flags);
++    h1 = blkdet_qiov_hash(qiov);
++    ret = blkdet_finish(&req, ret);
++    h2 = blkdet_qiov_hash(qiov);
++    blkdet_diag(h1 == h2 ? "R" : "RMOD", bs, offset, bytes, h1, h2, req.immediate);
++    return ret;
++}
++
++static int coroutine_fn GRAPH_RDLOCK
++blkdet_co_pwritev(BlockDriverState *bs, int64_t offset, int64_t bytes,
++                  QEMUIOVector *qiov, BdrvRequestFlags flags)
++{
++    DetRequest req;
++    int ret;
++    uint64_t h0, h1;
++
++    h0 = blkdet_qiov_hash(qiov);
++    blkdet_arm(bs, &req);
++    ret = bdrv_co_pwritev(bs->file, offset, bytes, qiov, flags);
++    h1 = blkdet_qiov_hash(qiov);
++    blkdet_diag(h0 == h1 ? "W" : "WMOD", bs, offset, bytes, h0, h1, req.immediate);
++    return blkdet_finish(&req, ret);
++}
++
++static int coroutine_fn GRAPH_RDLOCK
++blkdet_co_pwrite_zeroes(BlockDriverState *bs, int64_t offset, int64_t bytes,
++                        BdrvRequestFlags flags)
++{
++    DetRequest req;
++
++    blkdet_arm(bs, &req);
++    return blkdet_finish(&req, bdrv_co_pwrite_zeroes(bs->file, offset, bytes,
++                                                     flags));
++}
++
++static int coroutine_fn GRAPH_RDLOCK
++blkdet_co_pdiscard(BlockDriverState *bs, int64_t offset, int64_t bytes)
++{
++    DetRequest req;
++
++    blkdet_arm(bs, &req);
++    return blkdet_finish(&req, bdrv_co_pdiscard(bs->file, offset, bytes));
++}
++
++static int coroutine_fn GRAPH_RDLOCK blkdet_co_flush(BlockDriverState *bs)
++{
++    DetRequest req;
++
++    blkdet_arm(bs, &req);
++    return blkdet_finish(&req, bdrv_co_flush(bs->file->bs));
++}
++
++static BlockDriver bdrv_blkdet = {
++    .format_name            = "blkdet",
++    .instance_size          = sizeof(BDRVBlkdetState),
++    .is_filter              = true,
++
++    .bdrv_open              = blkdet_open,
++    .bdrv_child_perm        = bdrv_default_perms,
++    .bdrv_co_getlength      = blkdet_co_getlength,
++
++    .bdrv_co_preadv         = blkdet_co_preadv,
++    .bdrv_co_pwritev        = blkdet_co_pwritev,
++    .bdrv_co_pwrite_zeroes  = blkdet_co_pwrite_zeroes,
++    .bdrv_co_pdiscard       = blkdet_co_pdiscard,
++    .bdrv_co_flush          = blkdet_co_flush,
++
++    .bdrv_drain_begin       = blkdet_drain_begin,
++    .bdrv_drain_end         = blkdet_drain_end,
++};
++
++static void bdrv_blkdet_init(void)
++{
++    bdrv_register(&bdrv_blkdet);
++}
++
++block_init(bdrv_blkdet_init);
+diff --git a/include/block/blkdet.h b/include/block/blkdet.h
+new file mode 100644
+index 0000000..2c85473
+--- /dev/null
++++ b/include/block/blkdet.h
+@@ -0,0 +1,8 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++
++#ifndef BLOCK_BLKDET_H
++#define BLOCK_BLKDET_H
++
++extern int blkdet_sync_depth;
++
++#endif
