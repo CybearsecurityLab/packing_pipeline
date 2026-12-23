@@ -5,11 +5,15 @@ PELock GUI Automation Wrapper - Using Base GUI Wrapper
 import time
 import traceback
 from pathlib import Path
-from base_gui import BaseGUI
 import pygetwindow as gw
+import win32gui
+import win32process
+from base_gui import BaseGUI, activate_window
 
 
 MAIN_WINDOW = "PELock Demo"
+DEMO_BOX = "Demo version"
+LANGUAGE_PICKER = "Please select language file"
 
 
 class PELock(BaseGUI):
@@ -25,12 +29,10 @@ class PELock(BaseGUI):
     """
 
     WAIT_DURATION = 60  # seconds
+    DEMO_BOX_SECONDS = 8  # the box normally closes by itself
 
     # Extra file picker patterns PELock may use
     FILE_PICKER_PATTERNS = BaseGUI.FILE_PICKER_PATTERNS + [
-        "Please select language file",
-        "pelock",
-        "PELock",
         "Ouvrir",  # French
         "Abrir",  # Spanish
         "Öffnen",  # German
@@ -41,6 +43,51 @@ class PELock(BaseGUI):
 
     def get_packer_name(self):
         return "pelock_v2.40"
+
+    def _own_window(self, title):
+        """Visible window of the launched process whose title starts with ``title``."""
+        found = []
+
+        def collect(hwnd, _):
+            if (
+                win32gui.IsWindowVisible(hwnd)
+                and win32gui.GetWindowText(hwnd).startswith(title)
+                and win32process.GetWindowThreadProcessId(hwnd)[1] == self.process.pid
+            ):
+                found.append(hwnd)
+            return True
+
+        win32gui.EnumWindows(collect, None)
+        return found[0] if found else None
+
+    def wait_until_usable(self, timeout=60):
+        """Wait for the main window to accept clicks.
+
+        A modal demo box keeps it disabled at first. Keys go only to a window of
+        PELock: a blind Enter opened the Start menu when the taskbar had focus.
+        """
+        import pyautogui
+
+        deadline = time.time() + timeout
+        close_box_at = None
+        while time.time() < deadline:
+            picker = self._own_window(LANGUAGE_PICKER)
+            box = self._own_window(DEMO_BOX)
+            main = self._own_window(MAIN_WINDOW)
+            if picker:
+                activate_window(gw.Win32Window(picker))
+                pyautogui.press("enter")
+            elif box:
+                close_box_at = close_box_at or time.time() + self.DEMO_BOX_SECONDS
+                if time.time() >= close_box_at:
+                    print("[INFO] Closing the demo box...")
+                    self.dismiss_dialog(box)
+            elif main and win32gui.IsWindowEnabled(main):
+                self.window = gw.Win32Window(main)
+                self._record_window_pid(main)
+                return True
+            time.sleep(0.5)
+        return False
 
     def find_file_picker_window(self, timeout=10):
         """Override to debug-print all visible window titles when picker not found."""
@@ -92,8 +139,6 @@ class PELock(BaseGUI):
         Returns:
             bool: True if successful, False otherwise
         """
-        import pyautogui
-
         input_file = None
 
         try:
@@ -119,16 +164,8 @@ class PELock(BaseGUI):
                 print("[ERROR] Failed to launch application")
                 return False
 
-            # Step 3: Language file picker appears on launch — press Enter to accept default
-            print("\n[INFO] Dismissing language file picker (Enter)...")
-            time.sleep(1.5)
-            pyautogui.press("enter")
-            time.sleep(1.0)
-
-            # Step 4: Find the main PELock window
-            # A "Demo version" box of the same process comes first and closes by
-            # itself, so the main window must be found by its title.
-            if not self.find_window(window_title=MAIN_WINDOW, timeout=30):
+            # Step 3-4: Get past the start-up boxes to the main window
+            if not self.wait_until_usable():
                 print("[ERROR] Could not find PELock window")
                 return False
 

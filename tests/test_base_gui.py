@@ -187,3 +187,35 @@ def test_alienyze_stops_waiting_when_the_program_closed_itself(base, monkeypatch
     wrapper.find_control = lambda _id: looks.append(1)
     assert wrapper.wait_for_protection_complete(str(tmp_path / "a.exe")) is None
     assert "closed itself" in capsys.readouterr().out and len(looks) < 20
+
+
+@pytest.mark.parametrize("closes_itself", [True, False])
+def test_pelock_waits_for_the_demo_box_and_never_types_blindly(
+        gui, base, monkeypatch, tmp_path, closes_itself):
+    pelock = sys.modules["pelock"]
+    titles = {5: "PELock Demo v2.11", 6: "Demo version", 7: "Search"}
+    windows, looks = [5, 6, 7], []
+
+    def enum(callback, extra):
+        looks.append(1)
+        if closes_itself and len(looks) == 9:
+            windows.remove(6)
+        for hwnd in list(windows):
+            callback(hwnd, extra)
+
+    monkeypatch.setattr(pelock, "time", base.time)
+    monkeypatch.setattr(pelock, "win32process", SimpleNamespace(
+        GetWindowThreadProcessId=lambda h: (0, 99 if h == 7 else 42)))
+    monkeypatch.setattr(pelock, "win32gui", SimpleNamespace(
+        IsWindowVisible=lambda h: True, GetWindowText=titles.get, EnumWindows=enum,
+        IsWindowEnabled=lambda h: 6 not in windows))
+    monkeypatch.setattr(pelock, "gw", SimpleNamespace(Win32Window=lambda h: h))
+    typed = []
+    monkeypatch.setitem(sys.modules, "pyautogui", SimpleNamespace(press=typed.append))
+    wrapper = gui.PELock("m.yaml", str(tmp_path))
+    wrapper.process = SimpleNamespace(pid=42)
+    monkeypatch.setattr(wrapper, "_record_window_pid", lambda _h: None)
+    closed = []
+    monkeypatch.setattr(wrapper, "dismiss_dialog", lambda h: (closed.append(h), windows.remove(h)))
+    assert wrapper.wait_until_usable() and wrapper.window == 5
+    assert typed == [] and closed == ([] if closes_itself else [6])
