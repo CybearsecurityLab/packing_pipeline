@@ -68,6 +68,7 @@ table inet corpus {
         ct state established,related accept
         icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit } accept
         udp sport 68 udp dport 67 accept
+        ip daddr $admin tcp sport 22 accept
 $([ -z "$dns" ] || echo "        ip daddr $dns meta l4proto { tcp, udp } th dport 53 accept")
 $([ -z "$nas" ] || echo "        ip daddr $nas tcp dport 445 accept")
 $([ "$web" = 0 ] || echo "        tcp dport { 80, 443 } accept")
