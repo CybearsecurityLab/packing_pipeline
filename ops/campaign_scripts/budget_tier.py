@@ -51,11 +51,14 @@ def merge(verdicts: Path, higher: Path, output: Path) -> int:
     output.mkdir(parents=True, exist_ok=True)
     for old in output.glob("*.json"):
         old.unlink()
-    better = {name for name, verdict in load(higher).items() if not failed(verdict)}
-    names = {path.name for path in verdicts.glob("*.json")}
-    for name in sorted(names | better):
-        shutil.copyfile((higher if name in better else verdicts) / name, output / name)
-    print(f"{len(names | better)} verdicts, {len(better)} from the higher tier -> {output}")
+    lower = {verdict["sample_file"]: name for name, verdict in load(verdicts).items()}
+    better = {verdict["sample_file"]: name for name, verdict in load(higher).items()
+              if not failed(verdict)}
+    for sample in sorted(lower.keys() | better.keys()):
+        source = higher / better[sample] if sample in better else verdicts / lower[sample]
+        shutil.copyfile(source, output / lower.get(sample, source.name))
+    print(f"{len(lower.keys() | better.keys())} verdicts, {len(better)} from the higher tier "
+          f"-> {output}")
     return 0
 
 

@@ -65,7 +65,7 @@ table inet corpus {
     }
     chain output {
         type filter hook output priority 0; policy drop;
-        meta skuid 61184-65519 counter reject
+        meta skuid 61184-65519 counter log prefix "corpus-sandbox-out " flags skuid reject
         oif lo accept
         ct state established,related accept
         icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit } accept
@@ -75,6 +75,7 @@ $([ -z "$dns" ] || echo "        ip daddr $dns meta l4proto { tcp, udp } th dpor
 $([ -z "$ntp" ] || echo "        ip daddr $ntp udp dport 123 accept")
 $([ -z "$nas" ] || echo "        ip daddr $nas tcp dport 445 accept")
 $([ "$web" = 0 ] || echo "        tcp dport { 80, 443 } accept")
+        limit rate 30/minute burst 30 packets log prefix "corpus-out " flags skuid
         counter reject with icmpx admin-prohibited
     }
 }

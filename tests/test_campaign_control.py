@@ -74,7 +74,8 @@ class ArchiveTests(unittest.TestCase):
             lmt.VERDICTS.mkdir()
             for attempt in ("first", "second"):
                 for name in ("a", "b"):
-                    (lmt.VERDICTS / f"{name}.json").write_text(json.dumps({"n": attempt}))
+                    (lmt.VERDICTS / f"{name}.json").write_text(json.dumps(
+                        {"n": attempt, "sample_file": f"{name}.exe"}))
                 lmt.archive_failed([{"sample_file": "a.exe"}])
             self.assertTrue((lmt.VERDICTS / "b.json").exists())
             archive = Path(f"{directory}/verdicts.rerun-failed")
