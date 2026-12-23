@@ -145,7 +145,7 @@ sudo chown -R resbears:resbears /home/resbears /data
 ### What was NOT archived (regenerable), and how to get it back
 
 From `EXCLUDED_FILES.tsv`, about 1.26 TB:
-- **Raw traces**: `trace.jsonl`, `trace.jsonl.zst`, `vm.trace.*`, `*.trace.jsonl`, `dettrace.log`, and `.jsonl` files over 1 GB. That's 960 GB of `trace.jsonl` alone. Rerunning the run regenerates them: the backend is deterministic (icount), so a rerun gives a byte-identical trace. The verdicts and classifications derived from them **are** archived.
+- **Raw traces**: `trace.jsonl`, `trace.jsonl.zst`, `vm.trace.*`, `*.trace.jsonl`, `dettrace.log`, and `.jsonl` files over 1 GB. That's 960 GB of `trace.jsonl` alone. Rerunning the run regenerates them: a rerun from the same snapshot gives the same events, apart from rare small differences in very long runs (see ISOLATION.md). The verdicts and classifications derived from them **are** archived.
 - **Per-run disposable disks**: `work.qcow2`, `fixture.work.qcow2`, `run.qcow2`, `staged.qcow2` (except under `cert*`), `delivery.iso`.
 - `/data/swapfile`, `.venv`, `.panda-venv`, `target/`, `__pycache__`, `~/.cache`, `~/.rustup`, the cargo registry, the agent git worktrees (their branches are on GitHub as `archive/*`).
 - **EMBER raw feature dumps and the HF cache**, `/data/ember2024/raw` and `/data/ember2024/hf_cache` (65 GB). Re-download the HuggingFace dataset `joyce8/EMBER2024`. `/data/ember2024/download_win32.py` does this, and it is in `07_data_results`.

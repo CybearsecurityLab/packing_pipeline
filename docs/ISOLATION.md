@@ -94,6 +94,19 @@ Check it in this order, with benign inputs first:
 3. **Repeat agreement**: run each sample twice (`MALWARE_REPS=2`). `events_sha256` in `rep_diag` must be equal. It ends at the stop marker. Do not use `trace_sha256` for this: it also covers what the guest did until the host stopped it.
 4. **Old against new**: `python3 ops/isolation/compare_verdicts.py OLD_DIR NEW_DIR` lists every difference.
 
+## Accuracy and speed measured on the new VM (December 2026)
+
+32 vCPU, 128 GB RAM, sandbox on, benign packed samples only, compared with the old host's archive.
+
+- **Labels:** 13 of 13 samples (TYPE_I to IV, V-F, VI-B, VI-F and one without unpacking) gave the archived Type, layers and frames in every run.
+- **Events:** for the 12 samples at the 100M budget, every event counter equals the archive and both repetitions have the same `events_sha256`. Two of them reproduce the archived trace file byte for byte.
+- **TYPE_V-F sample** (102M events, ends by idle): same executed blocks, 202 more writes than the archive. In 5 of 50 runs here it recorded 40 fewer writes than in the others. Type, layers and frames never changed. The cause of either difference is not known.
+- **Whole-machine counters** differ slightly from the old host in runs that reach the guest budget, by the same amount in every run. The delivery CD tool version and the time zone are ruled out; the cause is not known. The archive itself varies in three launcher-marker counters for 58 of 207 payloads.
+- **Cold boots do not repeat.** Two boots with the same disk and the same fixed start time gave different process ids and event counts. The cause was not isolated. Labels do not depend on it, because every sample resumes a saved RAM snapshot. The certification fixture does cold-boot, so judge it by its checks (`validated`, all tiers), never by its hash. A rebuilt snapshot is a different guest: keep the snapshot files, and re-check known answers after replacing one.
+- **Speed:** 336 s for one guest at the 100M budget and 344 s for each of 24. The TYPE_V-F sample took 2,805 s with 16 guests, against 4,390 to 4,450 s on the old host.
+- **Memory:** 3.7 to 4.2 GB per guest at the 100M budget, near 7 GB at the 1B budget and in cold boots.
+- **Throughput:** about 60 to 95 samples/h with 16 guests at the 1B budget, scaled from the EMBER timings (mean 1,048 s per guest). Plan with 60.
+
 ## What remains
 
 - A kernel bug reachable through the allowed system calls would reach the VM's kernel. The Proxmox boundary is then the last line. Keep the kernel updated and use nothing else on this VM.
