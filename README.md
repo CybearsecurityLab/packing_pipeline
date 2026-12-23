@@ -94,10 +94,18 @@ wsl --install -d Ubuntu-26.04
 # Reboot if prompted
 ```
 
-The manifest calls the distro by the exact name `Ubuntu-26.04`, as `root`, and `wrapper/pezor_wrap.sh` expects PEzor in `/opt/PEzor`. PEzor's own `install.sh` installs the toolchain (clang, mingw-w64, cmake, Go, mono) and builds donut, keystone, sgn and wclang:
-```powershell
-wsl -d Ubuntu-26.04 -u root -- bash -c "apt-get update && apt-get install -y git sudo && git clone https://github.com/phra/PEzor.git /opt/PEzor && cd /opt/PEzor && bash install.sh"
+The manifest calls the distro by the exact name `Ubuntu-26.04`, as `root`, and `wrapper/pezor_wrap.sh` expects PEzor in `/opt/PEzor`. PEzor's own `install.sh` installs the toolchain (clang, mingw-w64, cmake, Go, mono) and builds donut, keystone, sgn and wclang. Open a root shell with `wsl -d Ubuntu-26.04 -u root` and run:
+```bash
+apt-get update && apt-get install -y git sudo
+git clone https://github.com/phra/PEzor.git /opt/PEzor && cd /opt/PEzor
+export PIP_BREAK_SYSTEM_PACKAGES=1 CMAKE_POLICY_VERSION_MINIMUM=3.5
+sed -i 's#^go install github.com/EgeBalci/sgn@latest#(git clone -b 2.0 https://github.com/EgeBalci/sgn.git /root/sgn \&\& cd /root/sgn \&\& go build -o /root/go/bin/sgn .)#' install.sh
+bash install.sh
 ```
+
+- `PIP_BREAK_SYSTEM_PACKAGES=1`: Ubuntu 26.04 refuses system-wide `pip3 install` otherwise.
+- `CMAKE_POLICY_VERSION_MINIMUM=3.5`: its CMake rejects the old keystone and wclang build files otherwise.
+- sgn must be tag `2.0`. Current sgn is written in Rust or needs `-i` for the input file, which `PEzor.sh` does not pass.
 
 Verify with `wsl --status` — you should see `Default Version: 2`.
 
