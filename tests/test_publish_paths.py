@@ -23,6 +23,7 @@ WRITERS = {"move", "copy", "copy2", "copyfile", "copyfileobj", "copytree", "repl
            "rename", "link", "symlink", "write_bytes", "hardlink_to", "symlink_to"}
 
 ALLOWED = {
+    ("wrapper/themida_gui.py", "restore_crlf", "path.write_bytes"),
     ("utils/packer_runner.py", "_keep_staged", "replace_file"),
     ("utils/packer_runner.py", "_copy_writable", "shutil.copyfile"),
     ("utils/packer_runner.py", "_private_copy", "shutil.copytree"),

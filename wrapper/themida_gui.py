@@ -11,15 +11,18 @@ Themida is GUI-only with no CLI interface. This wrapper:
   7. Closes the application
 """
 
+import subprocess
 import time
 import traceback
 import pyautogui
 import pyperclip
+import win32gui
 from pathlib import Path
 from base_gui import BaseGUI, activate_window
 
 # Window title fragment to locate the main Themida window
 WINDOW_TITLE = "Themida x86"
+STARTUP_TIMEOUT = 90
 
 # --- Percentage-based coordinates within the client area ---
 # Derived from screenshot: 1196×955 window, title bar ~30px
@@ -30,9 +33,21 @@ INPUT_FILENAME_FIELD_Y = 0.38
 OUTPUT_FILENAME_FIELD_X = 0.61
 OUTPUT_FILENAME_FIELD_Y = 0.41
 
-# Toolbar "Protect" button (5th item in toolbar row)
-PROTECT_BTN_X = 0.27
-PROTECT_BTN_Y = 0.15
+# Protect is the last button of the left toolbar, whose width is fixed
+PROTECT_BTN_X = 0.88
+
+
+def restore_crlf(directory):
+    """Give Themida's custom VM files their CRLF line endings back.
+
+    The packers repository stores them with LF. Themida checks each file at
+    start and stops with "... is corrupted. Please, reinstall it again".
+    """
+    for path in sorted(Path(directory).rglob("*.vm")):
+        data = path.read_bytes()
+        fixed = data.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+        if fixed != data:
+            path.write_bytes(fixed)
 
 
 class ThemidaGUI(BaseGUI):
@@ -115,35 +130,33 @@ class ThemidaGUI(BaseGUI):
         Base terminate() only kills the launched PID; Themida spawns children
         during protection that must also be killed.
         """
-        import subprocess as sp
-
-        # Safety net: free the global input lock on every exit path (this
-        # override does not call super().close_application()).
-        self.release_input()
-
         print("[INFO] Closing Themida (taskkill /F /IM Themida.exe /T)...")
         try:
-            sp.run(
+            subprocess.run(
                 ["taskkill", "/F", "/IM", "Themida.exe", "/T"],
                 capture_output=True,
             )
-            print("[INFO] taskkill issued for Themida.exe")
         except Exception as e:
             print(f"[WARNING] taskkill failed: {e}")
-
-        # Also terminate the tracked process handle if still alive
-        try:
-            if self.process and self.process.poll() is None:
-                self.process.kill()
-        except Exception:
-            pass
-
-        self.process = None
-        self.window = None
+        super().close_application(SHORT_TIMEOUT)
 
     # ------------------------------------------------------------------ #
     #  Click Protect                                                        #
     # ------------------------------------------------------------------ #
+
+    def main_toolbar_rect(self):
+        """Screen rectangle of the toolbar with New, Open, Save and Protect."""
+        bars = []
+
+        def collect(hwnd, _):
+            if win32gui.GetClassName(hwnd) == "TdxBarControl":
+                bars.append(win32gui.GetWindowRect(hwnd))
+            return True
+
+        win32gui.EnumChildWindows(self.window._hWnd, collect, None)
+        if not bars:
+            raise RuntimeError("Themida toolbar not found")
+        return min(bars)
 
     def click_protect(self) -> bool:
         """Click the Protect button in the Themida toolbar."""
@@ -153,10 +166,9 @@ class ThemidaGUI(BaseGUI):
         try:
             activate_window(self.window)
             time.sleep(0.3)
-            self.click_at_percent(
-                PROTECT_BTN_X,
-                PROTECT_BTN_Y,
-                description="Protect toolbar button",
+            left, top, right, bottom = self.main_toolbar_rect()
+            pyautogui.click(
+                left + int((right - left) * PROTECT_BTN_X), (top + bottom) // 2
             )
             time.sleep(0.5)
             print("[ACTION] Protect clicked")
@@ -286,18 +298,21 @@ class ThemidaGUI(BaseGUI):
             if not self.load_packer_info():
                 return False
 
+            restore_crlf(self.get_exe_path().parent / "custom_vms")
+
             # Step 2: Launch application
             if not self.launch_application():
                 return False
 
             # Step 3: Find main window
             if not self.find_window(
-                window_title=WINDOW_TITLE, timeout=self.LONG_TIMEOUT
+                window_title=WINDOW_TITLE, timeout=STARTUP_TIMEOUT
             ):
-                print("[WARNING] Could not find Themida main window; continuing anyway")
-            else:
-                self.center_window_on_monitor(monitor_number=0)
-                time.sleep(0.5)
+                print("[ERROR] Could not find the Themida main window")
+                self.close_application()
+                return False
+            self.center_window_on_monitor(monitor_number=0)
+            time.sleep(0.5)
 
             # Step 4: Build output path and fill fields
             if not file_path:
@@ -321,6 +336,10 @@ class ThemidaGUI(BaseGUI):
                 return False
 
             self.dismiss_warning_dialog()
+            if not self.find_process_window("TfrmProtect", timeout=30):
+                print("[ERROR] Themida did not open its Protect window")
+                self.cleanup_on_failure(str(input_path))
+                return False
 
             # Step 6: Wait for output file to stabilise
             protected_file = self.wait_for_protection_complete(str(output_path))

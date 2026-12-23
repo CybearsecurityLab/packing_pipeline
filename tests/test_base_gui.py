@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+ALIEN_CLASS = "AlienyzeProtector"
 
 
 @pytest.fixture
@@ -128,3 +129,50 @@ def test_every_job_ends_with_its_packer_closed(gui, base, monkeypatch, tmp_path)
         sha_gate=gui.ShaGate(tmp_path / "packed_sources", pipeline="gui"))
     assert runner.run_single("mew", source) is False
     assert len(closed) == 1 and not base._ACTIVE_WRAPPERS
+
+
+def test_themida_vm_files_get_their_crlf_back(gui, tmp_path):
+    themida = sys.modules["themida_gui"]
+    for name, data in (("lf.vm", b"a\nb\n"), ("crlf.vm", b"a\r\nb\r\n"), ("other.txt", b"a\n")):
+        (tmp_path / name).write_bytes(data)
+    themida.restore_crlf(tmp_path)
+    themida.restore_crlf(tmp_path)
+    assert (tmp_path / "lf.vm").read_bytes() == b"a\r\nb\r\n"
+    assert (tmp_path / "crlf.vm").read_bytes() == b"a\r\nb\r\n"
+    assert (tmp_path / "other.txt").read_bytes() == b"a\n"
+
+
+@pytest.mark.parametrize("status, written, expected", [
+    ("Finished 21% file size reduction.\n", True, "app.alien.exe"),
+    ("Finished 21% file size reduction.\n", False, None),
+    ("Error: invalid sub system.", False, None)])
+def test_alienyze_result_comes_from_its_status_panel(
+        gui, base, monkeypatch, tmp_path, status, written, expected):
+    alienyze = sys.modules["alienyze_protector"]
+    monkeypatch.setattr(alienyze, "time", base.time)
+    monkeypatch.setattr(alienyze, "win32gui", SimpleNamespace(
+        GetWindowText=lambda _control: status))
+    wrapper = getattr(gui, ALIEN_CLASS)("m.yaml", str(tmp_path))
+    monkeypatch.setattr(wrapper, "find_control", lambda _id: 5)
+    monkeypatch.setattr(wrapper, "is_file_locked", lambda _p: False)
+    source = tmp_path / "app.exe"
+    source.write_bytes(b"MZ")
+    if written:
+        (tmp_path / "app.alien.exe").write_bytes(b"MZ2")
+    result = wrapper.wait_for_protection_complete(str(source))
+    assert (Path(result).name if result else None) == expected
+
+
+@pytest.mark.parametrize("box, changed, refused", [
+    (True, False, True), (True, True, False), (False, False, False)])
+def test_shrinker_refusal_needs_a_warning_and_an_unchanged_file(
+        gui, base, monkeypatch, tmp_path, box, changed, refused):
+    source = tmp_path / "app.exe"
+    source.write_bytes(b"MZ")
+    before = base._sha256_file(source)
+    if changed:
+        source.write_bytes(b"MZ packed")
+    wrapper = gui.Shrinker("m.yaml", str(tmp_path))
+    monkeypatch.setattr(wrapper, "find_process_window", lambda *_a, **_k: box or None)
+    monkeypatch.setattr(wrapper, "is_file_locked", lambda _p: False)
+    assert wrapper.refused(source, before) is refused
