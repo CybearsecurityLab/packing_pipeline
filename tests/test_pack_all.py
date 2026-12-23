@@ -39,13 +39,13 @@ class Project:
             path.parent.mkdir()
             path.write_text(SCRIPT.format(stage=stage))
 
-    def run(self, cli, gui):
+    def run(self, cli, gui, *options):
         def plan(rows=(), complete=True, code=0):
             return {"rows": rows if rows is None else list(rows), "complete": complete,
                     "code": code}
         (self.root / "plan.json").write_text(json.dumps({"CLI": plan(**cli), "GUI": plan(**gui)}))
         (self.root / "calls.jsonl").unlink(missing_ok=True)
-        code = main.main(["pack-all", "--workers", "3"])
+        code = main.main(["pack-all", "--workers", "3", *options])
         calls = [json.loads(x) for x in (self.root / "calls.jsonl").read_text().splitlines()]
         return code, calls
 
@@ -132,7 +132,7 @@ def test_failures_and_missing_packers_give_a_nonzero_exit(project):
 
 def test_only_one_run_at_a_time(project):
     project.audit.mkdir(parents=True)
-    with file_lock(project.audit / "pack_all.lock", 0):
+    with file_lock(project.audit / "pack_all_gui.lock", 0):
         assert main.main(["pack-all"]) == 2
     assert not (project.root / "calls.jsonl").exists()
 
@@ -206,3 +206,23 @@ def test_single_runs_and_pack_all_have_the_same_defaults(monkeypatch):
 def test_the_gui_stage_gets_no_worker_option(project):
     _code, calls = project.run({"rows": [row("upx", 1)]}, {"rows": [row("mew", 1)]})
     assert "--workers" in calls[0][1] and "--workers" not in calls[1][1]
+
+
+def test_the_stages_can_run_apart_and_share_one_run(project, capsys):
+    code, calls = project.run({"rows": [row("upx", 2)]}, {}, "--stage", "cli")
+    assert code == 0 and [c[0] for c in calls] == ["CLI"]
+    assert "other stage" in capsys.readouterr().out
+    assert project.summary()["complete"] is False
+    with file_lock(project.audit / "pack_all_cli.lock", 0):
+        code, gui_calls = project.run({}, {"rows": [row("mew", 1)]}, "--stage", "gui")
+    assert code == 0 and [c[0] for c in gui_calls] == ["GUI"]
+    assert _since(gui_calls[0]) == _since(calls[0])
+    assert project.summary()["complete"] is True
+    assert [p["packer"] for p in project.summary()["packers"]] == ["upx", "mew"]
+
+
+def test_files_a_packer_refuses_are_no_failures(project, capsys):
+    code, _ = project.run({"rows": [{**row("upx", 1), "not_supported": 5}]}, {})
+    assert code == 0
+    assert project.summary()["packers"][0]["not_supported"] == 5
+    assert "Not supported" in capsys.readouterr().out

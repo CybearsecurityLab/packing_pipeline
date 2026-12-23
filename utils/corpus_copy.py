@@ -31,7 +31,7 @@ except ImportError:
 
 MARKER = "corpus_copy.json"
 STATE_FILES = ("manifest.jsonl", "published_shas.jsonl", "benign_shas.json",
-               "pack_all_summary.json", "size_report.csv")
+               "pack_all_summary.json", "size_report.csv", "not_supported.jsonl")
 CHUNK = 1 << 20
 ATTEMPTS = 3
 RETRY_WAIT = 5.0

@@ -325,7 +325,7 @@ open(sys.argv[2], 'wb').write(data if b'same' in data else data + b'P')
         "packed": 1, "rejected": 1, "failed": 2, "total": 4}
     pr.print_final_report([row])
     totals = [x for x in capsys.readouterr().out.splitlines() if x.startswith("TOTALS")]
-    assert totals[0].split() == ["TOTALS", "1", "0", "1", "2", "4"]
+    assert totals[0].split() == ["TOTALS", "1", "0", "1", "2", "0", "4"]
 
 
 def test_private_copy_folders_in_the_manifest_hold_the_packer_or_its_project():

@@ -1,0 +1,127 @@
+"""A refusal by the packer is not a failure of the pipeline, and is proven by its message."""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+
+import pytest
+
+import test_packer_runner_outputs as outputs
+from pe_helper import pe
+from test_packer_runner_outputs import pr
+from utils.not_supported import PREFIX, NotSupported
+
+RULES = {"upx_v0.*": [r"CantPackException: .+"], "fake": ["cannot pack this"]}
+
+
+def test_only_listed_messages_of_that_packer_count():
+    known = NotSupported(RULES)
+    text = "Exit Code 1 - STDOUT: UPX\r\nupx: a.exe: CantPackException: bad header\r\nPacked 0 files"
+    assert known.reason("UPX_V0.62", text) == "upx: a.exe: CantPackException: bad header"
+    assert known.reason("upx_v4.0.0", text) is None
+    assert known.reason("upx_v0.62", "Timeout (possible stuck dialog)") is None
+
+
+REFUSES_B = """
+data = open(sys.argv[1], 'rb').read()
+if b'BBBB' in data: print('sorry: cannot pack this file'); sys.exit(1)
+if b'CCCC' in data: print('crash'); sys.exit(1)
+open(sys.argv[2], 'wb').write(data + b'packed')
+"""
+
+
+def test_refusals_are_counted_logged_and_not_tried_again(tmp_path, monkeypatch):
+    log = tmp_path / "log.jsonl"
+    monkeypatch.setattr(pr, "_not_supported", NotSupported(RULES, log))
+    payloads = {"a.exe": pe(b"AAAA"), "b.exe": pe(b"BBBB"), "c.exe": pe(b"CCCC")}
+    row, _ = outputs._run_all(tmp_path, monkeypatch, REFUSES_B, payloads)
+    assert [row[k] for k in ("packed", "not_supported", "failed", "rejected")] == [1, 1, 1, 0]
+    logged = json.loads(log.read_text())
+    assert (logged["packer_dir"], logged["test_case"], logged["app"]) == ("fake_1", "A", "b.exe")
+    assert logged["reason"] == "sorry: cannot pack this file"
+    again = NotSupported(RULES, log, since=logged["timestamp"])
+    assert again.known("fake_1", "A", "b.exe") == logged["reason"]
+    assert NotSupported(RULES, log, since="2999").known("fake_1", "A", "b.exe") is None
+
+
+def test_packers_side_by_side_share_the_job_limit_and_the_memory(tmp_path, monkeypatch):
+    monkeypatch.setattr(pr, "PACKED_OUTPUT_DIR", str(tmp_path / "packed"))
+    src = tmp_path / "x86"
+    src.mkdir()
+    for i in range(4):
+        (src / f"{i}.exe").write_bytes(pe(bytes([65 + i]) * 60))
+    tools = {}
+    for n in range(4):
+        folder = tmp_path / f"tool{n}"
+        folder.mkdir()
+        tools[f"p{n}"] = folder / "t.py"
+        tools[f"p{n}"].write_text("import sys\nopen(sys.argv[2],'wb').write("
+                                  f"open(sys.argv[1],'rb').read()+b'by p{n}')")
+    config = {
+        "definitions": [{"packer_name": p, "version": "1", "tags": ["CLI"]} for p in tools],
+        "test_cases": [{"id": "A", "packer_name": p, "binary_path": str(t),
+                        "cli_template": "{python} {bin} {in} {out}"} for p, t in tools.items()]}
+    running, most, lock = set(), [0, 0], threading.Lock()
+    real = pr._pack
+
+    def watched(args, *rest):
+        with lock:
+            running.add((args[10], args[0]))
+            most[0] = max(most[0], len(running))
+            most[1] = max(most[1], len({p for p, _ in running}))
+        time.sleep(0.1)
+        try:
+            return real(args, *rest)
+        finally:
+            with lock:
+                running.discard((args[10], args[0]))
+
+    monkeypatch.setattr(pr, "_pack", watched)
+    monkeypatch.setattr(pr, "load_yaml", lambda _p: config)
+    monkeypatch.setattr(pr, "cpu_count", lambda: 8)
+    monkeypatch.setattr(pr.sys, "argv", [
+        "packer_runner.py", "all", "--workers", "3", "--packed-root", str(tmp_path / "packed"),
+        "--benign-dir", str(src), "--report-json", str(tmp_path / "r.json"),
+        "--mem-budget-mb", "100"])
+    for name in ("BENIGN_SOURCE_DIR", "ARCH_MAP", "_job_slots", "_shared_memory",
+                 "_side_by_side", "_not_supported"):
+        value = getattr(pr, name)
+        monkeypatch.setattr(pr, name, dict(value) if isinstance(value, dict) else value)
+    pr.main()
+    report = json.loads((tmp_path / "r.json").read_text())
+    assert report["complete"] and [(r["packer"], r["packed"]) for r in report["rows"]] == [
+        (f"p{n}", 4) for n in range(4)]
+    assert most[0] == 3 and most[1] > 1
+    for p in tools:
+        for i in range(4):
+            data = (tmp_path / "packed" / f"{p}_1" / "A" / f"{i}.exe").read_bytes()
+            assert data == pe(bytes([65 + i]) * 60) + f"by {p}".encode()
+
+
+def test_a_shared_memory_budget_is_given_back():
+    shared = pr.MemoryGate(100, 0, 0, skip_oversize=False)
+    first = pr.MemoryGate(500, 0, 1, shared=shared)
+    second = pr.MemoryGate(80, 0, 1, shared=shared)
+    a, b = first.acquire(300), None
+    done = threading.Event()
+
+    def wait():
+        nonlocal b
+        b = second.acquire(50)
+        done.set()
+
+    threading.Thread(target=wait, daemon=True).start()
+    assert not done.wait(0.2)
+    first.release(a)
+    assert done.wait(5)
+    second.release(b)
+    assert shared._available == 100 and first._available == 500 and second._available == 80
+
+
+@pytest.mark.parametrize("pid, expected", [(30, True), (31, True), (40, False), (50, False)])
+def test_the_dialog_closer_touches_only_its_own_packer(pid, expected):
+    parents = {10: (1, "python.exe"), 30: (10, "exe32pack.exe"), 31: (30, "child.exe"),
+               40: (10, "fsg.exe"), 50: (1, "exe32pack.exe")}
+    assert pr.started_by(pid, parents, 10, "EXE32PACK.EXE") is expected

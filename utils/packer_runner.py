@@ -1,4 +1,5 @@
 import argparse
+import contextlib
 import json
 import os
 import shutil
@@ -17,12 +18,14 @@ import re
 try:
     from .binary_info import get_sha256, is_pe_file
     from .cli_args import positive_int
+    from .not_supported import PREFIX as UNSUPPORTED_PREFIX, NotSupported
     from .fileops import remove_file, replace_file, retry_locked
     from .payloads import STAGING_DIRS, job_stem, sanitize_filename
     from .sha_gate import INVALID_PE, GateError, GateResult, ShaGate, iter_samples
 except ImportError:  # direct-script launch (e.g. `python utils/packer_runner.py`)
     from binary_info import get_sha256, is_pe_file
     from cli_args import positive_int
+    from not_supported import PREFIX as UNSUPPORTED_PREFIX, NotSupported
     from fileops import remove_file, replace_file, retry_locked
     from payloads import STAGING_DIRS, job_stem, sanitize_filename
     from sha_gate import INVALID_PE, GateError, GateResult, ShaGate, iter_samples
@@ -55,7 +58,8 @@ class MemoryGate:
     job whose estimate alone exceeds the budget is skipped as unpackable here.
     """
 
-    def __init__(self, budget_mb, floor_mb, per_input_mb, skip_oversize=True):
+    def __init__(self, budget_mb, floor_mb, per_input_mb, skip_oversize=True, shared=None):
+        self.shared = shared
         self.skip_oversize = skip_oversize
         self.budget_mb = float(budget_mb)
         self.floor_mb = float(floor_mb)
@@ -80,16 +84,25 @@ class MemoryGate:
             while self._available < est_mb:
                 self._cv.wait()
             self._available -= est_mb
+        if self.shared:
+            self.shared.acquire(est_mb)
         return est_mb
 
     def release(self, est_mb):
+        if self.shared:
+            self.shared.release(min(est_mb, self.shared.budget_mb))
         with self._cv:
             self._available += est_mb
             self._cv.notify_all()
 
 
-# Set per-packer in run_packing (None for packers without memory-scaled jobs).
-_mem_gate = None
+# One entry per running packer, set in run_packing (None: no memory limit).
+_mem_gates = {}
+# Limits for all packers that run side by side, set in main.
+_job_slots = None
+_shared_memory = None
+_side_by_side = False
+_not_supported = NotSupported()
 
 # --- DIALOG KILLER (Windows only) ---
 if os.name == "nt":
@@ -99,7 +112,6 @@ if os.name == "nt":
     user32 = ctypes.windll.user32
 
     _EnumWindows = user32.EnumWindows
-    _GetWindowTextW = user32.GetWindowTextW
     _GetClassNameW = user32.GetClassNameW
     _PostMessageW = user32.PostMessageW
     _IsWindowVisible = user32.IsWindowVisible
@@ -132,7 +144,7 @@ if os.name == "nt":
         ]
 
     def _build_parent_map():
-        """Snapshot all processes and return a {pid: parent_pid} map."""
+        """Snapshot all processes and return a {pid: (parent_pid, program)} map."""
         parents = {}
         snap = _CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
         if snap == _INVALID_HANDLE_VALUE:
@@ -142,26 +154,35 @@ if os.name == "nt":
             entry.dwSize = ctypes.sizeof(_PROCESSENTRY32)
             ok = _Process32First(snap, ctypes.byref(entry))
             while ok:
-                parents[entry.th32ProcessID] = entry.th32ParentProcessID
+                parents[entry.th32ProcessID] = (
+                    entry.th32ParentProcessID,
+                    entry.szExeFile.decode("mbcs", "replace").lower())
                 ok = _Process32Next(snap, ctypes.byref(entry))
         finally:
             _CloseHandle(snap)
         return parents
 
-    def _window_owned_by_tree(hwnd, parents, root_pid):
-        """True if hwnd's owning process is root_pid or one of its descendants."""
+    def _window_owned_by_tree(hwnd, parents, root_pid, program):
+        """True if ``program``, started below root_pid, or its child owns hwnd."""
         pid = wintypes.DWORD(0)
         _GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         cur = pid.value
         if not cur:
             return False
-        seen = set()
-        while cur and cur not in seen:
-            if cur == root_pid:
-                return True
-            seen.add(cur)
-            cur = parents.get(cur, 0)
-        return False
+        return started_by(cur, parents, root_pid, program)
+
+def started_by(pid, parents, root_pid, program):
+    """True if ``pid`` is ``program`` or its descendant, below ``root_pid``."""
+    seen, found = set(), False
+    while pid and pid not in seen:
+        if pid == root_pid:
+            return found
+        seen.add(pid)
+        parent, name = parents.get(pid, (0, ""))
+        found = found or name == program.lower()
+        pid = parent
+    return False
+
 
 # Packer-specific settings
 SECONDS_PER_MB = 5
@@ -421,27 +442,14 @@ def assign_output_names(paths, root=None, sanitize=True):
     return result
 
 
-def dialog_killer(stop_event, scope_to_tree=True, target_keywords=None):
+def dialog_killer(stop_event, program):
     """Background thread that auto-closes packer error/nag dialog boxes.
 
-    By default it only closes dialogs owned by this process or one of its
-    descendants (the packer subprocesses), so it never touches unrelated
-    dialogs belonging to the user's other applications. If process-tree
-    scoping is disabled it falls back to matching dialog-title keywords.
+    It only closes dialogs of ``program`` when this process started it, so it
+    never touches other applications or a packer that runs side by side.
     """
     if os.name != "nt":
         return
-
-    # Keywords to match in dialog titles (case-insensitive) — legacy fallback.
-    target_keywords = target_keywords or [
-        "error",
-        "exe32pack",
-        "evaluation",
-        "trial",
-        "limit",
-        "warning",
-        "notice",
-    ]
 
     closed_count = [0]
     root_pid = os.getpid()
@@ -458,17 +466,7 @@ def dialog_killer(stop_event, scope_to_tree=True, target_keywords=None):
         if class_name.value != "#32770":
             return True
 
-        if scope_to_tree:
-            # Only close dialogs spawned by our own packer process tree.
-            if _window_owned_by_tree(hwnd, parents_holder["map"], root_pid):
-                _PostMessageW(hwnd, _WM_CLOSE, 0, 0)
-                closed_count[0] += 1
-            return True
-
-        title = ctypes.create_unicode_buffer(256)
-        _GetWindowTextW(hwnd, title, 256)
-        title_lower = title.value.lower()
-        if any(kw in title_lower for kw in target_keywords):
+        if _window_owned_by_tree(hwnd, parents_holder["map"], root_pid, program):
             _PostMessageW(hwnd, _WM_CLOSE, 0, 0)
             closed_count[0] += 1
         return True
@@ -477,8 +475,7 @@ def dialog_killer(stop_event, scope_to_tree=True, target_keywords=None):
 
     while not stop_event.is_set():
         # Refresh the PID->parent snapshot once per sweep (not per window).
-        if scope_to_tree:
-            parents_holder["map"] = _build_parent_map()
+        parents_holder["map"] = _build_parent_map()
         _EnumWindows(callback, 0)
         time.sleep(0.05)  # Check every 50ms
 
@@ -699,7 +696,18 @@ def pack_single_file(args):
     if len(args) < 12 or args[11] is None:
         raise GateError("pack_single_file needs a SHA gate")
     sha_gate, *names = args[11:]
-    return _pack(args[:11], names, sha_gate.publish, sha_gate)
+    with _job_slots or contextlib.nullcontext():
+        ok, message = _pack(args[:11], names, sha_gate.publish, sha_gate)
+        if ok or message.startswith(("Skipped", "Cancelled", REJECTED_PREFIX, UNSUPPORTED_PREFIX)):
+            return ok, message
+        reason = _not_supported.reason(args[10], message)
+        if not reason:
+            return ok, message
+        output_dir = os.path.normpath(args[1])
+        _not_supported.record(
+            names[0] if names else os.path.basename(output_dir), os.path.basename(output_dir),
+            names[1] if len(names) > 1 else sanitize_filename(os.path.basename(args[0])), reason)
+        return False, UNSUPPORTED_PREFIX + reason
 
 
 def pack_intermediate(args):
@@ -753,10 +761,13 @@ def _pack(args, names, publish, sha_gate):
         code = sha_gate.earlier_rejection(packer_dir_name, test_id, safe_filename)
         if code:
             return False, f"Skipped (Rejected earlier in this run: {code})"
+        reason = _not_supported.known(packer_dir_name, test_id, safe_filename)
+        if reason:
+            return False, UNSUPPORTED_PREFIX + reason
 
     # Estimate this job's peak RAM (for packers with a memory gate). Inputs whose
     # estimate alone exceeds the whole budget can't run on this VM -> skip them.
-    gate = _mem_gate
+    gate = _mem_gates.get(packer_name.lower())
     est_mb = 0.0
     if gate is not None:
         est_mb = gate.estimate_mb(os.path.getsize(src_path))
@@ -1161,12 +1172,12 @@ def run_packing(
     workers=1,
     wsl_workers=None,
     mem_budget_mb=None,
+    wsl_mem_budget_mb=None,
     *,
     sha_gate,
 ):
     if sha_gate is None:
         raise GateError("run_packing needs a SHA gate")
-    _cancel_event.clear()
     if config is None:
         config = load_yaml(YAML_CONFIG_FILE)
 
@@ -1191,31 +1202,34 @@ def run_packing(
 
     # If the packer's per-job memory scales with input size, install a memory
     # gate so concurrency is throttled by estimated RAM rather than thread count.
-    global _mem_gate
     own_budget = pk_settings.get("mem_budget_mb")
-    if not own_budget and mem_budget_mb:
-        _mem_gate = MemoryGate(
+    memory = None
+    if own_budget:
+        if wsl_mem_budget_mb and "wsl_workers" in pk_settings:
+            own_budget = wsl_mem_budget_mb
+        memory = MemoryGate(
+            budget_mb=min(own_budget, mem_budget_mb or own_budget),
+            floor_mb=pk_settings.get("mem_floor_mb", 0),
+            per_input_mb=pk_settings.get("mem_per_input_mb", 0),
+            shared=_shared_memory,
+        )
+        cap_mb = memory.budget_mb - memory.floor_mb
+        cap_in = cap_mb / memory.per_input_mb if memory.per_input_mb else 0
+        print(
+            f"[*] Memory gate for '{packer_name_input}': budget "
+            f"{memory.budget_mb:.0f} MB, est ~{memory.floor_mb:.0f}"
+            f"+{memory.per_input_mb:.0f}*input_MB; inputs over "
+            f"~{cap_in:.0f} MB are skipped (need more RAM than the VM has)"
+        )
+    elif mem_budget_mb:
+        memory = MemoryGate(
             budget_mb=mem_budget_mb,
             floor_mb=DEFAULT_MEM_FLOOR_MB,
             per_input_mb=DEFAULT_MEM_PER_INPUT_MB,
             skip_oversize=False,
+            shared=_shared_memory,
         )
-    elif own_budget:
-        _mem_gate = MemoryGate(
-            budget_mb=min(own_budget, mem_budget_mb or own_budget),
-            floor_mb=pk_settings.get("mem_floor_mb", 0),
-            per_input_mb=pk_settings.get("mem_per_input_mb", 0),
-        )
-        cap_mb = _mem_gate.budget_mb - _mem_gate.floor_mb
-        cap_in = cap_mb / _mem_gate.per_input_mb if _mem_gate.per_input_mb else 0
-        print(
-            f"[*] Memory gate for '{packer_name_input}': budget "
-            f"{_mem_gate.budget_mb:.0f} MB, est ~{_mem_gate.floor_mb:.0f}"
-            f"+{_mem_gate.per_input_mb:.0f}*input_MB; inputs over "
-            f"~{cap_in:.0f} MB are skipped (need more RAM than the VM has)"
-        )
-    else:
-        _mem_gate = None
+    _mem_gates[packer_name_input.lower()] = memory
 
     # Check if 'CLI' is in the tags
     tags = packer_def.get("tags", [])
@@ -1247,7 +1261,9 @@ def run_packing(
     if settings["use_dialog_killer"]:
         stop_event = threading.Event()
         killer_thread = threading.Thread(
-            target=dialog_killer, args=(stop_event,), daemon=True
+            target=dialog_killer,
+            args=(stop_event, os.path.basename(selected_tests[0]["binary_path"])),
+            daemon=True,
         )
         killer_thread.start()
 
@@ -1259,6 +1275,7 @@ def run_packing(
             desc=f"[{packer_name_input}] Test cases",
             position=1,
             leave=False,
+            disable=_side_by_side,
         )
         for test_case in case_bar:
             test_id = test_case["id"]
@@ -1365,6 +1382,7 @@ def run_packing(
             skipped_count = 0
             rejected_count = 0
             failed_count = 0
+            unsupported_count = 0
 
             try:
                 with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
@@ -1379,6 +1397,7 @@ def run_packing(
                             desc=f"  └─ Packing [{test_id}]",
                             position=2,
                             leave=False,
+                            disable=_side_by_side,
                         ) as pbar:
                             for future in concurrent.futures.as_completed(future_to_file):
                                 fname = os.path.basename(future_to_file[future])
@@ -1388,6 +1407,9 @@ def run_packing(
                                         success_count += 1
                                     elif msg.startswith("Skipped") or msg == "Cancelled":
                                         skipped_count += 1
+                                        vlog(f"[~] {fname}: {msg}")
+                                    elif msg.startswith(UNSUPPORTED_PREFIX):
+                                        unsupported_count += 1
                                         vlog(f"[~] {fname}: {msg}")
                                     elif msg.startswith(REJECTED_PREFIX):
                                         rejected_count += 1
@@ -1416,7 +1438,9 @@ def run_packing(
                 for path in sha_gate.quarantine_ungated(output_dir, samples_before):
                     tqdm.write(f"    [!] File bypassed the gate, quarantined or flagged: {path}")
 
-            tqdm.write(f"    Result: {success_count}/{len(targets)} packed.")
+            tqdm.write(
+                f"    Result: {packer_name_input} {test_id}: "
+                f"{success_count}/{len(targets)} packed.")
 
             report_rows.append(
                 {
@@ -1426,6 +1450,7 @@ def run_packing(
                     "skipped": skipped_count,
                     "rejected": rejected_count,
                     "failed": failed_count,
+                    "not_supported": unsupported_count,
                     "total": len(targets),
                     "note": "",
                 }
@@ -1477,29 +1502,31 @@ def print_final_report(rows):
 
             header = (
                 f"{'Packer':<{name_w}}  {'Test Case':<{case_w}}  "
-                f"{'Packed':>6}  {'Skipped':>7}  {'Rejected':>8}  {'Failed':>6}  {'Total':>6}"
+                f"{'Packed':>6}  {'Skipped':>7}  {'Rejected':>8}  {'Failed':>6}  {'No supp.':>8}  {'Total':>6}"
             )
             lines.append(header)
             lines.append("-" * len(header))
 
             tot_packed = tot_skipped = tot_rejected = tot_failed = tot_total = 0
+            tot_unsupported = 0
             for r in executed:
                 lines.append(
                     f"{r['packer']:<{name_w}}  {r['test_id']:<{case_w}}  "
                     f"{r['packed']:>6}  {r['skipped']:>7}  {r['rejected']:>8}  "
-                    f"{r['failed']:>6}  {r['total']:>6}"
+                    f"{r['failed']:>6}  {r.get('not_supported', 0):>8}  {r['total']:>6}"
                 )
                 tot_packed += r["packed"]
                 tot_skipped += r["skipped"]
                 tot_rejected += r["rejected"]
                 tot_failed += r["failed"]
+                tot_unsupported += r.get("not_supported", 0)
                 tot_total += r["total"]
 
             lines.append("-" * len(header))
             lines.append(
                 f"{'TOTALS':<{name_w}}  {'':<{case_w}}  "
                 f"{tot_packed:>6}  {tot_skipped:>7}  {tot_rejected:>8}  "
-                f"{tot_failed:>6}  {tot_total:>6}"
+                f"{tot_failed:>6}  {tot_unsupported:>8}  {tot_total:>6}"
             )
 
             # Surface packers/cases that produced nothing new but had failures.
@@ -1515,6 +1542,8 @@ def print_final_report(rows):
                         f"    - {r['packer']} / {r['test_id']}: "
                         f"{r['failed']} failed, {r['rejected']} rejected of {r['total']}"
                     )
+            lines.append("")
+            lines.append("No supp.: the packer itself refuses the file, see _audit/not_supported.jsonl")
         else:
             lines.append("No test cases produced output.")
 
@@ -1572,6 +1601,13 @@ def main():
         "ignore --workers.",
     )
     parser.add_argument(
+        "--packers-at-once",
+        type=positive_int,
+        default=None,
+        help="Packers that run side by side (default: as many as --workers). Together "
+        "they never run more jobs than --workers.",
+    )
+    parser.add_argument(
         "--verify",
         action="store_true",
         help="Run pack verification after packing to delete unverified samples.",
@@ -1587,6 +1623,13 @@ def main():
         default=None,
         help="Limit the estimated RAM of all parallel jobs together. Also "
         "lowers the PEzor budget when smaller.",
+    )
+    parser.add_argument(
+        "--wsl-mem-budget-mb",
+        type=positive_int,
+        default=None,
+        help="RAM that PEzor jobs may use together (default: 7500). Files that need "
+        "more are skipped; WSL itself gets half of the RAM unless .wslconfig says else.",
     )
     parser.add_argument(
         "--packed-root", metavar="DIR", default=PACKED_OUTPUT_DIR,
@@ -1652,7 +1695,6 @@ def main():
         print(f"=== RUNNING PACKERS: {', '.join(packers)} ===")
 
     packer_bar = tqdm(
-        packers,
         total=len(packers),
         unit="packer",
         desc="Packers completed",
@@ -1676,28 +1718,55 @@ def main():
         print(f"[!] SHA gate failed to open, nothing was packed: {type(e).__name__}: {e}")
         sys.exit(2)
 
-    all_results = []
-    for p in packer_bar:
-        packer_bar.set_postfix_str(p)
+    global _job_slots, _shared_memory, _side_by_side, _not_supported
+    lanes = min(args.packers_at_once or args.workers, args.workers, len(packers))
+    _side_by_side = lanes > 1
+    _job_slots = threading.BoundedSemaphore(min(args.workers, cpu_count() or args.workers))
+    if args.mem_budget_mb:
+        _shared_memory = MemoryGate(args.mem_budget_mb, 0, 0, skip_oversize=False)
+    _not_supported = NotSupported(
+        main_config.get("not_supported_messages"),
+        os.path.join(PACKED_OUTPUT_DIR, "_audit", "not_supported.jsonl"),
+        args.skip_rejected_since,
+    )
+    _cancel_event.clear()
+    print(f"[*] {lanes} packer(s) side by side, together at most {args.workers} jobs")
+
+    def run_one(p):
         try:
-            rows = run_packing(
+            return run_packing(
                 p,
                 args.max_size_kb,
                 main_config,
                 args.workers,
                 wsl_workers=args.wsl_workers,
                 mem_budget_mb=args.mem_budget_mb,
+                wsl_mem_budget_mb=args.wsl_mem_budget_mb,
                 sha_gate=sha_gate,
             )
         except Exception as e:
             tqdm.write(f"[!] {p} aborted: {type(e).__name__}: {e}")
-            rows = [{
+            return [{
                 "packer": p, "test_id": "-", "packed": 0, "skipped": 0, "rejected": 0,
                 "failed": 0, "total": 0, "note": f"aborted: {type(e).__name__}: {e}",
             }]
-        all_results.extend(rows or [])
-        write_json_report(args.report_json, all_results, complete=False)
-        tqdm.write("=" * 40)
+
+    all_results = []
+    order = {p: n for n, p in enumerate(packers)}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=lanes) as executor:
+        running = {executor.submit(run_one, p): p for p in packers}
+        try:
+            for future in concurrent.futures.as_completed(running):
+                packer_bar.set_postfix_str(running[future])
+                packer_bar.update(1)
+                all_results.extend(future.result() or [])
+                all_results.sort(key=lambda r: order[r["packer"]])
+                write_json_report(args.report_json, all_results, complete=False)
+        except KeyboardInterrupt:
+            _cancel_event.set()
+            executor.shutdown(wait=False, cancel_futures=True)
+            tqdm.write("\n[!] Interrupted, waiting for the running jobs to stop...")
+            raise
     packer_bar.close()
     write_json_report(args.report_json, all_results, complete=True)
     print_final_report(all_results)

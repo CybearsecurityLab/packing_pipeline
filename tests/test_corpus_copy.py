@@ -116,7 +116,7 @@ def test_the_command_reports_by_exit_code(corpus, tmp_path, capsys):
     assert main.main(["copy-corpus", str(corpus), str(target)]) == 1
     assert "only at the target" in capsys.readouterr().out
     assert main.main(["copy-corpus", str(tmp_path), str(target)]) == 2
-    with file_lock(corpus / "_audit" / "pack_all.lock", 0):
+    with file_lock(corpus / "_audit" / "pack_all_cli.lock", 0):
         assert main.main(["copy-corpus", str(corpus), str(target)]) == 2
 
 

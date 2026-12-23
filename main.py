@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import subprocess
 import sys
@@ -19,7 +20,7 @@ from utils.corpus_copy import CopyRefused, CorpusCopy
 from utils.sha_gate import GateError, file_lock
 
 ROOT = Path(__file__).resolve().parent
-COUNTS = ("packed", "skipped", "rejected", "failed")
+COUNTS = ("packed", "skipped", "rejected", "failed", "not_supported")
 
 
 def _read_json(path: Path) -> dict:
@@ -64,7 +65,7 @@ def summarize(stages: dict[str, dict]) -> list[dict]:
                 **dict.fromkeys(COUNTS, 0), "notes": [],
             })
             for key in COUNTS:
-                total[key] += row[key]
+                total[key] += row.get(key, 0)
             if row.get("note") and row["note"] not in total["notes"]:
                 total["notes"].append(row["note"])
     return list(packers.values())
@@ -73,13 +74,21 @@ def summarize(stages: dict[str, dict]) -> list[dict]:
 def _print_summary(rows: list[dict], stages: dict[str, dict]) -> None:
     width = max([len(r["packer"]) for r in rows] + [6])
     print(f"\n{'Stage':<6}{'Packer':<{width}}  {'Packed':>7}{'Skipped':>9}"
-          f"{'Rejected':>10}{'Failed':>8}  Note")
+          f"{'Rejected':>10}{'Failed':>8}{'Not supported':>15}  Note")
     for r in rows:
         print(f"{r['stage']:<6}{r['packer']:<{width}}  {r['packed']:>7}{r['skipped']:>9}"
-              f"{r['rejected']:>10}{r['failed']:>8}  {'; '.join(r['notes'])}")
+              f"{r['rejected']:>10}{r['failed']:>8}{r['not_supported']:>15}  {'; '.join(r['notes'])}")
     for name, result in stages.items():
         if not result["complete"]:
             print(f"[!] The {name} stage did not finish (exit code {result['exit_code']}).")
+
+
+@contextlib.contextmanager
+def _stage_locks(audit_dir: Path, names):
+    with contextlib.ExitStack() as locks:
+        for name in names:
+            locks.enter_context(file_lock(audit_dir / f"pack_all_{name.lower()}.lock", 0))
+        yield
 
 
 def pack_all(args: argparse.Namespace) -> int:
@@ -87,43 +96,68 @@ def pack_all(args: argparse.Namespace) -> int:
     args.benign_dir = Path(args.benign_dir or ROOT / "benign_sources" / "x86").resolve()
     audit_dir = args.packed_root / "_audit"
     audit_dir.mkdir(parents=True, exist_ok=True)
+    names = [args.stage.upper()] if args.stage != "all" else ["CLI", "GUI"]
     try:
-        with file_lock(audit_dir / "pack_all.lock", 0):
-            return _pack_all(args, audit_dir)
+        with _stage_locks(audit_dir, names):
+            return _pack_all(args, audit_dir, names)
     except GateError:
         print("[!] Another pack-all run is active on this corpus.")
         return 2
 
 
-def _pack_all(args: argparse.Namespace, audit_dir: Path) -> int:
+def _start_time(audit_dir: Path) -> str:
+    """Start of the current run; both stages share it, also when run separately."""
     state_path = audit_dir / "full_run.json"
-    state = _read_json(state_path)
-    if state.get("started") and not state.get("complete"):
-        started = state["started"]
-        print(f"[*] Continuing the run started at {started}")
-    else:
+    with file_lock(audit_dir / "full_run.lock", 60):
+        state = _read_json(state_path)
+        if state.get("started") and not state.get("complete"):
+            print(f"[*] Continuing the run started at {state['started']}")
+            return state["started"]
         started = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        for report in _reports(audit_dir).values():
+            report.unlink(missing_ok=True)
         state_path.write_text(
             json.dumps({"started": started, "complete": False}), encoding="utf-8")
+        return started
 
-    cli_report, gui_report = audit_dir / "report_cli.json", audit_dir / "report_gui.json"
+
+def _reports(audit_dir: Path) -> dict[str, Path]:
+    return {"CLI": audit_dir / "report_cli.json", "GUI": audit_dir / "report_gui.json"}
+
+
+def _pack_all(args: argparse.Namespace, audit_dir: Path, names: list[str]) -> int:
+    started = _start_time(audit_dir)
+    reports = _reports(audit_dir)
     cli = [
         sys.executable, str(ROOT / "utils" / "packer_runner.py"), "all",
         "--workers", str(args.workers), "--wsl-workers", str(args.wsl_workers),
         "--mem-budget-mb", str(args.mem_budget_mb),
-        "--skip-rejected-since", started, "--report-json", str(cli_report),
+        "--skip-rejected-since", started, "--report-json", str(reports["CLI"]),
     ]
+    for option, value in (("--wsl-mem-budget-mb", args.wsl_mem_budget_mb),
+                          ("--packers-at-once", args.packers_at_once)):
+        if value:
+            cli += [option, str(value)]
     cli += ["--packed-root", str(args.packed_root), "--benign-dir", str(args.benign_dir)]
     gui = [
         sys.executable, str(ROOT / "wrapper" / "gui_runner.py"), "--packer", "all",
-        "--skip-rejected-since", started, "--report-json", str(gui_report),
+        "--skip-rejected-since", started, "--report-json", str(reports["GUI"]),
         "--packed-root", str(args.packed_root), "--source-dir", str(args.benign_dir),
     ]
 
-    stages = {"CLI": _run_stage("CLI packers", cli, cli_report)}
-    if not stages["CLI"]["interrupted"]:
-        stages["GUI"] = _run_stage("GUI packers, one at a time", gui, gui_report)
+    commands = {"CLI": ("CLI packers", cli), "GUI": ("GUI packers, one at a time", gui)}
+    stages = {}
+    for name in names:
+        stages[name] = _run_stage(*commands[name], reports[name])
+        if stages[name]["interrupted"]:
+            break
+    for name in set(commands) - set(names):
+        earlier = _read_json(reports[name])
+        if earlier:
+            stages[name] = {"exit_code": 0, "interrupted": False, "rows": earlier.get("rows", []),
+                            "complete": bool(earlier.get("complete"))}
 
+    stages = {name: stages[name] for name in commands if name in stages}
     rows = summarize(stages)
     complete = len(stages) == 2 and all(s["complete"] for s in stages.values())
     _print_summary(rows, stages)
@@ -133,11 +167,16 @@ def _pack_all(args: argparse.Namespace, audit_dir: Path) -> int:
                    ensure_ascii=False, indent=1),
         encoding="utf-8")
     print(f"Summary: {summary_path}")
-    _report_sizes(audit_dir, args.packed_root, args.benign_dir)
+    if complete or args.stage == "all":
+        _report_sizes(audit_dir, args.packed_root, args.benign_dir)
+    if not complete and all(stages[n]["complete"] for n in names if n in stages) and (
+            args.stage != "all"):
+        print(f"The {args.stage.upper()} stage is done; the other stage is still to finish.")
+        return 0
     if not complete:
         print("Run the same command again to continue.")
         return 130 if any(s["interrupted"] for s in stages.values()) else 2
-    state_path.write_text(
+    (audit_dir / "full_run.json").write_text(
         json.dumps({"started": started, "complete": True}), encoding="utf-8")
     return 1 if any(r["failed"] or r["rejected"] or r["notes"] for r in rows) else 0
 
@@ -161,7 +200,7 @@ def copy_corpus(args: argparse.Namespace) -> int:
         print(f"[!] {source} is not a packed corpus.")
         return 2
     try:
-        with file_lock(source / "_audit" / "pack_all.lock", 0):
+        with _stage_locks(source / "_audit", ("CLI", "GUI")):
             report = CorpusCopy(source, args.target).run(args.workers, args.verify)
     except GateError:
         print("[!] A pack-all or copy run is active on this corpus.")
@@ -193,6 +232,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument(
         "--mem-budget-mb", type=positive_int, default=6500,
         help="Estimated RAM all parallel CLI jobs may use together.")
+    p.add_argument("--wsl-mem-budget-mb", type=positive_int, help="RAM for PEzor jobs.")
+    p.add_argument("--packers-at-once", type=positive_int,
+                   help="CLI packers that run side by side (default: as many as --workers).")
+    p.add_argument("--stage", choices=("all", "cli", "gui"), default="all",
+                   help="Run only one stage. The CLI and the GUI stage may run at the same time.")
     p.add_argument("--packed-root", help="Corpus folder to write (default: packed_sources).")
     p.add_argument("--benign-dir", help="Originals to pack (default: benign_sources/x86).")
     p.set_defaults(func=pack_all)
