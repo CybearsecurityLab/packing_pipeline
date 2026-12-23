@@ -2262,6 +2262,7 @@ test_cases:
       allow_x86_switch: false
 
   - id: "XCOMP_002_MAX_COMPRESSION"
+    slow: true
     <<: *xcomp_v097
     command_label: "Max Compression (Level 9)"
     cli_template: "{bin} -b -l:9 {in}"
@@ -2270,6 +2271,7 @@ test_cases:
       allow_x86_switch: false
 
   - id: "XCOMP_003_LZSS_ALGO"
+    slow: true
     <<: *xcomp_v097
     command_label: "Force LZSS Algorithm"
     cli_template: "{bin} -b -lzs {in}"
@@ -2295,6 +2297,7 @@ test_cases:
       allow_x86_switch: false
 
   - id: "UPACK_002_MAX_COMPRESSION"
+    slow: true
     <<: *upack_v399
     command_label: "Max Compression (LC 6, FB 273)"
     cli_template: "{bin} {in} -c6 -f273"
@@ -2311,6 +2314,7 @@ test_cases:
       allow_x86_switch: false
 
   - id: "UPACK_004_BRUTE_FORCE"
+    slow: true
     <<: *upack_v399
     command_label: "Brute Mode (Compress Resources)"
     cli_template: "{bin} {in} -brute -force"

@@ -169,9 +169,11 @@ uv run python utils/hyperion_check.py packed_sources/hyperion_v1.2_1.2 packed_so
 | Packers | Parallel jobs |
 |---|---|
 | Most CLI packers | `--workers` |
-| Upack | always 1: its readme forbids packing several files at the same time, and a second one leaves its file unchanged |
+| Upack | always 1: a second one on the same machine stops with `Another (Win)Upack is packing` and leaves its file unchanged |
 | PEzor | `--wsl-workers` (default 1, at most 8), not `--workers` |
 | GUI packers | always 1 |
+
+`pack-all` runs several packers side by side (`--packers-at-once`), together never more than `--workers` jobs. Test cases marked `slow` in the manifest, such as brute force modes, may take up to 6 hours per file; all others get a minute plus 30 s per MB.
 
 Each packer mode starts with its largest files, so that no large file is left for the end. A memory budget can hold jobs back as well (`--mem-budget-mb`; PEzor always has one).
 
