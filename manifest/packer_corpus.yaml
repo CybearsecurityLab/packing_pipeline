@@ -78,6 +78,7 @@ definitions:
     packer_family: "amber"
     packer_name: "amber_v2.0"
     version: "2.0"
+    output_size_limit: {ratio: 1.1, extra_mb: 6, loaded: true}
     arch_origin: "x64"
     supported_input_arch: ["PE32", "PE32+"]
     supported_output_arch: ["PE32", "PE32+"]
@@ -102,6 +103,7 @@ definitions:
     packer_family: "amber"
     packer_name: "amber_v3.0"
     version: "3.0"
+    output_size_limit: {loaded: true}
     arch_origin: "x64"
     supported_input_arch: ["PE32", "PE32+"]
     supported_output_arch: ["PE32", "PE32+"]
@@ -123,6 +125,7 @@ definitions:
     packer_family: "amber"
     packer_name: "amber_v3.1"
     version: "3.1"
+    output_size_limit: {loaded: true}
     arch_origin: "x64"
     supported_input_arch: ["PE32", "PE32+"]
     supported_output_arch: ["PE32", "PE32+"]
@@ -291,6 +294,7 @@ definitions:
     packer_family: "fsg"
     packer_name: "fsg_v1.3"
     version: "1.3"
+    output_size_limit: {ratio: 1.25}
     arch_origin: "x86"
     supported_input_arch: "PE32"
     supported_output_arch: "PE32"
@@ -950,6 +954,9 @@ definitions:
     supported_input_arch: "PE32"
     supported_output_arch: "PE32"
     dependencies: ["upx"]
+    upx_input:
+      binary_path: "./packers/upx/v1.22/upx.exe"
+      cli_template: "{bin} --force {in} -o {out}"
     tags: ["GUI", "Scrambler"]
     binary_path: "./packers/upx_scrambler/vrc105/upxsrc105.exe"
     binary_sha256: "813deb740cf10a58d3331b235c855c238eeb91740620651df8fa3e716393dfdd"
@@ -961,6 +968,7 @@ definitions:
     type: "TYPE_I"
     known_issues:
       - "Automation: GUI-only; cannot be scripted via CLI."
+      - "Its only patch rule beyond the 40 of RC1.03 erases the pack header of UPX 1.08-1.22. On input from newer UPX versions its output equals that of RC1.03."
 
   - &upx_scrambler_rc1b10
     packer_family: "UPX_Scrambler"

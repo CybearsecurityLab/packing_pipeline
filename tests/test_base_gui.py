@@ -219,3 +219,13 @@ def test_pelock_waits_for_the_demo_box_and_never_types_blindly(
     monkeypatch.setattr(wrapper, "dismiss_dialog", lambda h: (closed.append(h), windows.remove(h)))
     assert wrapper.wait_until_usable() and wrapper.window == 5
     assert typed == [] and closed == ([] if closes_itself else [6])
+
+
+def test_each_upx_scrambler_gets_the_upx_version_it_was_made_for(gui):
+    import yaml
+    config = yaml.safe_load((ROOT / "manifest" / "packer_corpus.yaml").read_text(encoding="utf-8"))
+    rc103 = gui.UpxScramblerRC103("m.yaml", ".").upx_input(config)
+    rc105 = gui.UpxScramblerRC105("m.yaml", ".").upx_input(config)
+    assert rc103["binary_path"].endswith("/v3.95/upx.exe")
+    assert rc105["binary_path"].endswith("/v1.22/upx.exe") and "--force" in rc105["cli_template"]
+    assert {"{bin}", "{in}", "{out}"} <= set(rc105["cli_template"].split())

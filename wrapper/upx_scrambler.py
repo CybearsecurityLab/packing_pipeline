@@ -93,6 +93,20 @@ class UpxScramblerBase(BaseGUI):
         print("[ERROR] File picker window not found within timeout")
         return None
 
+    def upx_input(self, config):
+        """UPX binary and command that make the input of this scrambler.
+
+        A scrambler that needs another UPX version than the default one names it
+        as ``upx_input`` in its definition.
+        """
+        for definition in config.get("definitions", []):
+            if definition["packer_name"] == self._packer_name and definition.get("upx_input"):
+                return definition["upx_input"]
+        for case in config.get("test_cases", []):
+            if case.get("packer_family", "").upper() == "UPX" and "DEFAULT" in case["id"]:
+                return case
+        return None
+
     def pack_with_upx(self, input_file, temp_dir):
         """
         Pack the input file with UPX using packer_runner.
@@ -110,13 +124,7 @@ class UpxScramblerBase(BaseGUI):
 
         config = load_yaml(str(self.yaml_path))
 
-        # Find UPX DEFAULT test case from YAML
-        upx_test = None
-        for case in config.get("test_cases", []):
-            if case.get("packer_family", "").upper() == "UPX" and "DEFAULT" in case["id"]:
-                upx_test = case
-                break
-
+        upx_test = self.upx_input(config)
         if not upx_test:
             print("[ERROR] UPX DEFAULT test case not found in YAML")
             return None
