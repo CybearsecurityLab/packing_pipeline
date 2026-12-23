@@ -1,0 +1,129 @@
+import importlib.util
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "ops/qemu"))
+sys.path.insert(0, str(ROOT / "ops/isolation"))
+
+import run_trace  # noqa: E402
+import sandbox  # noqa: E402
+
+from empirical_types import nas_config  # noqa: E402
+
+
+def load(env=None):
+    spec = importlib.util.spec_from_file_location("lmt_control",
+                                                  ROOT / "ops/qemu/label_malware_types.py")
+    module = importlib.util.module_from_spec(spec)
+    with mock.patch.dict(os.environ, env or {}):
+        spec.loader.exec_module(module)
+    return module
+
+
+class StopTests(unittest.TestCase):
+    def test_stopping_ends_grandchildren_and_blocks_new_ones(self):
+        lmt = load()
+        started = threading.Event()
+
+        def worker():
+            with lmt.spawned(["sh", "-c", "sleep 300 & wait"]) as proc:
+                self.proc = proc
+                started.set()
+                proc.wait()
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        started.wait(5)
+        lmt.stop_children(grace=5)
+        thread.join(10)
+        self.assertFalse(thread.is_alive())
+        with self.assertRaises(ProcessLookupError):
+            for _ in range(50):
+                os.killpg(self.proc.pid, 0)
+                time.sleep(0.1)
+        with self.assertRaises(RuntimeError):
+            with lmt.spawned(["true"]):
+                pass
+
+    def test_process_owned_by_another_account_is_still_stopped(self):
+        process = subprocess.Popen(["sleep", "300"])
+        denied = mock.Mock(wraps=process)
+        denied.returncode = None
+        denied.terminate.side_effect = PermissionError
+        denied.kill.side_effect = PermissionError
+        killed = run_trace._end_process(denied, lambda: os.kill(process.pid, signal.SIGKILL))
+        self.assertEqual(killed, -signal.SIGKILL)
+
+
+class ArchiveTests(unittest.TestCase):
+    def test_only_selected_failures_are_archived_and_never_overwritten(self):
+        with tempfile.TemporaryDirectory() as directory:
+            lmt = load({"MALWARE_VERDICTS": f"{directory}/verdicts"})
+            lmt.VERDICTS.mkdir()
+            for attempt in ("first", "second"):
+                for name in ("a", "b"):
+                    (lmt.VERDICTS / f"{name}.json").write_text(json.dumps({"n": attempt}))
+                lmt.archive_failed([{"sample_file": "a.exe"}])
+            self.assertTrue((lmt.VERDICTS / "b.json").exists())
+            archive = Path(f"{directory}/verdicts.rerun-failed")
+            self.assertEqual([json.loads(p.read_text())["n"] for p in
+                              (archive / "a.json", archive / "a.1.json")], ["first", "second"])
+
+
+class SandboxClientTests(unittest.TestCase):
+    def test_default_is_on_and_missing_sandbox_is_a_problem(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop("CORPUS_SANDBOX", None)
+            self.assertTrue(sandbox.enabled())
+            os.environ["CORPUS_SANDBOX"] = "yes"
+            with self.assertRaises(sandbox.SandboxError):
+                sandbox.enabled()
+        with mock.patch.object(sandbox, "HELPER", "/nonexistent/corpus-sandbox"):
+            self.assertTrue(sandbox.problems(Path("/tmp")))
+
+    def test_untrusted_files_are_never_followed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "real").write_text("{}")
+            (root / "link").symlink_to(root / "real")
+            os.mkfifo(root / "fifo")
+            self.assertEqual(sandbox.read_json(root / "real"), {})
+            for name in ("link", "fifo"):
+                with self.assertRaises((OSError, sandbox.SandboxError)):
+                    sandbox.read_json(root / name)
+            (root / "deep").write_text("[" * 200_000)
+            with self.assertRaises(ValueError):
+                sandbox.read_json(root / "deep")
+
+    def test_secrets_are_not_passed_to_children(self):
+        lmt = load()
+        with mock.patch.dict(os.environ, {"PACKER_NAS_PASSWORD": "x", "MALWARE_SUDO_PW": "x",
+                                          "MALWAREBAZAAR_AUTH_KEY": "x", "MALWARE_JOBS": "2"}):
+            env = lmt.clean_env()
+        self.assertEqual(env["MALWARE_JOBS"], "2")
+        self.assertFalse({"PACKER_NAS_PASSWORD", "MALWARE_SUDO_PW", "MALWAREBAZAAR_AUTH_KEY"} & set(env))
+
+
+class NasConfigTests(unittest.TestCase):
+    def test_server_has_no_default_and_stored_addresses_move(self):
+        with mock.patch.dict(os.environ), mock.patch.object(nas_config, "ENV_FILE", Path("/nonexistent")):
+            os.environ.pop("PACKER_NAS_SERVER", None)
+            with self.assertRaises(SystemExit):
+                nas_config.server()
+            os.environ["PACKER_NAS_SERVER"] = "nas.example"
+            self.assertEqual(nas_config.relocate("//old/samples/benign_packed/a/b.exe"),
+                             "//nas.example/samples/benign_packed/a/b.exe")
+
+
+if __name__ == "__main__":
+    unittest.main()
