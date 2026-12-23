@@ -535,6 +535,90 @@ def to_wsl_path(win_path):
     return abs_path.replace("\\", "/")
 
 
+def _definition(config, packer_name):
+    return next(
+        (
+            p
+            for p in config.get("definitions", [])
+            if p["packer_name"].lower() == packer_name.lower()
+        ),
+        None,
+    )
+
+
+def _copy_writable(source, destination):
+    shutil.copyfile(source, destination)
+    os.chmod(destination, 0o755)
+
+
+def _private_copy(definition, local_temp, *paths):
+    """Give one job its own copy of the folder a packer writes shared files into.
+
+    Returns the copy (None without a ``private_copy`` folder in the manifest)
+    and ``paths``, with those inside that folder moved to the copy.
+    """
+    folder = (definition or {}).get("private_copy")
+    if not folder:
+        return None, list(paths)
+    folder = os.path.abspath(os.path.join(PROJECT_ROOT, folder))
+    copy = os.path.join(
+        os.path.abspath(local_temp), "own_" + sanitize_filename(definition["packer_name"])
+    )
+    shutil.copytree(folder, copy, copy_function=_copy_writable)
+    moved = []
+    for path in paths:
+        relative = os.path.relpath(os.path.abspath(path), folder) if path else ".."
+        inside = relative.split(os.sep)[0] != ".."
+        moved.append(os.path.join(copy, relative) if inside else path)
+    return copy, moved
+
+
+def _wait_until_unused(folder, timeout):
+    """Wait until no program in ``folder`` runs any more.
+
+    Hyperion 2.3.1 exits while its assembler still writes the output. A running
+    program cannot be opened for writing.
+    """
+    programs = [
+        os.path.join(root, name)
+        for root, _dirs, files in os.walk(folder)
+        for name in files
+        if name.lower().endswith(".exe")
+    ]
+    deadline = time.monotonic() + timeout
+    while programs:
+        try:
+            with open(programs[-1], "r+b"):
+                programs.pop()
+        except OSError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+    return True
+
+
+def _remove_private_copy(folder):
+    if os.name == "nt" and not _wait_until_unused(folder, 0):
+        try:
+            subprocess.run(
+                [
+                    "powershell", "-NoProfile", "-NonInteractive", "-Command",
+                    "Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith("
+                    "$env:PRIVATE_COPY, 'OrdinalIgnoreCase') } | "
+                    "ForEach-Object { taskkill /PID $_.Id /T /F }",
+                ],
+                env={**os.environ, "PRIVATE_COPY": folder + os.sep},
+                capture_output=True,
+                timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+    try:
+        retry_locked(shutil.rmtree, folder)
+    except OSError as e:
+        tqdm.write(f"    [!] Warning: Could not remove {folder}: {e}")
+
+
 def pack_single_file(args):
     """Pack one file and publish it through the SHA gate.
 
@@ -638,14 +722,7 @@ def _pack(args, names, publish, sha_gate):
 
     if dependencies:
         for dep_name in dependencies:
-            dep_def = next(
-                (
-                    p
-                    for p in config.get("definitions", [])
-                    if p["packer_name"].lower() == dep_name.lower()
-                ),
-                None,
-            )
+            dep_def = _definition(config, dep_name)
             dep_test_cases = [
                 t
                 for t in config.get("test_cases", [])
@@ -681,6 +758,11 @@ def _pack(args, names, publish, sha_gate):
                 raw_dep_bin = raw_dep_bin[2:]
             dep_bin = os.path.abspath(os.path.join(project_root, raw_dep_bin))
 
+            try:
+                dep_copy, (dep_bin,) = _private_copy(dep_def, local_temp, dep_bin)
+            except (OSError, shutil.Error) as e:
+                return False, f"Stage failed ({dep_name}): {e}"
+
             # Build command using the local temp input
             dep_raw_template = dep_case["cli_template"]
             dep_cmd_parts = dep_raw_template.split()
@@ -713,12 +795,17 @@ def _pack(args, names, publish, sha_gate):
                     timeout=timeout,
                     cwd=os.path.dirname(dep_bin),
                 )
+                if dep_copy and not _wait_until_unused(dep_copy, timeout):
+                    return False, f"Dependency {dep_name}: Timeout"
 
                 current_input = dep_stage_path
             except subprocess.CalledProcessError as e:
                 return False, f"Dependency {dep_name} failed: {e.stderr.decode()}"
             except Exception as e:
                 return False, f"Stage failed ({dep_name}): {str(e)}"
+            finally:
+                if dep_copy:
+                    _remove_private_copy(dep_copy)
 
     # --- Create local temp for intermediate files and Safe Input Copy ---
     # Each job gets its OWN subdir so parallel workers never collide on shared
@@ -758,6 +845,13 @@ def _pack(args, names, publish, sha_gate):
             staged_sha256=staged_sha,
         )
         return result.accepted, success_message if result.accepted else result.message
+
+    try:
+        private_copy, (packer_bin, project_file) = _private_copy(
+            _definition(config, packer_name), local_temp, packer_bin, project_file
+        )
+    except (OSError, shutil.Error) as e:
+        return False, f"Failed to copy the packer folder: {e}"
 
     # Everything is produced inside local_temp and only moved to dst_path on a
     # verified success, so a crash mid-pack can never leave a partial dst_path
@@ -899,6 +993,7 @@ def _pack(args, names, publish, sha_gate):
         # DEBUG: Uncomment the next line to see exactly what runs
         # print(f"DEBUG EXECUTING: {command_list}")
 
+        started = time.monotonic()
         result = _run_command(
             command_list,
             text=True,
@@ -909,6 +1004,10 @@ def _pack(args, names, publish, sha_gate):
             cwd=cwd,
             input="\n\n",
         )
+        if private_copy and not _wait_until_unused(
+            private_copy, timeout - (time.monotonic() - started)
+        ):
+            return False, "Timeout (a program started by the packer still runs)"
 
         # --- POST-PROCESSING ---
         # Locate the produced artifact (depends on the packer's output style) and
@@ -974,6 +1073,8 @@ def _pack(args, names, publish, sha_gate):
         # Clean artifacts that live OUTSIDE local_temp (which the caller wipes
         # per test case): the CWD fallback drop.
         _silent_remove(cwd_suffix_output)
+        if private_copy:
+            _remove_private_copy(private_copy)
 
 
 def run_packing(

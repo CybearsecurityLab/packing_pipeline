@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shutil
+import stat
 import sys
 import threading
 import time
 from pathlib import Path
 
 import pytest
+import yaml
 
 _UTILS = Path(__file__).resolve().parent.parent / "utils"
 if str(_UTILS) not in sys.path:
@@ -194,3 +198,126 @@ def test_manifest_records_the_payload_hash(tmp_path, with_dependency):
     row = json.loads((tmp_path / "packed" / "_audit" / "manifest.jsonl").read_text())
     assert row["input_sha256"] == hashlib.sha256(src.read_bytes()).hexdigest()
     assert row["output_sha256"] == hashlib.sha256((out / "app.exe").read_bytes()).hexdigest()
+
+
+def _run_all(tmp_path, monkeypatch, body, payloads, *, definition=None, workers=4, timeout=20):
+    src = tmp_path / "src"
+    src.mkdir()
+    for name, data in payloads.items():
+        (src / name).write_bytes(data)
+    tool = _script(tmp_path, body)
+    monkeypatch.setattr(pr, "PACKED_OUTPUT_DIR", str(tmp_path / "packed"))
+    monkeypatch.setattr(pr, "PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setattr(pr, "get_targets", lambda _: sorted(str(p) for p in src.iterdir()))
+    monkeypatch.setitem(pr.PACKER_SETTINGS, "fake", {
+        "use_dialog_killer": False, "timeout": timeout})
+    config = {
+        "definitions": [{"packer_name": "fake", "version": "1", "tags": ["CLI"],
+                         **(definition or {})}],
+        "test_cases": [{"id": "A", "packer_name": "fake", "binary_path": str(tool),
+                        "cli_template": "{python} {bin} {in} {out}"}],
+    }
+    rows = pr.run_packing("fake", config=config, workers=workers,
+                          sha_gate=ShaGate(tmp_path / "packed", pipeline="cli"))
+    return rows[0], tmp_path / "packed" / "fake_1" / "A"
+
+
+SHARED_FILE_PACKER = """
+import os
+data = open(sys.argv[1], 'rb').read()
+open('shared.asm', 'wb').write(data)
+time.sleep(0.2)
+open(sys.argv[2], 'wb').write(open('shared.asm', 'rb').read() + b'packed')
+"""
+
+
+def test_parallel_jobs_of_a_packer_with_shared_files_keep_their_payload(tmp_path, monkeypatch):
+    payloads = {f"{i}.exe": pe(bytes([i]) * 50) for i in range(8)}
+    row, out = _run_all(tmp_path, monkeypatch, SHARED_FILE_PACKER, payloads,
+                        definition={"private_copy": "./tool"})
+    assert row["packed"] == 8
+    for name, data in payloads.items():
+        assert (out / name).read_bytes() == data + b"packed"
+    assert [p.name for p in (tmp_path / "tool").iterdir()] == ["fake.py"]
+    assert not (out / "_temp_build").exists()
+
+
+def test_private_copy_moves_only_paths_inside_the_folder_and_is_removed(tmp_path, monkeypatch):
+    monkeypatch.setattr(pr, "PROJECT_ROOT", str(tmp_path))
+    profile = tmp_path / "tool" / "profiles" / "a.opf"
+    profile.parent.mkdir(parents=True)
+    profile.write_text("x")
+    os.chmod(profile, stat.S_IREAD)
+    definition = {"packer_name": "fake", "private_copy": "./tool/profiles"}
+    binary = str(tmp_path / "tool" / "fake.exe")
+    copy, moved = pr._private_copy(definition, str(tmp_path / "job"), binary, str(profile))
+    assert moved == [binary, os.path.join(copy, "a.opf")]
+    Path(moved[1]).write_text("changed")
+    pr._remove_private_copy(copy)
+    assert not os.path.exists(copy) and profile.read_text() == "x"
+    os.chmod(profile, stat.S_IWRITE | stat.S_IREAD)
+    assert pr._private_copy({}, str(tmp_path / "job"), binary, "") == (None, [binary, ""])
+
+
+def _late_packer(delay):
+    """A packer that exits while a program in its folder still writes the output."""
+    if os.name == "nt":
+        command = f"ping -n {delay + 1} 127.0.0.1 >nul & copy /b in.bin %OUT% >nul"
+        arguments = ["/d", "/c", command]
+    else:
+        arguments = ["-c", f'sleep {delay}; cat in.bin > "$OUT"']
+    return (
+        "import os\n"
+        "shutil.copyfile(sys.argv[1], 'in.bin')\n"
+        "open('in.bin', 'ab').write(b'late')\n"
+        f"subprocess.Popen([os.path.abspath('helper.exe'), *{arguments!r}],"
+        " env={**os.environ, 'OUT': sys.argv[2]}, stdin=subprocess.DEVNULL,"
+        " stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n")
+
+
+@pytest.mark.parametrize("delay,timeout,packed", [(1, 20, True), (6, 1, False)])
+def test_output_of_a_program_that_outlives_the_packer(
+        tmp_path, monkeypatch, delay, timeout, packed):
+    (tmp_path / "tool").mkdir()
+    shutil.copyfile(os.environ.get("COMSPEC") if os.name == "nt" else "/bin/sh",
+                    tmp_path / "tool" / "helper.exe")
+    start = time.time()
+    row, out = _run_all(
+        tmp_path, monkeypatch, _late_packer(delay), {"a.exe": pe(b"payload")},
+        definition={"private_copy": "./tool"}, timeout=timeout)
+    assert (row["packed"], row["failed"]) == (int(packed), int(not packed))
+    if packed:
+        assert (out / "a.exe").read_bytes() == pe(b"payload") + b"late"
+    else:
+        assert time.time() - start < 6 and not list(out.glob("*.exe"))
+
+
+def test_dependency_runs_in_a_private_copy(tmp_path, monkeypatch):
+    monkeypatch.setattr(pr, "PROJECT_ROOT", str(tmp_path))
+    dep = tmp_path / "dep" / "dep.py"
+    dep.parent.mkdir()
+    dep.write_text("import sys; d=open(sys.argv[1],'rb').read(); open('shared','wb').write(d);"
+                   "open(sys.argv[2],'wb').write(d+b'D')")
+    config = {
+        "definitions": [{"packer_name": "dep", "private_copy": "./dep"}],
+        "test_cases": [{"id": "DEP_DEFAULT", "packer_name": "dep", "binary_path": str(dep),
+                        "cli_template": "{python} {bin} {in} {out}"}],
+    }
+    (ok, msg), out = _pack(
+        tmp_path, "open(sys.argv[2],'wb').write(open(sys.argv[1],'rb').read()+b'P')",
+        deps=["dep"], config=config)
+    assert ok, msg
+    assert (out / "app.exe").read_bytes() == pe(b"input") + b"DP"
+    assert [p.name for p in dep.parent.iterdir()] == ["dep.py"]
+
+
+def test_private_copy_folders_in_the_manifest_hold_the_packer_or_its_project():
+    root = Path(__file__).resolve().parent.parent
+    corpus = yaml.safe_load(
+        (root / "manifest/packer_corpus.yaml").read_text(encoding="utf-8"))
+    names = {"hyperion_v1.2", "hyperion_v2.3.1", "obsidium_v1.5.2"}
+    assert {d["packer_name"] for d in corpus["definitions"] if "private_copy" in d} == names
+    for case in corpus["test_cases"]:
+        if case["packer_name"] in names:
+            paths = [case["binary_path"], case.get("project_file", "")]
+            assert any(p.startswith(case["private_copy"] + "/") for p in paths)

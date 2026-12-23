@@ -24,6 +24,8 @@ WRITERS = {"move", "copy", "copy2", "copyfile", "copyfileobj", "copytree", "repl
 
 ALLOWED = {
     ("utils/packer_runner.py", "_keep_staged", "replace_file"),
+    ("utils/packer_runner.py", "_copy_writable", "shutil.copyfile"),
+    ("utils/packer_runner.py", "_private_copy", "shutil.copytree"),
     ("utils/packer_runner.py", "_pack", "shutil.copy2"),
     ("utils/packer_runner.py", "_pack", "shutil.copyfile"),
     ("utils/packer_runner.py", "write_json_report", "replace_file"),

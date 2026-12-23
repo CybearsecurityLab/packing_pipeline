@@ -346,6 +346,7 @@ definitions:
   - &hyperion_v12
     packer_family: "hyperion"
     packer_name: "hyperion_v1.2"
+    private_copy: "./packers/hyperion/v1.2"
     version: "1.2"
     arch_origin: "x86"
     supported_input_arch: "PE32"
@@ -366,6 +367,7 @@ definitions:
   - &hyperion_v231
     packer_family: "hyperion"
     packer_name: "hyperion_v2.3.1"
+    private_copy: "./packers/hyperion"
     version: "2.3.1"
     arch_origin: "x86"
     supported_input_arch: "PE32"
@@ -570,6 +572,7 @@ definitions:
   - &obsidium_v152
     packer_family: "obsidium"
     packer_name: "obsidium_v1.5.2"
+    private_copy: "./packers/obsidium/Obsidium 1.5/Examples/Sample Projects"
     version: "1.5.2.11"
     arch_origin: "x86"
     supported_input_arch: "PE32"
