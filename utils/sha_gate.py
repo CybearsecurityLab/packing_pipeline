@@ -76,12 +76,16 @@ def _reconcile_one(path: str, size: int, mtime_ns: int, packed_root: Path):
         sha = get_sha256(path)
     except OSError:
         return None
+    return (sha, _packer_dir_of(path, packed_root), size, mtime_ns)
+
+
+def _packer_dir_of(path: str, packed_root: Path) -> str:
+    """First path component of ``path`` below ``packed_root``."""
     try:
         rel = os.path.relpath(path, packed_root)
-        packer_dir = rel.replace("\\", "/").split("/", 1)[0]
     except ValueError:
-        packer_dir = ""
-    return (sha, packer_dir, size, mtime_ns)
+        return ""
+    return rel.replace("\\", "/").split("/", 1)[0]
 
 
 @dataclass(frozen=True)
@@ -156,7 +160,11 @@ class ShaGate:
         input later in the batch."""
         result: dict[str, str] = {}
         for p in paths:
-            sha = self.add_input(p)
+            try:
+                sha = self.add_input(p)
+            except OSError as e:
+                _log.warning("input hash failed  path=%s  error=%s", p, e)
+                continue
             result[str(p)] = sha
         return result
 
@@ -548,7 +556,12 @@ class ShaGate:
                 and cached_row[2] == size
                 and cached_row[3] == mtime_ns
             ):
-                reconciled[path] = cached_row
+                reconciled[path] = (
+                    cached_row[0],
+                    _packer_dir_of(path, self._packed_root),
+                    size,
+                    mtime_ns,
+                )
             elif path in fresh:
                 reconciled[path] = fresh[path]
 
