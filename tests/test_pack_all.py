@@ -1,0 +1,146 @@
+"""`main.py pack-all`: order, isolation of failures, resume and summary."""
+
+from __future__ import annotations
+
+import json
+import sys
+
+import pytest
+
+import main
+from utils.sha_gate import file_lock
+
+SCRIPT = """
+import json, pathlib, sys
+root = pathlib.Path(__file__).resolve().parent.parent
+stage = {stage!r}
+args = sys.argv[1:]
+with (root / "calls.jsonl").open("a") as f:
+    f.write(json.dumps([stage, args]) + "\\n")
+plan = json.loads((root / "plan.json").read_text())[stage]
+if plan["rows"] is not None:
+    pathlib.Path(args[args.index("--report-json") + 1]).write_text(
+        json.dumps({{"complete": plan["complete"], "rows": plan["rows"]}}))
+sys.exit(plan["code"])
+"""
+
+
+def row(packer, packed=0, skipped=0, failed=0, note=""):
+    return {"packer": packer, "packed": packed, "skipped": skipped, "failed": failed,
+            "note": note}
+
+
+class Project:
+    def __init__(self, root):
+        self.root = root
+        self.audit = root / "packed_sources" / "_audit"
+        for stage, rel in (("CLI", "utils/packer_runner.py"), ("GUI", "wrapper/gui_runner.py")):
+            path = root / rel
+            path.parent.mkdir()
+            path.write_text(SCRIPT.format(stage=stage))
+
+    def run(self, cli, gui):
+        def plan(rows=(), complete=True, code=0):
+            return {"rows": rows if rows is None else list(rows), "complete": complete,
+                    "code": code}
+        (self.root / "plan.json").write_text(json.dumps({"CLI": plan(**cli), "GUI": plan(**gui)}))
+        (self.root / "calls.jsonl").unlink(missing_ok=True)
+        code = main.main(["pack-all", "--workers", "3"])
+        calls = [json.loads(x) for x in (self.root / "calls.jsonl").read_text().splitlines()]
+        return code, calls
+
+    def summary(self):
+        return json.loads((self.audit / "pack_all_summary.json").read_text())
+
+
+@pytest.fixture
+def project(tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "ROOT", tmp_path)
+    return Project(tmp_path)
+
+
+def _since(call):
+    return call[1][call[1].index("--skip-rejected-since") + 1]
+
+
+def test_cli_runs_in_parallel_then_gui_serially(project):
+    code, calls = project.run(
+        {"rows": [row("upx", 2), row("upx", 1, 3)]}, {"rows": [row("mew", 1)]})
+    assert code == 0
+    assert [c[0] for c in calls] == ["CLI", "GUI"]
+    assert calls[0][1][:3] == ["all", "--workers", "3"]
+    assert "--mem-budget-mb" in calls[0][1]
+    assert calls[1][1][:2] == ["--packer", "all"] and "--workers" not in calls[1][1]
+    assert [(p["packer"], p["packed"], p["skipped"]) for p in project.summary()["packers"]] == [
+        ("upx", 3, 3), ("mew", 1, 0)]
+
+
+def test_a_crashed_cli_stage_does_not_stop_the_gui_stage(project, capsys):
+    code, calls = project.run(
+        {"rows": None, "code": 3}, {"rows": [row("mew", 1, failed=2)], "code": 1})
+    assert code == 2 and [c[0] for c in calls] == ["CLI", "GUI"]
+    assert "CLI stage did not finish (exit code 3)" in capsys.readouterr().out
+    assert not project.summary()["complete"]
+
+
+def test_unfinished_run_is_continued_and_finished_run_is_not(project, monkeypatch):
+    class Clock:
+        times = iter(["2026-01-01", "2026-01-02"])
+
+        @classmethod
+        def now(cls, _tz):
+            return cls
+
+        @classmethod
+        def isoformat(cls, **_):
+            return next(cls.times)
+
+    monkeypatch.setattr(main, "datetime", Clock)
+    assert _since(project.run({"complete": False, "code": 1}, {})[1][0]) == "2026-01-01"
+    assert _since(project.run({}, {})[1][1]) == "2026-01-01"
+    assert _since(project.run({}, {})[1][0]) == "2026-01-02"
+
+
+def test_interrupt_during_cli_does_not_start_the_gui_stage(project):
+    code, calls = project.run({"complete": False, "code": 130}, {})
+    assert code == 130 and [c[0] for c in calls] == ["CLI"]
+
+
+def test_a_stale_report_is_not_counted(project):
+    project.run({"rows": [row("upx", 5)]}, {})
+    project.run({"rows": None, "code": 1}, {})
+    assert project.summary()["packers"] == []
+
+
+def test_failures_and_missing_packers_give_a_nonzero_exit(project):
+    assert project.run({"rows": [row("a", failed=1)]}, {})[0] == 1
+    assert project.run({"rows": [row("a", note="packer binary not found")]}, {})[0] == 1
+
+
+def test_only_one_run_at_a_time(project):
+    project.audit.mkdir(parents=True)
+    with file_lock(project.audit / "pack_all.lock", 0):
+        assert main.main(["pack-all"]) == 2
+    assert not (project.root / "calls.jsonl").exists()
+
+
+def test_real_runners_accept_the_options(monkeypatch, gui, tmp_path):
+    from utils import packer_runner
+
+    seen = {}
+    monkeypatch.setattr(main, "ROOT", tmp_path)
+    monkeypatch.setattr(main, "_run_stage", lambda name, command, report: seen.update(
+        {name[:3]: command}) or {"exit_code": 0, "interrupted": False, "complete": True, "rows": []})
+    assert main.main(["pack-all"]) == 0
+
+    def stop(*_a, **_k):
+        raise OSError("stop here")
+
+    monkeypatch.setattr(packer_runner, "ShaGate", stop)
+    monkeypatch.setattr(sys, "argv", seen["CLI"][1:])
+    with pytest.raises(SystemExit) as e:
+        packer_runner.main()
+    assert e.value.code == 2
+    monkeypatch.setattr(gui, "ShaGate", stop)
+    monkeypatch.setattr(sys, "argv", seen["GUI"][1:])
+    assert gui.main() == 2
