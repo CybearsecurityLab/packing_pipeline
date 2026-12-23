@@ -15,7 +15,8 @@ Usage: sudo ops/isolation/install.sh --operator USER [options]
   --python DIR         uv-managed Python 3.13 to copy (default: found through the operator's uv)
   --prefix DIR         install directory (default /usr/local/lib/corpus-sandbox)
 
-Safe to run again; run it again after changing the classifier or these scripts.
+Safe to run again; run it again after changing the classifier or these scripts. A run that
+finds nothing to change leaves running guests alone; otherwise it refuses while any run.
 USAGE
 }
 
@@ -47,6 +48,18 @@ sudoers=/etc/sudoers.d/corpus-sandbox
 sysctls=/etc/sysctl.d/60-corpus-sandbox.conf
 slice=/etc/systemd/system/corpussandbox.slice
 link=/usr/local/sbin/corpus-sandbox
+cache=/var/cache/corpus-sandbox
+changed=()
+
+put() {
+    local new
+    new=$(mktemp "$2.XXXXXX")
+    cat > "$new"
+    chmod "$1" "$new"
+    if cmp -s "$new" "$2" && [ "$(stat -c %a:%U "$2")" = "${1#0}:root" ]; then rm -f "$new"; return 1; fi
+    mv "$new" "$2"
+    changed+=("$2")
+}
 
 if [ "$remove" = 1 ]; then
     [ -x "$link" ] && "$link" stop-all || true
@@ -103,7 +116,7 @@ install -m 0644 "$here/tool.py" "$repo/ops/qemu/trace_tap.py" "$repo/ops/qemu/ev
 install -m 0755 "$core" "$new/runtime/paper_core"
 install -d -m 0755 "$new/runtime/site"
 cp -rL --no-preserve=ownership "$python" "$new/runtime/python"
-"$new/runtime/python/bin/python3.13" -I "$here/fetch_wheels.py" "$repo/uv.lock" "$new/runtime/site"
+"$new/runtime/python/bin/python3.13" -I "$here/fetch_wheels.py" "$repo/uv.lock" "$new/runtime/site" "$cache"
 find "$new/runtime" -name __pycache__ -prune -exec rm -rf {} +
 chmod -R u=rwX,go=rX "$new/runtime"
 total_mb=$(awk '/MemTotal/ {print int($2 / 1024)}' /proc/meminfo)
@@ -124,25 +137,34 @@ PY
 chmod 0644 "$new/sandbox.json"
 chmod 0755 "$new"
 chown -R root:root "$new"
-[ -x "$prefix/corpus_sandbox.py" ] && "$prefix/corpus_sandbox.py" stop-all
-rm -rf "$prefix"
-mv "$new" "$prefix"
+if diff -rq --no-dereference "$new" "$prefix" >/dev/null 2>&1 \
+        && [ -z "$(find "$prefix" ! -type l \( ! -user root -o -perm /022 \) -print -quit)" ]; then
+    rm -rf "$new"
+else
+    if [ -n "$(systemctl list-units --plain --no-legend 'corpus-sbx-*')" ]; then
+        echo "samples are running; stop the campaign first, nothing was changed" >&2
+        exit 1
+    fi
+    rm -rf "$prefix"
+    mv "$new" "$prefix"
+    changed+=("$prefix")
+fi
 trap - EXIT
-ln -sfn "$prefix/corpus_sandbox.py" "$link"
+[ "$(readlink "$link")" = "$prefix/corpus_sandbox.py" ] || ln -sfn "$prefix/corpus_sandbox.py" "$link"
 
 rules=""
 for path in "${readable[@]}"; do rules+="  $path/** mrixk,"$'\n'; done
 rules+="  $prefix/** mrix,"$'\n'"  $scratch/** rwkl,"$'\n'"  deny $scratch/** mx,"$'\n'
-awk -v rules="$rules" '/@ROOTS@/ {printf "%s", rules; next} {print}' "$here/corpus-sandbox.apparmor" > "$profile.new"
-mv "$profile.new" "$profile"
-apparmor_parser -r "$profile"
+awk -v rules="$rules" '/@ROOTS@/ {printf "%s", rules; next} {print}' "$here/corpus-sandbox.apparmor" \
+    | put 0644 "$profile" || true
+grep -q '^corpus-sandbox ' /sys/kernel/security/apparmor/profiles && [ "${changed[*]}" = "${changed[*]/$profile/}" ] \
+    || apparmor_parser -r "$profile"
 
-printf '%s ALL=(root) NOPASSWD: %s\n' "$operator" "$link" > "$sudoers.new"
-chmod 0440 "$sudoers.new"
-visudo -cqf "$sudoers.new"
-mv "$sudoers.new" "$sudoers"
+rule=$(printf '%s ALL=(root) NOPASSWD: %s' "$operator" "$link")
+visudo -cqf - <<<"$rule"
+put 0440 "$sudoers" <<<"$rule" || true
 
-cat > "$slice" <<UNIT
+put 0644 "$slice" <<UNIT || true
 [Unit]
 Description=Untrusted corpus runs
 
@@ -152,7 +174,7 @@ MemorySwapMax=0
 TasksMax=4096
 UNIT
 
-cat > "$sysctls" <<'CONF'
+put 0644 "$sysctls" <<'CONF' || true
 kernel.unprivileged_bpf_disabled = 1
 kernel.yama.ptrace_scope = 2
 kernel.kptr_restrict = 2
@@ -169,7 +191,7 @@ sysctl -q -p "$sysctls"
 
 install -d -o "$operator" -g "$group" -m 0750 "$scratch"
 mount_unit=$(systemd-escape -p --suffix=mount "$scratch")
-cat > "/etc/systemd/system/$mount_unit" <<UNIT
+put 0644 "/etc/systemd/system/$mount_unit" <<UNIT || true
 [Unit]
 Description=corpus sandbox scratch
 RequiresMountsFor=$(dirname "$scratch")
@@ -183,10 +205,12 @@ Options=bind,nosuid,nodev,noexec
 [Install]
 WantedBy=multi-user.target
 UNIT
-systemctl daemon-reload
+[ ${#changed[@]} -eq 0 ] || systemctl daemon-reload
 systemctl enable "$mount_unit" >/dev/null 2>&1
 findmnt -no OPTIONS --target "$scratch" | grep -qw noexec || systemctl start "$mount_unit"
 findmnt -no OPTIONS --target "$scratch" | grep -qw noexec || { echo "$scratch is not noexec" >&2; exit 1; }
 
-echo "installed. Log $operator out and in once so the $group group applies, then run:"
+if [ ${#changed[@]} -eq 0 ]; then echo "sandbox unchanged"; exit 0; fi
+printf 'sandbox changed: %s\n' "${changed[*]}"
+echo "If $operator was just added to group $group, log out and in once, then run:"
 echo "  python3 ops/isolation/selftest.py"
