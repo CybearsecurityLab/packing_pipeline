@@ -19,6 +19,7 @@ EMPIRICAL_STATUSES = {
     "empirical_dynamic_type0",
     "empirical_vm_arm_exact_consensus",
     "empirical_family_version_inference",
+    "empirical_mutator_no_unpacking",
 }
 BASE_TYPE_PATTERN = re.compile(r"TYPE_(VI|IV|III|II|V|I)(?:$|-[PFBG])")
 
