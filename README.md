@@ -349,6 +349,17 @@ A finished file is rejected and deleted when:
 uv run python utils/size_report.py packed_sources benign_sources/x86 --content --csv sizes.csv
 ```
 
+### Data appended to installers
+
+Installers carry their files behind the last section of the program. Some packers copy this data, others drop it and leave only the installer's own code. The gate accepts both. `published_shas.jsonl`, `manifest.jsonl` and `size_report.csv` record it per file, so that samples can be filtered later without packing again: `appended_size` is the size of the data in the original (without the certificate), and `appended_data` is one of:
+
+| Value | Meaning |
+|---|---|
+| `none` | The original has no appended data. |
+| `kept` | All of it is in the output, unchanged. That does not prove that the installer still finds it. |
+| `dropped` | The output is less than half as big as this data compressed with LZMA, so it cannot hold it. |
+| `unknown` | Neither is proven: the data may be compressed, encrypted or cut off, or is too short to recognise. |
+
 `PACK_UNGATED_FILE` marks a file that a packer dropped into its output folder by itself; it is moved to `_quarantine/ungated/`. Re-running a job may replace its own file.
 
 ### State files (under `packed_sources/_audit/`)

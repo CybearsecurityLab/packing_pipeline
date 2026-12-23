@@ -17,6 +17,9 @@ if, it passes every rule:
 A file keeps its right to its own path, so re-running a job may replace it.
 If the gate cannot decide, nothing is published.
 
+Every row also says whether the original has appended data and whether the
+output kept it (see ``appended_data``). This is information only.
+
 State, under ``packed_sources/_audit``
 --------------------------------------
 - ``published_shas.jsonl`` -- index of the files on disk, reconciled by
@@ -43,12 +46,14 @@ from pathlib import Path
 from typing import Iterable, NamedTuple
 
 try:
+    from .appended_data import Appended, AppendedData
     from .binary_info import get_sha256, read_pe_machine
     from .fileops import remove_file, replace_file, retry_locked
     from .payload_evidence import FingerprintIndex, SizeLimits
     from .payloads import STAGING_DIRS, PayloadIndex, corpus_relpath
     from .progress import tqdm
 except ImportError:
+    from appended_data import Appended, AppendedData
     from binary_info import get_sha256, read_pe_machine
     from fileops import remove_file, replace_file, retry_locked
     from payload_evidence import FingerprintIndex, SizeLimits
@@ -91,6 +96,7 @@ class _Row(NamedTuple):
     size: int
     mtime_ns: int
     input_sha: str | None
+    appended: Appended | None = None
 
 
 @dataclass(frozen=True)
@@ -217,6 +223,8 @@ class ShaGate:
         self._size_limits = size_limits or SizeLimits.from_manifest()
         self._input_sizes: dict[str, int] = {}
         self._fingerprints = FingerprintIndex(self._audit_dir / "payload_fingerprints")
+        self._appended = AppendedData(self._audit_dir / "payload_fingerprints")
+        self._input_paths: dict[str, Path] = {}
         self._payload_names = PayloadIndex(self._load_payloads())
         self._load_manifest(skip_rejected_since)
         self._reconcile_cache()
@@ -264,6 +272,7 @@ class ShaGate:
                     "sha256": sha, "size": st.st_size, "mtime_ns": st.st_mtime_ns,
                 }
                 self._input_cache[(str(entry), st.st_size, st.st_mtime_ns)] = sha
+                self._input_paths[sha] = entry
         with file_lock(self._lock_path, _LOCK_TIMEOUT):
             current = self._read_payloads()
             known = {**current, **fresh}
@@ -307,6 +316,7 @@ class ShaGate:
             self._input_cache[key] = sha
             self._input_shas.add(sha)
             self._input_sizes[sha] = st.st_size
+            self._input_paths.setdefault(sha, Path(path))
             if found is not None:
                 self._fingerprints.add(sha, found)
         return sha
@@ -359,6 +369,8 @@ class ShaGate:
             job["output_size"] = st.st_size
             evidence = self._fingerprints.examine(source, input_sha256)
             job["payload_evidence"] = evidence.own
+            job["appended"] = self._appended.compare(
+                input_sha256, self._input_paths.get(input_sha256), source)
             with self._lock, file_lock(self._lock_path, _LOCK_TIMEOUT):
                 if retry_locked(read_pe_machine, source) is None:
                     return self._reject(source, job, INVALID_PE, "not a valid PE file")
@@ -498,7 +510,8 @@ class ShaGate:
                 raise
         try:
             st = destination.stat()
-            row = _Row(sha, st.st_size, st.st_mtime_ns, job["input_sha256"])
+            row = _Row(sha, st.st_size, st.st_mtime_ns, job["input_sha256"],
+                       job.get("appended"))
             _append_line(self._cache_path, self._cache_row(str(destination), row))
             _append_line(self._manifest_path, self._manifest_row("published", job))
         except BaseException:
@@ -621,6 +634,14 @@ class ShaGate:
             "mtime_ns": row.mtime_ns,
             "packer_dir": self._rel(path).split("/", 1)[0],
             "input_sha256": row.input_sha,
+            **self._appended_fields(row.appended),
+        }
+
+    @staticmethod
+    def _appended_fields(appended: Appended | None) -> dict:
+        return {
+            "appended_size": appended.size if appended else None,
+            "appended_data": appended.state if appended else None,
         }
 
     @staticmethod
@@ -629,6 +650,8 @@ class ShaGate:
             return row["path"], _Row(
                 row["sha256"], int(row["size"]), int(row["mtime_ns"]),
                 row.get("input_sha256"),
+                Appended(row.get("appended_size"), row["appended_data"])
+                if row.get("appended_data") else None,
             )
         except (KeyError, TypeError, ValueError):
             return None
@@ -651,6 +674,7 @@ class ShaGate:
             "input_size": job.get("input_size"),
             "output_size": job.get("output_size"),
             "payload_evidence": job.get("payload_evidence"),
+            **ShaGate._appended_fields(job.get("appended")),
         }
 
     def _load_manifest(self, skip_rejected_since: str | None) -> None:
