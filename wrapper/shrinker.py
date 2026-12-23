@@ -4,7 +4,7 @@ Shrinker (Shrink32) GUI Automation Wrapper - Using Base GUI Wrapper
 
 import time
 from pathlib import Path
-from base_gui import BaseGUI
+from base_gui import BaseGUI, _sha256_file, activate_window
 import pyautogui
 import traceback
 
@@ -24,6 +24,31 @@ class Shrinker(BaseGUI):
     def get_packer_name(self):
         """Return the packer name for YAML lookup"""
         return "shrinker_v3.4_demo"
+
+    def open_main_window(self):
+        """Dismiss the modal welcome box and take the main form as window."""
+        welcome = self.find_process_window("TAboutBox", timeout=self.LONG_TIMEOUT)
+        if welcome:
+            activate_window(welcome)
+            pyautogui.press("enter")
+            time.sleep(0.5)
+        self.window = self.find_process_window(
+            "TMainForm", timeout=self.LONG_TIMEOUT
+        )
+        if not self.window:
+            print("[ERROR] Could not find the Shrinker main window")
+            return False
+        self._record_window_pid(self.window._hWnd)
+        print(f"[SUCCESS] Shrinker ready: {self.window.title}")
+        return True
+
+    def refused(self, file_path, sha_before):
+        """True when a warning box is open and the file did not change."""
+        return bool(
+            self.find_process_window("TMessageForm", timeout=2)
+            and not self.is_file_locked(str(file_path))
+            and _sha256_file(file_path) == sha_before
+        )
 
     def wait_for_packing_complete(self, input_file_path):
         """
@@ -125,29 +150,8 @@ class Shrinker(BaseGUI):
                 print("[ERROR] Failed to launch application")
                 return False
 
-            # Step 3: Find the window
-            if not self.find_window():
-                print("[WARNING] Could not find window by PID, trying title search...")
-                if not self.find_window(window_title="Shrinker"):
-                    print("[ERROR] Could not find Shrinker window")
-                    return False
-
-            print("\n[SUCCESS] Shrinker launched successfully!")
-            print(f"[INFO] Window title: {self.window.title}")
-
-            # Step 5: Dismiss "Welcome to Shrinker" dialog
-            time.sleep(0.5)
-            print("\n[INFO] Dismissing welcome dialog...")
-            pyautogui.press("enter")
-            time.sleep(0.5)
-            print("[SUCCESS] Welcome dialog dismissed")
-
-            # Step 3: Find the window
-            if not self.find_window():
-                print("[WARNING] Could not find window by PID, trying title search...")
-                if not self.find_window(window_title="Shrinker"):
-                    print("[ERROR] Could not find Shrinker window")
-                    return False
+            if not self.open_main_window():
+                return False
 
             # Step 4: Center window on primary monitor
             time.sleep(0.3)
@@ -160,48 +164,33 @@ class Shrinker(BaseGUI):
             time.sleep(0.5)
             self.click_at_percent(0.05, 0.05, "Input file button")
 
-            # --- START NEW FILE NAVIGATION LOGIC ---
-
-            if file_path:
-                print(f"[INFO] Navigating file picker to: {file_path}")
-
-                # 1. Give the "old" explorer window a moment to pop up and become active
-                time.sleep(1.5)
-
-                # 2. Force focus to the "File name" text box.
-                # 'Alt+n' is the standard Windows shortcut for the filename field.
-                # We press them individually to be safe.
-                pyautogui.keyDown("alt")
-                pyautogui.press("n")
-                pyautogui.keyUp("alt")
-
-                # Short pause to let the cursor jump
-                time.sleep(0.5)
-
-                # 3. Type the full path.
-                # interval=0.01 prevents typos if the system is lagging.
-                pyautogui.write(str(file_path), interval=0.01)
-
-                # 4. Press Enter to confirm the file selection
-                time.sleep(0.5)
-                pyautogui.press("enter")
-
-                # 5. Sometimes a generic "Confirm" dialog pops up if the file has
-                # specific attributes, or the window takes a moment to close.
-                time.sleep(1.0)
-
-            else:
-                print("[WARNING] No file_path provided, skipping file selection.")
+            if not file_path:
+                print("[ERROR] No file_path provided")
+                return False
+            if not self.paste_file_path_in_picker(file_path, Path(file_path).name):
+                return False
 
             # Step 7: Click compress button
             time.sleep(0.5)
+            sha_before = _sha256_file(file_path)
             self.click_at_percent(0.40, 0.05, "Compress button")
             print("[INFO] Compression initiated!")
 
-            # Step 7: Click compress button
-            time.sleep(0.5)
+            warning = self.find_process_window("TMessageForm")
+            if not warning:
+                print("[ERROR] Shrinker did not ask to overwrite the file")
+                return False
+            activate_window(warning)
             pyautogui.press("enter")
             print("[INFO] Overwrite confirmation sent")
+            time.sleep(1)
+            if self.refused(file_path, sha_before):
+                print(
+                    "[ERROR] Shrinker showed a warning and left the file "
+                    "unchanged, for example 1011: savings were not significant"
+                )
+                self.close_application()
+                return False
 
             # Step 9: Wait for packing to complete (file lock watch)
             if file_path:
