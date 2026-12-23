@@ -33,6 +33,20 @@
 - Amber 2.0 (II/IV): basename exits at once and under-observes as TYPE_II; payloads that stay alive give TYPE_IV.
 - yoda's Crypter 1.3: crash-terminated runs are excluded; every cleanly ending run gives TYPE_II.
 
+**Hyperion payloads checked (2026-12).** Hyperion's fixed work folder could give a sample another program's payload (46 of 271 old files). All 16 files in `benign_packed`, which every hyperion run in the matrix used, were decrypted with `utils/hyperion_check.py` logic and compared with the originals:
+
+| Version | File name | Really holds | sha256 of the traced file |
+|---|---|---|---|
+| 1.2 | comm | comm | `12719604d8c6…` |
+| 1.2 | chmod | **cksum** | `6757b63ef44f…` |
+| 2.3.1 | ansi2knr | ansi2knr | `17fd486ab986…` |
+| 2.3.1 | basename | basename | `530f09c2cae4…` |
+
+- Both Types stand. Each still rests on two different, intact programs with matching image base and size, and all six runs agree. Only the name `chmod` is wrong for 1.2; read it as `cksum`.
+- The July `basename` file that holds the AviSynth+ installer (`d4af9a4737a0…`) was never traced. The traced `basename` was packed on 23 November.
+- Also mislabelled but not used for a Type: 1.2 `ansi2knr` (holds basename) and 2.3.1 `chmod` (holds cksum, same file as 2.3.1 `cksum`).
+- For comm, cksum and basename, code and data match the archived originals; only import-table bytes differ. No original of `ansi2knr` is archived, so it was identified by a valid checksum, its size and its own option text.
+
 **Payload independence.** Some consensus pairs are two different packed files of the same program, for example `ansi2knr, ansi2knr`. They are separate samples, but less independent evidence than two different programs.
 
 Conditions: 105. TYPE_0 1, TYPE_I 76, TYPE_II 9, TYPE_III 5, TYPE_IV 12, TYPE_VI-B 1, TYPE_VI-F 1.

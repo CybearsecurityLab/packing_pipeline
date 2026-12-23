@@ -49,4 +49,5 @@ conditions:
     payloads:
     - comm_unxutils_X86_portable_en-US.exe
     - chmod_unxutils_X86_portable_en-US.exe
+    payload_note: the file named chmod (sha256 6757b63ef44f) really holds cksum
     guest: snap_quiet
