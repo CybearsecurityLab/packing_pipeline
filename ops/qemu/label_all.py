@@ -27,8 +27,10 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO))
+from empirical_types import nas_config  # noqa: E402
 RT = REPO / "empirical_results/qemu_runtime"
-SUDO_PW = "resbears"
+SUDO_PW = os.environ.get("LABEL_SUDO_PW", "")
 MAX_SAMPLE_ATTEMPTS = int(os.environ.get("LABEL_MAX_ATTEMPTS", "4"))
 REPS = 3
 MIN_MEANINGFUL_EXEC = 50_000
@@ -67,15 +69,7 @@ def sh(cmd, **kw):
 
 
 def _session():
-    import smbclient
-    for line in (REPO / ".env").read_text().splitlines():
-        if line.startswith("PACKER_NAS_"):
-            k, _, v = line.partition("=")
-            os.environ.setdefault(k.strip(), v.strip())
-    smbclient.register_session("10.100.99.29",
-                               username=os.environ["PACKER_NAS_USERNAME"],
-                               password=os.environ["PACKER_NAS_PASSWORD"])
-    return smbclient
+    return nas_config.session()
 
 
 def candidate_samples(w: dict, limit: int = 8):
@@ -92,7 +86,7 @@ def candidate_samples(w: dict, limit: int = 8):
                   and (not NEUTRAL_ONLY or neutral_payload(s["name"]))]
         return [(s["remote"], s["name"]) for s in usable[:limit]]
     smb = _session()
-    base = f"//10.100.99.29/samples/benign_packed/{w['nas_dir']}/{w['testcase']}"
+    base = nas_config.root(f"benign_packed/{w['nas_dir']}/{w['testcase']}")
     cand = []
     for e in smb.scandir(base):
         if e.name.lower().endswith(".exe"):
@@ -105,13 +99,20 @@ def candidate_samples(w: dict, limit: int = 8):
 
 
 LOCAL_MIRROR = os.environ.get("LABEL_LOCAL_MIRROR")
-NAS_ROOT = "//10.100.99.29/samples/benign_packed/"
+NAS_DIR = "benign_packed/"
+
+
+def _mirrored(remote: str) -> Path | None:
+    relative = nas_config.relative(remote)
+    if not LOCAL_MIRROR or not relative.startswith(NAS_DIR):
+        return None
+    return Path(LOCAL_MIRROR) / relative[len(NAS_DIR):]
 
 
 def _truncated_payload(remote: str) -> bool:
-    if not (LOCAL_MIRROR and remote.startswith(NAS_ROOT)):
+    local = _mirrored(remote)
+    if local is None:
         return False
-    local = Path(LOCAL_MIRROR) / remote[len(NAS_ROOT):]
     try:
         size = local.stat().st_size
         with local.open("rb") as handle:
@@ -134,8 +135,8 @@ def _truncated_payload(remote: str) -> bool:
 
 
 def fetch(remote: str, dest: Path) -> str:
-    if LOCAL_MIRROR and remote.startswith(NAS_ROOT):
-        local = Path(LOCAL_MIRROR) / remote[len(NAS_ROOT):]
+    local = _mirrored(remote)
+    if local is not None:
         if local.is_file():
             data = local.read_bytes()
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -146,7 +147,7 @@ def fetch(remote: str, dest: Path) -> str:
         try:
             with SMB_LOCK:
                 smb = _session()
-                with smb.open_file(remote, mode="rb") as sf:
+                with smb.open_file(nas_config.relocate(remote), mode="rb") as sf:
                     data = sf.read()
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(data)

@@ -20,6 +20,8 @@ import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO))
+from empirical_types import nas_config  # noqa: E402
 RT = REPO / "empirical_results/qemu_runtime"
 QEMU = RT / "qemu-build/qemu-system-x86_64"
 PAPER = REPO / "ops/qemu/paper_trace.so"
@@ -47,7 +49,7 @@ def _vmextract_path() -> Path:
 
 
 VMEXTRACT = _vmextract_path()
-SUDO_PW = "resbears"
+SUDO_PW = os.environ.get("LABEL_SUDO_PW", "")
 # Per-vcpu file cap and wall-clock cap on the vmhunt pass.  The defaults (2 GiB /
 # 360 s) are far too small for a protector that runs for the whole trace window:
 # themida executes 50-65M blocks over 1800 s under paper_trace, so a 6-minute
@@ -150,14 +152,8 @@ def main() -> int:
 
     print(f"[vmhunt] {tag}: fetching + staging {entry['samples'][0]['name']}", flush=True)
     # reuse the SMB fetch used elsewhere
-    import smbclient
-    for line in (REPO / ".env").read_text().splitlines():
-        if line.startswith("PACKER_NAS_"):
-            k, _, v = line.partition("="); os.environ.setdefault(k.strip(), v.strip())
-    smbclient.register_session("10.100.99.29",
-                               username=os.environ["PACKER_NAS_USERNAME"],
-                               password=os.environ["PACKER_NAS_PASSWORD"])
-    with smbclient.open_file(remote, mode="rb") as rf, open(sample, "wb") as wf:
+    smbclient = nas_config.session()
+    with smbclient.open_file(nas_config.relocate(remote), mode="rb") as rf, open(sample, "wb") as wf:
         wf.write(rf.read())
     if not stage(sample, staged):
         print(f"[vmhunt] {tag}: staging failed"); return 3

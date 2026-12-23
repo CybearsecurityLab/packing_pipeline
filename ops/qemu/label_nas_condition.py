@@ -19,8 +19,10 @@ from pathlib import Path
 import yaml
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO))
+from empirical_types import nas_config  # noqa: E402
 RT = REPO / "empirical_results/qemu_runtime"
-SUDO_PW = "resbears"
+SUDO_PW = os.environ.get("LABEL_SUDO_PW", "")
 
 
 def sh(cmd, **kw):
@@ -38,17 +40,8 @@ def configuration_id(family: str, version: str, testcase: str) -> str | None:
 
 
 def fetch_two(nas_dir: str, testcase: str, tag: str) -> list[tuple[str, str]]:
-    import smbclient
-    for k in ("PACKER_NAS_USERNAME", "PACKER_NAS_PASSWORD"):
-        if k not in os.environ:  # load .env
-            for line in (REPO / ".env").read_text().splitlines():
-                if line.startswith("PACKER_NAS_"):
-                    key, _, val = line.partition("=")
-                    os.environ.setdefault(key.strip(), val.strip())
-    srv, share = "10.100.99.29", "samples"
-    smbclient.register_session(srv, username=os.environ["PACKER_NAS_USERNAME"],
-                               password=os.environ["PACKER_NAS_PASSWORD"])
-    base = f"//{srv}/{share}/benign_packed/{nas_dir}/{testcase}"
+    smbclient = nas_config.session()
+    base = f"{nas_config.root()}/benign_packed/{nas_dir}/{testcase}"
     cand = []
     for e in smbclient.scandir(base):
         if e.name.lower().endswith(".exe"):

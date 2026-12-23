@@ -15,6 +15,6 @@ export LABEL_WORKLIST=/data/packer_runs_quiet/worklist_neutral.json LABEL_NEUTRA
   LABEL_TRACE_ARGS="--deterministic --guest-completion --no-start-seconds 1800 --insn-budget $BUDGET --guest-insn-budget $GUEST --trace-tap" \
   LABEL_HOST_TIMEOUT=86400 LABEL_DONE_DIR=empirical_results/full_matrix_$CERT \
   LABEL_RUNS_ROOT=empirical_results/qemu_runtime/runs_${TAG}_vmarm \
-  LABEL_CERTIFIED_RUNS_ROOT=empirical_results/qemu_runtime/runs_$CERT LABEL_SUDO_PW=resbears
+  LABEL_CERTIFIED_RUNS_ROOT=empirical_results/qemu_runtime/runs_$CERT LABEL_SUDO_PW="${LABEL_SUDO_PW:?set LABEL_SUDO_PW in the environment}"
 uv run python ops/qemu/label_all.py >> /data/packer_runs_${TAG}_vmarm/campaign.log 2>&1
 echo "$(date -Is) vmarm $TAG exited rc=$?" >> /data/packer_runs_${TAG}_vmarm/campaign.log

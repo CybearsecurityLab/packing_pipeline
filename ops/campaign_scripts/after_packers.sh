@@ -14,7 +14,7 @@ stamp "stage 1: VM arm on unresolved packer conditions"
     LABEL_BOOTED_BASE=/data/determinism/snap_vmarm3/booted.qcow2 \
     LABEL_RUNS_ROOT=empirical_results/qemu_runtime/runs_vmarm \
     LABEL_CERTIFIED_RUNS_ROOT=empirical_results/qemu_runtime/runs_final1 \
-    LABEL_SUDO_PW=resbears
+    LABEL_SUDO_PW="${LABEL_SUDO_PW:?set LABEL_SUDO_PW in the environment}"
   uv run python ops/qemu/label_all.py
 )
 stamp "stage 1 exited rc=$?"
@@ -23,9 +23,7 @@ stamp "stage 2: packer label report and commit"
 uv run python /data/determinism/scripts/packer_label_report.py > docs/PACKER_RELABEL_2026-11.md 2>/data/determinism/vmarm/report.err
 uv run python ops/qemu/build_label_document.py >/dev/null 2>&1 || true
 git add manifest/type docs/EMPIRICAL_TYPE_LABELS.md docs/PACKER_TYPE_LABELS.md docs/PACKER_RELABEL_2026-11.md
-git commit -q -m "Relabel the benign packer corpus on the redist guest with the corrected paper classifier and record the VM arm for unresolved conditions
-
-Claude-Session: https://claude.ai/code/session_01EnBbRk5cy4ANZt4doPNJBM" && git push -q origin main
+git commit -q -m "Relabel the benign packer corpus on the redist guest with the corrected paper classifier and record the VM arm for unresolved conditions" && git push -q origin main
 stamp "stage 2 committed rc=$?"
 
 stamp "stage 3: EMBER certified lane at 1B"

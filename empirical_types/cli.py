@@ -6,8 +6,8 @@ import json
 from collections import Counter, defaultdict
 from pathlib import Path
 
-import yaml
 
+from . import nas_config
 from .audit import audit_matrix
 from .classifier import classify
 from .finalize import finalize_labels
@@ -49,7 +49,7 @@ def main(argv: list[str] | None = None) -> int:
     nas = sub.add_parser(
         "stage-nas", help="stage executables from SMB; credentials are environment-only"
     )
-    nas.add_argument("--server", default="10.100.99.29")
+    nas.add_argument("--server", help="default: PACKER_NAS_SERVER")
     nas.add_argument("--share", default="samples")
     nas.add_argument("--remote", default="")
     nas.add_argument("--destination", type=Path, required=True)
@@ -57,7 +57,7 @@ def main(argv: list[str] | None = None) -> int:
     plan_nas = sub.add_parser(
         "plan-nas", help="plan two-payload coverage for every YAML/GUI condition"
     )
-    plan_nas.add_argument("--server", default="10.100.99.29")
+    plan_nas.add_argument("--server", help="default: PACKER_NAS_SERVER")
     plan_nas.add_argument("--share", default="samples")
     plan_nas.add_argument("--remote", default="benign_packed")
     plan_nas.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
@@ -179,12 +179,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"wrote {count} samples to {args.output}")
     elif args.command == "stage-nas":
         count = stage_tree(
-            args.server, args.share, args.remote, args.destination, args.limit
+            args.server or nas_config.server(), args.share, args.remote, args.destination, args.limit
         )
         print(f"staged {count} executables in {args.destination}")
     elif args.command == "plan-nas":
         plan = plan_matrix(
-            args.server,
+            args.server or nas_config.server(),
             args.share,
             args.remote,
             args.manifest,

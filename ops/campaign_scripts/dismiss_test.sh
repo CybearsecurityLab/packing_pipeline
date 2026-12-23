@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 cd ${REPO:-/home/resbears/projects/corpus}
-PW=resbears
+PW=${LABEL_SUDO_PW:?set LABEL_SUDO_PW in the environment}
 OUT=/data/determinism/dismiss_test
 RT=empirical_results/qemu_runtime
 QEMU=${QEMU:-/data/determinism/qemu-det-build/qemu-system-x86_64}

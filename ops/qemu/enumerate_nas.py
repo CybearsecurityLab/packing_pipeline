@@ -12,24 +12,17 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO))
+from empirical_types import nas_config  # noqa: E402
 RT = REPO / "empirical_results/qemu_runtime"
 
 
 def session():
-    import smbclient
-    for line in (REPO / ".env").read_text().splitlines():
-        if line.startswith("PACKER_NAS_"):
-            k, _, v = line.partition("=")
-            os.environ.setdefault(k.strip(), v.strip())
-    smbclient.register_session(
-        "10.100.99.29",
-        username=os.environ["PACKER_NAS_USERNAME"],
-        password=os.environ["PACKER_NAS_PASSWORD"],
-    )
-    return smbclient
+    return nas_config.session()
 
 
 def split_family_version(nas_dir: str):
@@ -57,7 +50,7 @@ def _remote(base, nas_dir, tc, nm):
 
 def main() -> int:
     smb = session()
-    base = os.environ.get("ENUM_BASE") or "//10.100.99.29/samples/benign_packed"
+    base = os.environ.get("ENUM_BASE") or nas_config.root("benign_packed")
     only = {x for x in os.environ.get("ENUM_ONLY", "").split(",") if x}
     families = sorted(e.name for e in smb.scandir(base) if e.is_dir()
                       and (not only or e.name in only))

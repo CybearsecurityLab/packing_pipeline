@@ -11,7 +11,7 @@ stamp "campaign 100M on snap_quiet"
 (
   . /data/determinism/scripts/packer_env.sh
   export LABEL_CONDITIONS=3 LABEL_JOBS=6 LABEL_DONE_DIR=empirical_results/full_matrix_quiet \
-    LABEL_RUNS_ROOT=empirical_results/qemu_runtime/runs_quiet LABEL_SUDO_PW=resbears
+    LABEL_RUNS_ROOT=empirical_results/qemu_runtime/runs_quiet LABEL_SUDO_PW="${LABEL_SUDO_PW:?set LABEL_SUDO_PW in the environment}"
   uv run python ops/qemu/label_all.py >> /data/packer_runs_quiet/campaign.log 2>&1
 )
 stamp "campaign exited; untyped: $(untyped)"
