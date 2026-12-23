@@ -9,7 +9,7 @@ import sys
 import os
 import time
 from pathlib import Path
-from base_gui import BaseGUI
+from base_gui import BaseGUI, _sha256_file
 import pyautogui
 import pyperclip
 import pygetwindow as gw
@@ -283,7 +283,7 @@ class UpxScramblerBase(BaseGUI):
             # Step 2: Pack with UPX first using packer_runner
             # Output the UPX-packed file to a temp directory
             temp_dir = (
-                Path(output_dir) / "temp_upx"
+                Path(output_dir) / "temp" / "temp_upx"
                 if output_dir
                 else input_file.parent / "temp_upx"
             )
@@ -293,6 +293,8 @@ class UpxScramblerBase(BaseGUI):
             if not upx_packed_file:
                 print("[ERROR] Failed to pack file with UPX")
                 return False
+
+            upx_sha = _sha256_file(upx_packed_file)
 
             # Step 3: Launch UPX Scrambler application
             print("\n[INFO] Launching UPX Scrambler...")
@@ -340,6 +342,13 @@ class UpxScramblerBase(BaseGUI):
 
             # Step 8: Wait for scrambling to complete
             scrambled_file = self.wait_for_scramble_complete(upx_packed_file)
+
+            if scrambled_file and _sha256_file(scrambled_file) == upx_sha:
+                print(
+                    "[REJECTED] The scrambler did not modify the UPX-packed file; "
+                    "it is a plain UPX sample, not a scrambled one."
+                )
+                scrambled_file = None
 
             if scrambled_file:
                 # Step 9: Move to output directory if specified

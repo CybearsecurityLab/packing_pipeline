@@ -81,12 +81,10 @@ class JDPack(BaseGUI):
                 if title.lower() != "error":
                     import pygetwindow as gw
 
-                    wins = gw.getWindowsWithTitle(title)
-                    if wins:
-                        self.window = wins[0]
-                        self._record_window_pid(hwnd)
-                        print(f"[SUCCESS] JDPack main window found: '{title}'")
-                        return True
+                    self.window = gw.Win32Window(hwnd)
+                    self._record_window_pid(hwnd)
+                    print(f"[SUCCESS] JDPack main window found: '{title}'")
+                    return True
 
             time.sleep(0.5)
 

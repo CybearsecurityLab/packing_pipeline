@@ -21,8 +21,12 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 try:
+    from utils.binary_info import is_pe_file
+    from utils.packer_runner import assign_output_names, sanitize_filename
     from utils.sha_gate import ShaGate
 except ImportError:
+    from binary_info import is_pe_file
+    from packer_runner import assign_output_names, sanitize_filename
     from sha_gate import ShaGate
 
 from base_gui import (
@@ -243,19 +247,22 @@ class GUIWrapperRunner:
         temp_dir.mkdir(parents=True, exist_ok=True)
         return temp_dir
 
-    def copy_to_temp(self, file_path: Path, output_dir: Path) -> Path:
+    def copy_to_temp(
+        self, file_path: Path, output_dir: Path, name: Optional[str] = None
+    ) -> Path:
         """
         Copy input file to temp directory inside output directory
 
         Args:
             file_path: Path to the original input file
             output_dir: The output directory
+            name: Name for the copy, and so for the sample (default: input name)
 
         Returns:
             Path: Path to the copied file in temp directory
         """
         temp_dir = self.get_temp_directory(output_dir)
-        temp_file = temp_dir / file_path.name
+        temp_file = temp_dir / (name or file_path.name)
 
         print("[INFO] Copying input file to temp directory...")
         print(f"[INFO]   Source: {file_path}")
@@ -332,9 +339,9 @@ class GUIWrapperRunner:
         )
 
         if recursive:
-            all_files = list(self.source_dir.rglob("*"))
+            all_files = sorted(self.source_dir.rglob("*"))
         else:
-            all_files = list(self.source_dir.glob("*"))
+            all_files = sorted(self.source_dir.glob("*"))
 
         # Filter to only files (not directories)
         all_files = [f for f in all_files if f.is_file()]
@@ -1425,6 +1432,7 @@ class GUIWrapperRunner:
         file_path: Path,
         packer_config: Optional[Dict[str, bool]] = None,
         output_dir: Optional[Path] = None,
+        output_name: Optional[str] = None,
     ) -> bool:
         """
         Run the specified packer on a file
@@ -1474,7 +1482,7 @@ class GUIWrapperRunner:
             output_dir = self.get_output_directory(packer_name)
 
         # Copy input file to temp directory inside output directory.
-        temp_file = self.copy_to_temp(file_path, output_dir)
+        temp_file = self.copy_to_temp(file_path, output_dir, output_name)
 
         # The SHA gate needs an input SHA that does not change after the
         # wrapper runs (the GUI packer frequently modifies or moves the
@@ -1509,6 +1517,11 @@ class GUIWrapperRunner:
                 )
             return False
 
+        if not is_pe_file(final_path):
+            print(f"[ERROR] Output is not a valid PE file: {final_path}")
+            Path(final_path).unlink(missing_ok=True)
+            return False
+
         if self.sha_gate is None:
             return True
 
@@ -1517,7 +1530,7 @@ class GUIWrapperRunner:
             input_sha256=input_sha,
             output_path=final_path,
             packer_dir=self.get_packer_directory_name(packer_name),
-            app=file_path.name,
+            app=temp_file.name,
         )
         if result.accepted:
             return True
@@ -1529,19 +1542,46 @@ class GUIWrapperRunner:
             print(f"[WARNING] Could not remove rejected output {final_path}: {e}")
         return False
 
-    def is_already_packed(self, file_path: Path, packer_name: str) -> bool:
-        """
-        Check if a file has already been packed (output exists in packed_sources)
-        Uses fuzzy matching - checks if any file contains the original stem
-        """
-        output_dir = self.get_output_directory(packer_name)
-        stem = file_path.stem.lower()
+    def run_single(
+        self,
+        packer_name: str,
+        file_path: Path,
+        packer_config: Optional[Dict[str, bool]] = None,
+        output_dir: Optional[Path] = None,
+    ) -> bool:
+        """Pack one file, then remove the working copies left in temp/."""
+        if output_dir is None:
+            output_dir = self.get_output_directory(packer_name)
+        try:
+            success = self.run_packer(
+                packer_name,
+                file_path,
+                packer_config=packer_config,
+                output_dir=output_dir,
+            )
+        finally:
+            shutil.rmtree(output_dir / "temp", ignore_errors=True)
+        self._record_report_row(packer_name, {file_path.name: success}, [])
+        return success
 
-        # Check if any file in output_dir contains the original filename stem
-        for existing_file in output_dir.glob("*"):
-            if existing_file.is_file() and stem in existing_file.stem.lower():
-                return True
-        return False
+    def is_already_packed(
+        self, file_path: Path, packer_name: str, output_dir: Optional[Path] = None
+    ) -> bool:
+        """
+        Check if a file has already been packed (output exists in output_dir)
+
+        Matches the exact names the wrappers produce: the input name (UPX
+        Scrambler sanitizes it first), "<stem>_protected" (ASM Guard, Themida)
+        and "<stem>.zp" (ZProtect).
+        """
+        if output_dir is None:
+            output_dir = self.get_output_directory(packer_name)
+        stems = {file_path.stem, Path(sanitize_filename(file_path.name)).stem}
+        return any(
+            (output_dir / f"{stem}{suffix}{file_path.suffix}").is_file()
+            for stem in stems
+            for suffix in ("", "_protected", ".zp")
+        )
 
     def run_batch(
         self,
@@ -1580,13 +1620,20 @@ class GUIWrapperRunner:
         if output_dir is None:
             output_dir = self.get_output_directory(packer_name)
 
+        # A recursive scan can return several payloads with one name.
+        output_names = assign_output_names(
+            files, root=self.source_dir, sanitize=False
+        )
+
         # Filter out already packed files
         if skip_existing:
             files_to_process = []
             skipped_files = []
 
             for f in files:
-                if self.is_already_packed(f, packer_name):
+                if self.is_already_packed(
+                    f.with_name(output_names[f]), packer_name, output_dir
+                ):
                     skipped_files.append(f)
                 else:
                     files_to_process.append(f)
@@ -1656,8 +1703,9 @@ class GUIWrapperRunner:
                     file_path,
                     packer_config=packer_config,
                     output_dir=output_dir,
+                    output_name=output_names[file_path],
                 )
-                results[file_path.name] = success
+                results[output_names[file_path]] = success
 
                 # Brief pause between files
                 if i < len(files):
@@ -2179,15 +2227,7 @@ Examples:
                     tqdm.write(f"\n{'#' * 60}")
                     tqdm.write(f"PACKER: {packer_name}")
                     tqdm.write(f"{'#' * 60}")
-                    success = runner.run_packer(
-                        packer_name,
-                        file_path,
-                        packer_config=None,
-                        output_dir=None,
-                    )
-                    runner._record_report_row(
-                        packer_name, {file_path.name: success}, []
-                    )
+                    success = runner.run_single(packer_name, file_path)
                     if not success:
                        any_failed = True
             else:
@@ -2221,14 +2261,12 @@ Examples:
                 print(f"[ERROR] File not found: {file_path}")
                 return 1
 
-            success = runner.run_packer(
+            success = runner.run_single(
                 single_packer,
                 file_path,
                 packer_config=packer_config,
                 output_dir=output_dir,
             )
-            runner._record_report_row(single_packer, {file_path.name: success}, [])
-
             return 0 if success else 1
 
         # Batch mode

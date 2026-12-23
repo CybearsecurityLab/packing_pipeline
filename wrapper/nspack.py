@@ -57,12 +57,10 @@ class NSpack(BaseGUI):
 
             if found[0]:
                 hwnd, title = found[0]
-                wins = gw.getWindowsWithTitle(title)
-                if wins:
-                    self.window = wins[0]
-                    self._record_window_pid(hwnd)
-                    print(f"[SUCCESS] NSpack main window found: '{title}'")
-                    return True
+                self.window = gw.Win32Window(hwnd)
+                self._record_window_pid(hwnd)
+                print(f"[SUCCESS] NSpack main window found: '{title}'")
+                return True
 
             time.sleep(0.5)
 

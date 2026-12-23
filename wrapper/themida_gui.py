@@ -307,9 +307,10 @@ class ThemidaGUI(BaseGUI):
                 return False
 
             input_path = Path(file_path).resolve()
-            out_dir = Path(output_dir) if output_dir else input_path.parent
-            out_dir.mkdir(parents=True, exist_ok=True)
-            output_path = out_dir / (input_path.stem + "_protected" + input_path.suffix)
+            output_path = input_path.with_name(
+                input_path.stem + "_protected" + input_path.suffix
+            )
+            output_path.unlink(missing_ok=True)
 
             if not self.fill_application_info(str(input_path), str(output_path)):
                 self.cleanup_on_failure(str(input_path))
@@ -326,12 +327,18 @@ class ThemidaGUI(BaseGUI):
             protected_file = self.wait_for_protection_complete(str(output_path))
 
             if protected_file:
-                # Step 7: Move to final output directory (already there — log it)
+                # Step 7: Move to final output directory
+                final_path = self.move_protected_file_to_output(
+                    protected_file, output_dir
+                )
+                if not final_path:
+                    self.cleanup_on_failure(str(input_path))
+                    return False
                 print(f"\n{'=' * 60}")
                 print("PROTECTION COMPLETE")
                 print(f"{'=' * 60}")
                 print(f"  Input:  {input_path}")
-                print(f"  Output: {protected_file}")
+                print(f"  Output: {final_path}")
                 print(f"{'=' * 60}")
                 self.close_application()
                 print("\n[SUCCESS] Themida automation complete!")

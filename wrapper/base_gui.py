@@ -512,8 +512,9 @@ class BaseGUI(ABC):
 
                     print(f"[SUCCESS] Found window: '{title}' (HWND: {hwnd})")
 
-                    # Using pygetwindow to wrap the found handle
-                    self.window = gw.getWindowsWithTitle(title)[0]
+                    # Wrap the exact handle: a title lookup matches substrings
+                    # and can return another application's window.
+                    self.window = gw.Win32Window(hwnd)
                     self._record_window_pid(hwnd)
                     return True
 

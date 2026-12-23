@@ -161,11 +161,13 @@ class Packman(BaseGUI):
 
                 # Step 6: Tab, Tab to output field, paste output path (with filename)
                 input_name = Path(input_file).name
-                output_path = (
-                    str(Path(output_dir).resolve() / input_name)
-                    if output_dir
-                    else input_file
-                )
+                output_path = input_file
+                if output_dir:
+                    staging_dir = Path(input_file).parent / "packman_out"
+                    staging_dir.mkdir(exist_ok=True)
+                    staged_output = staging_dir / input_name
+                    staged_output.unlink(missing_ok=True)
+                    output_path = str(staged_output)
                 print(f"[INFO] Pasting output path: {output_path}")
                 pyautogui.press("tab")
                 time.sleep(0.2)
@@ -197,12 +199,16 @@ class Packman(BaseGUI):
                 # Step 9: Wait for packing to complete (file watch)
                 packed_file = self.wait_for_packing_complete(output_path)
 
-                if packed_file:
+                final_path = self.move_protected_file_to_output(
+                    packed_file, output_dir
+                )
+
+                if final_path:
                     print(f"\n{'=' * 60}")
                     print("PACKING COMPLETE")
                     print(f"{'=' * 60}")
                     print(f"  Input:  {input_file}")
-                    print(f"  Output: {packed_file}")
+                    print(f"  Output: {final_path}")
                     print(f"{'=' * 60}")
 
                     self.close_application()

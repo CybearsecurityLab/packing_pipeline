@@ -564,7 +564,7 @@ def main():
         print(f"\n[ERROR] YAML file not found at: {yaml_path}")
         return 1
 
-    wrapper = Alienyze(yaml_path, main_dir)
+    wrapper = AlienyzeProtector(yaml_path, main_dir)
     success = wrapper.run(file_path=args.file_path, output_dir=args.output_dir)
 
     return 0 if success else 1
