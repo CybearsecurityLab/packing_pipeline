@@ -81,17 +81,24 @@ uv sync
 PEzor shells into WSL2 to compile its C++ stub. Other packers are pure Windows binaries and don't need WSL.
 
 ```powershell
-wsl --install
-# Reboot if prompted, then set the default distro:
-wsl --set-default-version 2
+wsl --install -d Ubuntu-26.04
+# Reboot if prompted
 ```
 
-Inside WSL, install the build toolchain PEzor needs (clang, make, git):
-```bash
-wsl -d Ubuntu-26.04 -u root -- bash -c 'apt-get update && apt-get install -y build-essential clang git'
+The manifest calls the distro by the exact name `Ubuntu-26.04`, as `root`, and `wrapper/pezor_wrap.sh` expects PEzor in `/opt/PEzor`. PEzor's own `install.sh` installs the toolchain (clang, mingw-w64, cmake, Go, mono) and builds donut, keystone, sgn and wclang:
+```powershell
+wsl -d Ubuntu-26.04 -u root -- bash -c "apt-get update && apt-get install -y git sudo && git clone https://github.com/phra/PEzor.git /opt/PEzor && cd /opt/PEzor && bash install.sh"
 ```
 
 Verify with `wsl --status` — you should see `Default Version: 2`.
+
+## 7. Install the detectors (required for `utils/pack_verifier.py`)
+
+`detectors/` is not committed. The verifier looks for these exact paths; a missing tool gives no verdict, and files without a full set of verdicts are never deleted:
+
+- `detectors/die_win64_portable_3.10_x64/diec.exe`, plus its `yara_rules/` folder ([DIE-engine 3.10](https://github.com/horsicq/DIE-engine/releases/tag/3.10))
+- `detectors/capa-v9.3.1-windows/capa.exe` ([capa v9.3.1](https://github.com/mandiant/capa/releases/tag/v9.3.1))
+- `detectors/manalyze/manalyze.exe` ([Manalyze](https://github.com/JusticeRage/Manalyze/releases))
 
 ---
 
