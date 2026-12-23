@@ -131,7 +131,7 @@ trap - EXIT
 ln -sfn "$prefix/corpus_sandbox.py" "$link"
 
 rules=""
-for path in "${readable[@]}"; do rules+="  $path/** mrix,"$'\n'; done
+for path in "${readable[@]}"; do rules+="  $path/** mrixk,"$'\n'; done
 rules+="  $prefix/** mrix,"$'\n'"  $scratch/** rwkl,"$'\n'"  deny $scratch/** mx,"$'\n'
 awk -v rules="$rules" '/@ROOTS@/ {printf "%s", rules; next} {print}' "$here/corpus-sandbox.apparmor" > "$profile.new"
 mv "$profile.new" "$profile"
