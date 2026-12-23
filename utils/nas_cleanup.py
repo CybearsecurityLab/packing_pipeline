@@ -34,26 +34,23 @@ import hashlib
 import json
 import logging
 import os
-import shutil
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
-
-try:
-    from tqdm import tqdm
-except ImportError:  # tqdm is a runtime dep, but degrade gracefully for tests
-    def tqdm(iterable=None, **_kw):
-        return iterable if iterable is not None else iter([])
 from typing import Iterable, Iterator
 
 # Allow direct-script launch (`python utils/nas_cleanup.py`).
 try:
-    from .binary_info import get_sha256, is_pe_file
+    from .binary_info import get_sha256, read_pe_machine
+    from .fileops import remove_file, replace_file, retry_locked
     from .payloads import PayloadIndex, corpus_relpath, is_staging_path
+    from .progress import tqdm
 except ImportError:
-    from binary_info import get_sha256, is_pe_file
+    from binary_info import get_sha256, read_pe_machine
+    from fileops import remove_file, replace_file, retry_locked
     from payloads import PayloadIndex, corpus_relpath, is_staging_path
+    from progress import tqdm
 
 
 # ---------------------------------------------------------------------------
@@ -164,7 +161,7 @@ class InventoryState:
         try:
             with tmp.open("w", encoding="utf-8") as f:
                 json.dump(self._data, f, indent=2, sort_keys=True)
-            os.replace(tmp, self._path)
+            replace_file(tmp, self._path)
         except OSError:
             try:
                 tmp.unlink()
@@ -189,6 +186,7 @@ class InventoryRecord:
     sha256: str
     size: int
     packer_dir: str  # first path component (may be "" for root-level files)
+    mtime_ns: int | None = None
 
 
 @dataclass(frozen=True)
@@ -219,7 +217,7 @@ def _hash_one(path: Path) -> tuple[Path, int, str, int] | None:
         st = path.stat()
         size = st.st_size
         mtime_ns = st.st_mtime_ns
-        sha = get_sha256(path)
+        sha = retry_locked(get_sha256, path)
         return (path, size, sha, mtime_ns)
     except OSError:
         return None
@@ -238,8 +236,16 @@ def create_inventory(
     a cached row reuse the cached SHA (resume after interruption).
     Newly-hashed or freshly-modified files update the state in-place and
     the state is saved on the way out.
+
+    A status file next to the inventory says whether the last run finished, so
+    that an inventory left over from before a failed run is not trusted.
     """
     inventory_path.parent.mkdir(parents=True, exist_ok=True)
+    status = {
+        "complete": False,
+        "started": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+    }
+    _write_status(inventory_path, status)
     _log.info("inventory start  root=%s workers=%d", packed_root, workers)
 
     paths = list(iter_packed_executables(packed_root))
@@ -311,6 +317,7 @@ def create_inventory(
             sha256=sha,
             size=size,
             packer_dir=packer_dir,
+            mtime_ns=mtime_ns,
         ))
 
     tmp = inventory_path.with_suffix(inventory_path.suffix + ".tmp")
@@ -322,8 +329,9 @@ def create_inventory(
                     "sha256": r.sha256,
                     "size": r.size,
                     "packer_dir": r.packer_dir,
+                    "mtime_ns": r.mtime_ns,
                 }, ensure_ascii=False) + "\n")
-        os.replace(tmp, inventory_path)
+        replace_file(tmp, inventory_path)
     except OSError:
         try:
             tmp.unlink()
@@ -338,11 +346,41 @@ def create_inventory(
             _log.error("state save failed: %s", e)
             raise
 
+    _write_status(inventory_path, {
+        **status, "complete": True, "files": len(records),
+        "inventory_sha256": _file_sha256(inventory_path),
+    })
     _log.info(
         "inventory done  records=%d  total_bytes=%d",
         len(records), sum(r.size for r in records),
     )
     return records
+
+
+def _status_path(inventory_path: Path) -> Path:
+    return inventory_path.with_suffix(".status.json")
+
+
+def _write_status(inventory_path: Path, status: dict) -> None:
+    path = _status_path(inventory_path)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(status), encoding="utf-8")
+    replace_file(tmp, path)
+
+
+def inventory_problem(inventory_path: Path) -> str | None:
+    """Why the inventory cannot be trusted, or None."""
+    if not inventory_path.exists():
+        return f"there is no inventory at {inventory_path}"
+    try:
+        status = json.loads(_status_path(inventory_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "nothing shows that the inventory was completed"
+    if not status.get("complete"):
+        return f"the inventory run started at {status.get('started')} did not finish"
+    if status.get("inventory_sha256") != _file_sha256(inventory_path):
+        return "the inventory file is not the one the last completed run wrote"
+    return None
 
 
 def load_inventory(
@@ -367,6 +405,7 @@ def load_inventory(
                 sha256=row.get("sha256", ""),
                 size=int(row.get("size", -1)),
                 packer_dir=row.get("packer_dir", ""),
+                mtime_ns=row.get("mtime_ns"),
             ))
     return records
 
@@ -467,7 +506,7 @@ def hash_benign_inputs(benign_dir: Path) -> dict[str, list[str]]:
     ]
     for path in tqdm(candidates, desc="benign", unit="file", leave=False):
         try:
-            sha = get_sha256(path)
+            sha = retry_locked(get_sha256, path)
         except OSError:
             continue
         out.setdefault(sha, []).append(path.name)
@@ -557,7 +596,7 @@ def write_flags_jsonl(flags: list[FlagRecord], path: Path) -> None:
                     "other_packers": list(fl.other_packers),
                     "matching_benign": list(fl.matching_benign),
                 }, ensure_ascii=False) + "\n")
-        os.replace(tmp, path)
+        replace_file(tmp, path)
     except OSError:
         try:
             tmp.unlink()
@@ -642,7 +681,7 @@ def write_markdown_report(
     try:
         with tmp.open("w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
-        os.replace(tmp, report_path)
+        replace_file(tmp, report_path)
     except OSError:
         try:
             tmp.unlink()
@@ -832,7 +871,7 @@ def cmd_lookup(args: argparse.Namespace) -> int:
             print(f"[!] Benign input not found: {args.input}", file=sys.stderr)
             return 1
         try:
-            sha = get_sha256(candidate)
+            sha = retry_locked(get_sha256, candidate)
         except OSError as e:
             print(f"[!] Could not hash {candidate}: {e}", file=sys.stderr)
             return 2
@@ -906,7 +945,7 @@ def cmd_delete_passthroughs(args: argparse.Namespace) -> int:
             missing += 1
             continue
         try:
-            if get_sha256(target) != row.get("sha256"):
+            if retry_locked(get_sha256, target) != row.get("sha256"):
                 failed += 1
                 kept.append(row)
                 print(
@@ -914,7 +953,7 @@ def cmd_delete_passthroughs(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
                 continue
-            target.unlink()
+            remove_file(target)
             deleted += 1
             _log.info(
                 "delete  reason=%s path=%s sha=%s",
@@ -931,7 +970,7 @@ def cmd_delete_passthroughs(args: argparse.Namespace) -> int:
         with tmp.open("w", encoding="utf-8") as f:
             for row in kept:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
-        os.replace(tmp, manifest)
+        replace_file(tmp, manifest)
     except OSError:
         try:
             tmp.unlink()
@@ -1089,7 +1128,7 @@ def cmd_quarantine(args: argparse.Namespace) -> int:
                     )
                 continue
             try:
-                cur_sha = get_sha256(src)
+                cur_sha = retry_locked(get_sha256, src)
             except OSError as e:
                 failed += 1
                 print(f"[!] Hash failed for {fl.path}: {e}", file=sys.stderr)
@@ -1111,7 +1150,7 @@ def cmd_quarantine(args: argparse.Namespace) -> int:
                 continue
             dst.parent.mkdir(parents=True, exist_ok=True)
             try:
-                shutil.move(str(src), str(dst))
+                replace_file(src, dst)
             except OSError as e:
                 failed += 1
                 print(f"[!] Move failed for {fl.path}: {e}", file=sys.stderr)
@@ -1236,25 +1275,81 @@ def _read_plan(path: Path) -> list[dict]:
 
 def _find_invalid_pe(records, packed_root: Path, pe_metadata: Path | None, workers: int):
     """Paths that are not PE files, and how many files could not be checked."""
-    blank: set[str] = set()
     parsed: set[str] = set()
     if pe_metadata:
         with pe_metadata.open(newline="", encoding="utf-8") as f:
-            for row in csv.DictReader(f):
-                (parsed if row["pe_machine"] else blank).add(row["sample_sha256"].lower())
+            parsed = {row["sample_sha256"].lower() for row in csv.DictReader(f)
+                      if row["pe_machine"]}
 
     def check(record):
-        path = packed_root / record.path
-        if path.is_file():
-            return is_pe_file(path)
-        if record.sha256 in parsed:
-            return True
-        return False if record.sha256 in blank or record.size < 0x40 else None
+        try:
+            return retry_locked(read_pe_machine, packed_root / record.path) is not None
+        except OSError:
+            return True if record.sha256 in parsed else None
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         verdicts = list(pool.map(check, records))
     invalid = {r.path for r, ok in zip(records, verdicts) if ok is False}
     return invalid, verdicts.count(None)
+
+
+def _split_stale(records: list[InventoryRecord], packed_root: Path):
+    """Compare the inventory with the disk.
+
+    Returns the records whose file is there with the same size and mtime, and
+    the paths that are missing, changed, or on disk but not in the inventory.
+    """
+    on_disk = {}
+    for path in iter_packed_executables(packed_root):
+        rel = path.relative_to(packed_root).as_posix()
+        try:
+            st = path.stat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            on_disk[rel] = None
+            continue
+        on_disk[rel] = (st.st_size, st.st_mtime_ns)
+    current, missing, changed = [], [], []
+    for r in records:
+        if r.path not in on_disk:
+            missing.append(r.path)
+        elif on_disk[r.path] != (r.size, r.mtime_ns):
+            changed.append(r.path)
+        else:
+            current.append(r)
+    unlisted = sorted(on_disk.keys() - {r.path for r in records})
+    return current, missing, changed, unlisted
+
+
+def _report_stale(missing, changed, unlisted) -> None:
+    for paths, meaning in (
+        (missing, "in the inventory no longer exist here; ignored"),
+        (changed, "changed since the inventory or cannot be read; ignored"),
+        (unlisted, "on disk are not in the inventory; not audited"),
+    ):
+        if paths:
+            print(f"[!] {len(paths)} file(s) {meaning}, e.g. {paths[0]}")
+    if missing or changed or unlisted:
+        print("[!] The inventory is out of date. Run `inventory` again for a full audit.")
+
+
+def _read_deleted_conflicts(log_path: Path) -> set[str]:
+    """SHAs already deleted because different payloads shared them.
+
+    The remaining copies stay invalid after an interrupted --delete.
+    """
+    shas = set()
+    if log_path.exists():
+        with log_path.open(encoding="utf-8") as f:
+            for line in f:
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if row.get("event") == "delete" and row.get("category") == PAYLOAD_CONFLICT:
+                    shas.add(row["sha256"])
+    return shas
 
 
 def cmd_audit(args: argparse.Namespace) -> int:
@@ -1266,9 +1361,21 @@ def cmd_audit(args: argparse.Namespace) -> int:
     manifest_path = Path(args.manifest or audit_dir / "manifest.jsonl")
     plan_path = Path(args.csv or audit_dir / "audit_plan.csv")
 
-    records = load_inventory(inventory_path, include_staging=True)
+    log_path = audit_dir / "audit_deletions.jsonl"
+
+    problem = inventory_problem(inventory_path)
+    if problem:
+        print(f"[!] Audit refused: {problem}. Run `inventory` first.", file=sys.stderr)
+        return 2
+    listed = load_inventory(inventory_path, include_staging=True)
+    records, missing, changed, unlisted = _split_stale(listed, packed_root)
     if not records:
-        print(f"[!] No inventory at {inventory_path}. Run: inventory", file=sys.stderr)
+        print(
+            f"[!] Audit refused: none of the {len(listed)} file(s) in the inventory is "
+            f"unchanged below {packed_root}. Check --packed-root and the mount, then run "
+            "`inventory`.",
+            file=sys.stderr,
+        )
         return 2
     try:
         rows = json.loads(benign_path.read_text(encoding="utf-8"))
@@ -1280,12 +1387,17 @@ def cmd_audit(args: argparse.Namespace) -> int:
         print(f"[!] No payloads in {benign_path}", file=sys.stderr)
         return 2
     published, flagged = _read_manifest(manifest_path)
+    flagged |= _read_deleted_conflicts(log_path)
+    _report_stale(missing, changed, unlisted)
 
     if args.delete:
         if not plan_path.exists():
             print(f"[!] No reviewed plan at {plan_path}. Run a dry run first.", file=sys.stderr)
             return 2
-        reviewed = _read_plan(plan_path)
+        reviewed = [
+            row for row in _read_plan(plan_path)
+            if os.path.lexists(packed_root / row["path"])
+        ]
         invalid = {row["path"] for row in reviewed if row["category"] == NOT_PE}
         plan, _ = plan_audit(records, payload_shas, published, flagged, invalid)
         if plan != reviewed:
@@ -1295,8 +1407,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 2
-        return _delete_plan(plan, packed_root, audit_dir / "audit_deletions.jsonl",
-                            set(payload_shas.values()))
+        return _delete_plan(plan, packed_root, log_path, set(payload_shas.values()))
 
     invalid, unchecked = _find_invalid_pe(
         records, packed_root,
@@ -1308,11 +1419,11 @@ def cmd_audit(args: argparse.Namespace) -> int:
         writer.writeheader()
         writer.writerows(plan)
 
-    print(f"[*] {len(records)} file(s) in the inventory, {len(plan)} to remove")
+    print(f"[*] {len(records)} file(s) audited, {len(plan)} to remove")
     for category in (UNPACKED_PAYLOAD, STAGING_FILE, NOT_PE, PAYLOAD_CONFLICT, DUPLICATE):
         print(f"    {category:<30} {sum(r['category'] == category for r in plan):>6}")
     if unchecked:
-        print(f"[!] {unchecked} file(s) not reachable, so not checked for a valid PE header")
+        print(f"[!] {unchecked} file(s) could not be opened to check the PE header")
     if unknown:
         print(f"[!] {unknown} duplicate file(s) with a payload that could not be identified")
     removed = {r["path"] for r in plan}
@@ -1328,15 +1439,15 @@ def _still_removable(row, target: Path, packed_root: Path, payloads: set[str]) -
     """Reason to keep the file after all, or None. Runs right before removal."""
     if target.is_symlink() or not target.resolve().is_relative_to(packed_root):
         return "path leads outside the corpus"
-    if get_sha256(target) != row["sha256"]:
+    if retry_locked(get_sha256, target) != row["sha256"]:
         return "content changed since the inventory"
     if row["category"] == UNPACKED_PAYLOAD and row["sha256"] not in payloads:
         return "not a known payload"
-    if row["category"] == NOT_PE and is_pe_file(target):
+    if row["category"] == NOT_PE and retry_locked(read_pe_machine, target) is not None:
         return "valid PE file"
     if row["category"] == DUPLICATE:
         kept = packed_root / row["kept_path"]
-        if not kept.is_file() or kept.samefile(target) or get_sha256(kept) != row["sha256"]:
+        if not kept.is_file() or kept.samefile(target) or retry_locked(get_sha256, kept) != row["sha256"]:
             return "the copy to keep is missing or different"
     return None
 
@@ -1369,7 +1480,7 @@ def _delete_plan(plan, packed_root: Path, log_path: Path, payloads: set[str]) ->
                 continue
             record("delete", row)
             try:
-                target.unlink()
+                remove_file(target)
             except OSError as e:
                 refused += 1
                 record("failed", row, reason=str(e))
@@ -1442,7 +1553,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_audit.add_argument("--manifest", help="Default: _audit/manifest.jsonl.")
     p_audit.add_argument(
         "--pe-metadata",
-        help="PE metadata CSV, used for files that are not reachable from here.")
+        help="PE metadata CSV, used for files whose header cannot be read.")
     p_audit.add_argument("--workers", type=int, default=8)
     p_audit.set_defaults(func=cmd_audit)
 

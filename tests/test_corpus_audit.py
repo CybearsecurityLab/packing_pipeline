@@ -5,12 +5,18 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
 from pe_helper import pe
 from utils import nas_cleanup
 from utils.payloads import PayloadIndex, job_stem, old_job_stem
+
+
+ROOT = Path(__file__).resolve().parent.parent
 
 
 def sha(data):
@@ -117,30 +123,145 @@ def test_dry_run_deletes_nothing_and_delete_removes_exactly_the_plan(corpus):
 
 
 @pytest.mark.parametrize("change", ["target", "kept missing", "kept changed"])
-def test_file_changed_after_the_dry_run_is_kept(corpus, change):
+@pytest.mark.parametrize("during_run", [False, True])
+def test_file_changed_after_the_dry_run_is_kept(corpus, change, during_run, monkeypatch):
     keep = corpus.add("d_1/T1/app.exe", pe(b"same"))
     drop = corpus.add("d_1/T2/app.exe", pe(b"same"))
     corpus.dry_run()
-    if change == "target":
-        drop.write_bytes(pe(b"new!"))
-    elif change == "kept missing":
-        keep.unlink()
+
+    def interfere():
+        if change == "target":
+            drop.write_bytes(pe(b"new content"))
+        elif change == "kept missing":
+            keep.unlink()
+        else:
+            keep.write_bytes(pe(b"new content"))
+
+    if during_run:
+        real = nas_cleanup._delete_plan
+        monkeypatch.setattr(
+            nas_cleanup, "_delete_plan", lambda *a: (interfere(), real(*a))[1])
+        assert corpus.run("audit", "--delete") == 1
+        assert [e["event"] for e in corpus.log_events()] == ["refused"]
     else:
-        keep.write_bytes(pe(b"new!"))
-    assert corpus.run("audit", "--delete") == 1
+        interfere()
+        assert corpus.run("audit", "--delete") == 2
+        assert corpus.log_events() == []
     assert drop.exists()
-    assert [e["event"] for e in corpus.log_events()] == ["refused"]
+
+
+def test_interrupted_delete_can_be_continued(corpus, monkeypatch):
+    corpus.add("b_1/T/app.exe", pe(b"conflict"))
+    corpus.add("c_1/T/rg.exe", pe(b"conflict"))
+    corpus.add("d_1/T1/app.exe", pe(b"same"))
+    corpus.add("d_1/T2/app.exe", pe(b"same"))
+    corpus.dry_run()
+    real, calls = nas_cleanup.remove_file, []
+
+    def remove(path):
+        if calls:
+            raise KeyboardInterrupt
+        calls.append(path)
+        real(path)
+
+    monkeypatch.setattr(nas_cleanup, "remove_file", remove)
+    with pytest.raises(KeyboardInterrupt):
+        corpus.run("audit", "--delete")
+    monkeypatch.setattr(nas_cleanup, "remove_file", real)
+    assert (corpus.root / "c_1/T/rg.exe").exists()
+    assert corpus.run("audit", "--delete") == 0
+    assert sorted(p.relative_to(corpus.root).as_posix() for p in corpus.root.rglob("*.exe")) == [
+        "d_1/T1/app.exe"]
+
+
+def test_a_missing_file_is_never_the_kept_copy(corpus, capsys):
+    ghost = corpus.add("d_1/T1/app.exe", pe(b"same"))
+    corpus.add("d_1/T2/app.exe", pe(b"same"))
+    corpus.log("published", "d_1/T1/app.exe", pe(b"same"))
+    assert corpus.dry_run() == {"d_1/T2/app.exe": ("same_bytes_same_payload", "d_1/T1/app.exe")}
+    ghost.unlink()
+    assert corpus.run("audit") == 0
+    assert "1 file(s) in the inventory no longer exist here" in capsys.readouterr().out
+    assert (corpus.audit / "audit_plan.csv").read_text().splitlines() == [
+        "path,sha256,category,kept_path"]
+
+
+@pytest.mark.parametrize("stale", ["missing", "changed"])
+def test_stale_records_do_not_condemn_other_files(corpus, stale, capsys):
+    corpus.add("b_1/T/app.exe", pe(b"conflict"))
+    other = corpus.add("c_1/T/rg.exe", pe(b"conflict"))
+    assert len(corpus.dry_run()) == 2
+    if stale == "missing":
+        other.unlink()
+    else:
+        other.write_bytes(pe(b"something else"))
+    corpus.add("e_1/T/new.exe", pe(b"new"))
+    assert corpus.run("audit") == 0
+    out = capsys.readouterr().out
+    assert "1 file(s) audited, 0 to remove" in out
+    assert "not in the inventory" in out and "out of date" in out
+
+
+def test_old_inventory_is_refused_after_a_failed_run(corpus, monkeypatch, capsys):
+    corpus.add("d_1/T1/app.exe", pe(b"same"))
+    corpus.add("d_1/T2/app.exe", pe(b"same"))
+    corpus.dry_run()
+    corpus.add("d_1/T3/app.exe", pe(b"x"))
+    with monkeypatch.context() as m:
+        m.setattr(nas_cleanup, "tqdm", lambda *_a, **_k: iter(()).missing)
+        with pytest.raises(AttributeError):
+            corpus.run("inventory")
+    for command in (["audit"], ["audit", "--delete"]):
+        assert corpus.run(*command) == 2
+        assert "did not finish" in capsys.readouterr().err
+    assert (corpus.root / "d_1/T2/app.exe").exists()
+
+
+@pytest.mark.parametrize("damage", ["no status", "edited"])
+def test_inventory_without_proof_of_completion_is_refused(corpus, damage):
+    corpus.add("d_1/T1/app.exe", pe(b"same"))
+    corpus.dry_run()
+    inventory = corpus.audit / "nas_inventory.jsonl"
+    if damage == "no status":
+        inventory.with_suffix(".status.json").unlink()
+    else:
+        inventory.write_text(inventory.read_text() + "\n")
+    assert corpus.run("audit") == 2
+
+
+def test_wrong_or_unmounted_corpus_is_refused(corpus):
+    path = corpus.add("d_1/T1/app.exe", b"broken")
+    corpus.dry_run()
+    path.unlink()
+    assert corpus.run("audit") == 2
+
+
+def test_inventory_and_audit_work_without_tqdm(corpus):
+    corpus.add("d_1/T1/app.exe", pe(b"same"))
+    corpus.add("d_1/T2/app.exe", pe(b"same"))
+    script = ROOT / "utils" / "nas_cleanup.py"
+    code = (
+        "import runpy, sys; sys.modules['tqdm'] = None; sys.argv = sys.argv[1:]\n"
+        "sys.path.insert(0, sys.argv[0].rsplit('nas_cleanup', 1)[0])\n"
+        "runpy.run_path(sys.argv[0], run_name='__main__')")
+    for command in (["inventory"], ["audit"], ["audit", "--delete"]):
+        done = subprocess.run(
+            [sys.executable, "-c", code, str(script), "--packed-root", str(corpus.root), *command],
+            capture_output=True, text=True)
+        assert done.returncode == 0, done.stderr
+    assert not (corpus.root / "d_1/T2/app.exe").exists()
 
 
 def test_delete_needs_a_matching_reviewed_plan(corpus):
     drop = corpus.add("d_1/T/app.exe", b"broken")
+    good = corpus.add("e_1/T/rg.exe", pe(b"good"))
     assert corpus.run("inventory") == 0
     assert corpus.run("audit", "--delete") == 2
     corpus.dry_run()
     plan = corpus.audit / "audit_plan.csv"
-    plan.write_text(plan.read_text() + "e_1/T/rg.exe," + "0" * 64 + ",staging_file,\n")
+    plan.write_text(plan.read_text() + f"e_1/T/rg.exe,{sha(pe(b'good'))},staging_file,\n")
     assert corpus.run("audit", "--delete") == 2
-    assert drop.exists() and corpus.log_events() == []
+    assert drop.exists() and good.exists() and corpus.log_events() == []
 
 
 def test_nothing_is_deleted_when_the_log_cannot_be_written(corpus):

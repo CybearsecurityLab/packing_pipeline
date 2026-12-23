@@ -338,6 +338,8 @@ uv run python utils/nas_cleanup.py audit --delete
 | `same_bytes_different_payloads` | Every copy. |
 | `same_bytes_same_payload` | All but `kept_path`: the file with a published manifest row, then the first path. |
 
+The audit refuses an inventory that was not completed. Files that are missing or have another size or time than in the inventory are counted and ignored: they are neither deleted nor kept as the copy of a duplicate.
+
 `--delete` stops if the CSV no longer matches the inventory. It re-hashes each file immediately before removing it and first records it in `_audit/audit_deletions.jsonl`. Do not run it while packing. `--packed-root <dir>` selects another copy of the corpus.
 
 The older `report`, `quarantine` and `delete-passthroughs` commands still move cross-packer duplicates and pass-throughs to `_quarantine/`.
