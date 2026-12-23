@@ -98,6 +98,10 @@ SUSPICIOUS_SECTIONS = {
     "pec2", "pecloak",
 }
 
+_EXCLUDED_DIRS = frozenset({
+    ".qsyncclient", "_temp_build", "_audit", "_quarantine", "_diag",
+})
+
 ENTROPY_DEPENDENT_SECTIONS = {".rsrc", ".text", ".rdata"}
 
 
@@ -120,15 +124,15 @@ def detect_die(filepath):
         )
 
         if result.returncode != 0 and not result.stdout.strip():
-            return False, f"DIE exited with code {result.returncode}"
+            return None, f"DIE exited with code {result.returncode}"
 
         output = result.stdout.strip()
         if not output:
-            return False, "No output"
+            return None, "No output"
 
         json_start = output.find("{")
         if json_start == -1:
-            return False, "No JSON in output"
+            return None, "No JSON in output"
         output = output[json_start:]
 
         data = json.loads(output)
@@ -200,7 +204,7 @@ def detect_capa(filepath):
 
         output = stdout.strip()
         if not output:
-            return False, f"No output (exit code {proc.returncode})"
+            return None, f"No output (exit code {proc.returncode})"
 
         data = json.loads(output)
 
@@ -213,6 +217,8 @@ def detect_capa(filepath):
 
         detections = []
         for rule_name in data.get("rules", {}):
+            if rule_name.lower() == "contain obfuscated stackstrings":
+                continue
             if any(kw in rule_name.lower() for kw in packing_keywords):
                 detections.append(rule_name)
 
@@ -221,7 +227,7 @@ def detect_capa(filepath):
         return False, "No packing capabilities detected"
 
     except json.JSONDecodeError:
-        return False, "Non-JSON output (likely unsupported file)"
+        return None, "Non-JSON output (likely unsupported file)"
     except Exception as e:
         return None, f"Error: {e}"
     finally:
@@ -250,7 +256,7 @@ def detect_manalyze(filepath):
 
         output = result.stdout.strip()
         if not output:
-            return False, f"No output (exit code {result.returncode})"
+            return None, f"No output (exit code {result.returncode})"
 
         data = json.loads(output)
 
@@ -314,7 +320,7 @@ def detect_manalyze(filepath):
     except json.JSONDecodeError:
         if result.stdout and "packer" in result.stdout.lower():
             return True, "Packer mentioned in text output"
-        return False, "Non-JSON output"
+        return None, "Non-JSON output"
     except Exception as e:
         return None, f"Error: {e}"
 
@@ -384,6 +390,8 @@ def detect_yara(filepath):
         detections = []
         for match in matches:
             rule_name = match.rule.lower()
+            if match.namespace == "crypto_signature" and "cryptor" not in rule_name:
+                continue
             if any(kw in rule_name for kw in packer_keywords):
                 detections.append(match.rule)
 
@@ -572,6 +580,7 @@ class VerifyState:
     """
 
     ALL_DETECTORS = ["die", "manalyze", "yara", "entropy", "capa"]
+    _UNAVAILABLE = ("binary not found", "not installed", "No YARA rules compiled")
 
     def __init__(self, path=None):
         self._path = path
@@ -579,22 +588,56 @@ class VerifyState:
         self._data = {}          # abs_path -> {detector -> {verdict, detail}}
         self._dirty = 0          # unsaved result count
         self._save_every = 20    # flush to disk every N new results
+        self._legacy_cutoff = 0.0
 
         if path and os.path.exists(path):
             try:
+                self._legacy_cutoff = os.path.getmtime(path)
                 with open(path, encoding="utf-8") as f:
                     self._data = json.load(f)
                 total = len(self._data)
                 full  = sum(1 for v in self._data.values()
-                            if len(v) == len(self.ALL_DETECTORS))
+                            if all(d in v for d in self.ALL_DETECTORS))
                 print(f"[*] Verify state loaded: {total} file(s) seen, "
                       f"{full} fully complete — skipping those")
             except Exception as e:
                 print(f"[!] Could not load verify state ({e}) — starting fresh")
 
+    @staticmethod
+    def _signature(filepath):
+        try:
+            st = os.stat(filepath)
+        except OSError:
+            return None
+        return [st.st_size, st.st_mtime_ns]
+
+    def _valid(self, filepath):
+        """Recorded results that still describe the file on disk.
+
+        A re-packed sample reuses its path, so results are tied to size and
+        mtime. Records from before that signature existed are trusted only if
+        the file is older than the state file. A detector that was missing when
+        the record was written counts as not run.
+        """
+        rec = self._data.get(os.path.abspath(filepath))
+        signature = self._signature(filepath)
+        if not rec or signature is None:
+            return {}
+        stored = rec.get("_sig")
+        if stored is None:
+            if signature[1] / 1e9 > self._legacy_cutoff:
+                return {}
+        elif stored != signature:
+            return {}
+        return {
+            det: r for det, r in rec.items()
+            if det != "_sig"
+            and not (r["verdict"] is None and r["detail"].endswith(self._UNAVAILABLE))
+        }
+
     def get(self, filepath, detector):
         """Return (verdict, detail) if already recorded, else None."""
-        rec = self._data.get(os.path.abspath(filepath), {}).get(detector)
+        rec = self._valid(filepath).get(detector)
         if rec is None:
             return None
         return rec["verdict"], rec["detail"]
@@ -603,8 +646,9 @@ class VerifyState:
         """Record a result and periodically flush to disk."""
         key = os.path.abspath(filepath)
         with self._lock:
-            if key not in self._data:
-                self._data[key] = {}
+            signature = self._signature(filepath)
+            if key not in self._data or self._data[key].get("_sig") != signature:
+                self._data[key] = {**self._valid(filepath), "_sig": signature}
             self._data[key][detector] = {"verdict": verdict, "detail": detail}
             self._dirty += 1
             if self._dirty >= self._save_every:
@@ -618,11 +662,11 @@ class VerifyState:
             self._dirty = 0
 
     def is_fully_done(self, filepath):
-        rec = self._data.get(os.path.abspath(filepath), {})
+        rec = self._valid(filepath)
         return all(d in rec for d in self.ALL_DETECTORS)
 
     def missing(self, filepath):
-        rec = self._data.get(os.path.abspath(filepath), {})
+        rec = self._valid(filepath)
         return [d for d in self.ALL_DETECTORS if d not in rec]
 
     def _save_locked(self):
@@ -674,7 +718,7 @@ def detect_peid(filepath):
         packer_hits = [
             name for name in matches
             if any(kw in name.lower() for kw in _PEID_PACKER_KEYWORDS)
-            or any(p in name.lower() for p in _KNOWN_PACKERS)
+            or _find_known_packer(name.lower())
         ]
 
         if packer_hits:
@@ -740,6 +784,15 @@ _KNOWN_PACKERS = [
 ]
 
 
+def _find_known_packer(text):
+    """First known packer that appears in text as a word, or ''."""
+    for packer in _KNOWN_PACKERS:
+        end = r"(?![a-z])" if len(packer) <= 3 else ""
+        if re.search(rf"(?<![a-z0-9]){packer}{end}", text):
+            return packer
+    return ""
+
+
 def _extract_packer_name(*detail_pairs):
     """
     Best-effort packer name from detector detail strings.
@@ -776,18 +829,18 @@ def _extract_packer_name(*detail_pairs):
         elif det == "peid":
             # "PEiD: UPX 3.0" / "PEiD: ASPack v2.12" — names are already clean.
             cleaned = re.sub(r'^peid(?:\s+non-packer)?:\s*', '', detail_l).strip()
-            for packer in _KNOWN_PACKERS:
-                if packer in cleaned:
-                    return packer
+            packer = _find_known_packer(cleaned)
+            if packer:
+                return packer
 
         elif det in ("manalyze", "entropy", "capa"):
             # "packed with VMProtect", or section name ".vmp0", "UPX0"
             m = re.search(r'packed with ([A-Za-z0-9][\w.\-+]*)', detail, re.IGNORECASE)
             if m:
                 return m.group(1).lower()
-            for packer in _KNOWN_PACKERS:
-                if packer in detail_l:
-                    return packer
+            packer = _find_known_packer(detail_l)
+            if packer:
+                return packer
 
     return ""
 
@@ -856,9 +909,13 @@ def verify_all_files(
     _SKIP_EXTS = {".json", ".txt", ".log", ".csv", ".7z", ".zip", ".rar",
                   ".gz", ".bz2", ".js", ".pdf", ".doc", ".docx", ".xls"}
 
+    excluded_dirs = set(_EXCLUDED_DIRS)
+    if os.path.abspath(packed_base_dir) == os.path.abspath(PACKED_OUTPUT_DIR):
+        excluded_dirs.add("temp")
+
     exe_files = []
     for root, dirs, files in os.walk(target_dir):
-        dirs[:] = [d for d in dirs if d != "_temp_build"]
+        dirs[:] = [d for d in dirs if d.lower() not in excluded_dirs]
         for f in files:
             path = os.path.abspath(os.path.join(root, f))
             ext  = os.path.splitext(f)[1].lower()
@@ -964,7 +1021,7 @@ def verify_all_files(
         capa_results[fp] = cached if cached is not None else (None, "not run")
 
     all_rows = []
-    packed_count = not_packed_count = error_count = 0
+    packed_count = not_packed_count = error_count = deleted_count = 0
 
     for filepath in exe_files:
         packer_label, test_id = _extract_label_parts(filepath, packed_base_dir)
@@ -983,6 +1040,11 @@ def verify_all_files(
         ]
         is_packed = any(v is True for v in all_verdicts)
         all_errors = all(v is None for v in all_verdicts)
+        inconclusive = [
+            name
+            for name, v in zip(("die", "capa", "manalyze", "yara", "entropy"), all_verdicts)
+            if v is None
+        ]
 
         if is_packed:
             packed_count += 1
@@ -992,9 +1054,12 @@ def verify_all_files(
         else:
             not_packed_count += 1
             tqdm.write(f"[X] {os.path.relpath(filepath, packed_base_dir)}: NOT PACKED")
-            if not dry_run:
+            if inconclusive:
+                tqdm.write(f"    -> Kept: no result from {', '.join(inconclusive)}")
+            elif not dry_run:
                 try:
                     os.remove(filepath)
+                    deleted_count += 1
                     tqdm.write(f"    -> Deleted")
                 except OSError as e:
                     tqdm.write(f"    -> Delete failed: {e}")
@@ -1012,14 +1077,18 @@ def verify_all_files(
         entropy_detail  = det.get("entropy",  (None, ""))[1]
         peid_detail     = det.get("peid",     (None, ""))[1]
 
-        detected_name = _extract_packer_name(
-            ("die",      die_detail),
-            ("peid",     peid_detail),
-            ("yara",     yara_detail),
-            ("manalyze", manalyze_detail),
-            ("entropy",  entropy_detail),
-            ("capa",     capa_d),
-        )
+        detected_name = _extract_packer_name(*(
+            (name, detail)
+            for name, verdict, detail in (
+                ("die",      det.get("die",      (None,))[0], die_detail),
+                ("peid",     det.get("peid",     (None,))[0], peid_detail),
+                ("yara",     det.get("yara",     (None,))[0], yara_detail),
+                ("manalyze", det.get("manalyze", (None,))[0], manalyze_detail),
+                ("entropy",  det.get("entropy",  (None,))[0], entropy_detail),
+                ("capa",     capa_v,                          capa_d),
+            )
+            if verdict is True
+        ))
 
         row = {
             "file": os.path.relpath(filepath, packed_base_dir),
@@ -1050,7 +1119,7 @@ def verify_all_files(
     print(f"{'='*50}")
     print(f"  Total files:     {len(exe_files)}")
     print(f"  Packed (kept):   {packed_count}")
-    print(f"  Not packed:      {not_packed_count} {'(deleted)' if not dry_run else '(dry run)'}")
+    print(f"  Not packed:      {not_packed_count} {f'({deleted_count} deleted)' if not dry_run else '(dry run)'}")
     print(f"  Errors (kept):   {error_count}")
     print(f"{'='*50}")
 
