@@ -1407,19 +1407,19 @@ def run_packing(
                                         success_count += 1
                                     elif msg.startswith("Skipped") or msg == "Cancelled":
                                         skipped_count += 1
-                                        vlog(f"[~] {fname}: {msg}")
+                                        vlog(f"[~] {packer_name_input} {test_id} {fname}: {msg}")
                                     elif msg.startswith(UNSUPPORTED_PREFIX):
                                         unsupported_count += 1
-                                        vlog(f"[~] {fname}: {msg}")
+                                        vlog(f"[~] {packer_name_input} {test_id} {fname}: {msg}")
                                     elif msg.startswith(REJECTED_PREFIX):
                                         rejected_count += 1
-                                        tqdm.write(f"[-] {fname}: {msg}")
+                                        tqdm.write(f"[-] {packer_name_input} {test_id} {fname}: {msg}")
                                     else:
                                         failed_count += 1
-                                        tqdm.write(f"[-] {fname}: {msg}")
+                                        tqdm.write(f"[-] {packer_name_input} {test_id} {fname}: {msg}")
                                 except Exception as exc:
                                     failed_count += 1
-                                    tqdm.write(f"[x] Exception processing {fname}: {exc}")
+                                    tqdm.write(f"[x] Exception processing {packer_name_input} {test_id} {fname}: {exc}")
 
                                 pbar.update(1)
                     except KeyboardInterrupt:

@@ -125,3 +125,17 @@ def test_the_dialog_closer_touches_only_its_own_packer(pid, expected):
     parents = {10: (1, "python.exe"), 30: (10, "exe32pack.exe"), 31: (30, "child.exe"),
                40: (10, "fsg.exe"), 50: (1, "exe32pack.exe")}
     assert pr.started_by(pid, parents, 10, "EXE32PACK.EXE") is expected
+
+
+@pytest.mark.parametrize("packer, message, expected", [
+    ("upx_v0.62", "Exit Code 1 - STDOUT: x | STDERR: upx: C:\\t\\a.exe: CantPackException: bad", True),
+    ("upx_v5.1.0", "STDERR: upx: C:\\t\\a.exe: NotCompressibleException", True),
+    ("upx_v5.1.0", "STDERR: upx: C:\\t\\a.exe: IOException: can't open file", False),
+    ("petite_v2.2", "\nSorry, Petite can't compress this file! (2) | STDERR:", True),
+    ("petite_v2.4", "Exit Code 1 - STDOUT: Petite 2.4", False),
+    ("kkrunchy_v0.23a2", "\n - ERROR: files with exports or tls data are not supported", True),
+    ("hyperion_v2.3.1", "Exit Code 1 - STDOUT: Opening a.exe", False),
+    ("mpress_v2.19", "Timeout (possible stuck dialog)", False)])
+def test_the_rules_of_the_manifest(packer, message, expected):
+    corpus = pr.load_yaml(pr.YAML_CONFIG_FILE)
+    assert bool(NotSupported(corpus["not_supported_messages"]).reason(packer, message)) == expected

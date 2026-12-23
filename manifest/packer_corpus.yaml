@@ -2210,6 +2210,27 @@ definitions:
       - "Binary not acquired. Software is discontinued; no official download."
       - "Automation: GUI-only."
 
+not_supported_messages:
+  "upx_*":
+    - 'upx: .*: (CantPackException|NotCompressibleException).*'
+  "hackupx":
+    - 'upx: .*: (CantPackException|NotCompressibleException).*'
+  "petite_v2.[23]":
+    - "Sorry, Petite can't compress this file!.*"
+  "petite_v2.4":
+    - 'Exit Code 3221225477'
+  "kkrunchy_*":
+    - 'ERROR: files with exports or tls data are not supported'
+    - 'Exit Code 3221225477'
+  "mpress_*":
+    - 'MPRESS: Compression increases file size'
+  "enigma_protector_v7.80":
+    - 'ERROR: Unexpect.*'
+  "hyperion_v1.2":
+    - 'FASM returned an error'
+  "hyperion_v2.3.1":
+    - 'Exit Code 3 - STDOUT: Opening'
+
 test_cases:
   # ==========================================
   # SECTION 2: TEST CASES (The Execution Plan)
