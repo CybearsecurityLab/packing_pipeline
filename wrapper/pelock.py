@@ -9,6 +9,9 @@ from base_gui import BaseGUI
 import pygetwindow as gw
 
 
+MAIN_WINDOW = "PELock Demo"
+
+
 class PELock(BaseGUI):
     """
     Wrapper for PELock GUI automation.
@@ -123,11 +126,11 @@ class PELock(BaseGUI):
             time.sleep(1.0)
 
             # Step 4: Find the main PELock window
-            if not self.find_window():
-                print("[WARNING] Could not find window by PID, trying title search...")
-                if not self.find_window(window_title="PELock"):
-                    print("[ERROR] Could not find PELock window")
-                    return False
+            # A "Demo version" box of the same process comes first and closes by
+            # itself, so the main window must be found by its title.
+            if not self.find_window(window_title=MAIN_WINDOW, timeout=30):
+                print("[ERROR] Could not find PELock window")
+                return False
 
             print(f"\n[SUCCESS] PELock launched successfully!")
             print(f"[INFO] Window title: {self.window.title}")
