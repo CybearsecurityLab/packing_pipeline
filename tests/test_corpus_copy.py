@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 
 import pytest
@@ -117,3 +118,29 @@ def test_the_command_reports_by_exit_code(corpus, tmp_path, capsys):
     assert main.main(["copy-corpus", str(tmp_path), str(target)]) == 2
     with file_lock(corpus / "_audit" / "pack_all.lock", 0):
         assert main.main(["copy-corpus", str(corpus), str(target)]) == 2
+
+
+@pytest.mark.parametrize("size", [0, 1, 511, 512, 5000, corpus_copy.CHUNK, corpus_copy.CHUNK + 100])
+def test_reading_back_never_reads_at_the_end_of_the_file(tmp_path, monkeypatch, size):
+    """Windows refuses that on a network path unless the size is a multiple of 512."""
+    path = tmp_path / "f"
+    path.write_bytes(bytes(size))
+
+    class NetworkFile(io.FileIO):
+        def readinto(self, buffer):
+            if self.tell() % 512:
+                raise OSError(22, "Invalid argument")
+            return super().readinto(buffer)
+
+    monkeypatch.setattr(corpus_copy, "_open_uncached", NetworkFile)
+    assert corpus_copy.stored_sha256(path) == hashlib.sha256(bytes(size)).hexdigest()
+
+
+def test_a_file_that_vanishes_after_the_copy_is_reported(corpus, tmp_path, monkeypatch):
+    target = tmp_path / "nas"
+    monkeypatch.setattr(corpus_copy, "iter_samples", lambda root, real=corpus_copy.iter_samples: (
+        p for p in real(root) if root != target or not p.endswith("c.exe")))
+    report = CorpusCopy(corpus, target).run()
+    assert not report["complete"] and report["counts"] == {"copied": 2, "failed": 1}
+    assert [(p["path"], p["detail"]) for p in report["problems"]] == [
+        ("mew_1/c.exe", corpus_copy.GONE)]

@@ -36,6 +36,7 @@ CHUNK = 1 << 20
 ATTEMPTS = 3
 RETRY_WAIT = 5.0
 
+GONE = "copied, but no longer at the target; a virus scanner may have removed it"
 COPIED, PRESENT, CONFLICT, FAILED = "copied", "already there", "conflict", "failed"
 
 
@@ -62,11 +63,17 @@ def _open_uncached(path):
 
 
 def stored_sha256(path):
-    """SHA-256 of what the disk or server returns, not of cached data."""
+    """SHA-256 of what the disk or server returns, not of cached data.
+
+    Reading stops at the file size: an uncached read that starts at the end of
+    a file with an odd size is an error on Windows network paths.
+    """
     digest = hashlib.sha256()
+    done, size = 0, os.path.getsize(path)
     with mmap.mmap(-1, CHUNK) as buffer, _open_uncached(path) as f:
-        while count := f.readinto(buffer):
+        while done < size and (count := f.readinto(buffer)):
             digest.update(buffer[:count])
+            done += count
     return digest.hexdigest()
 
 
@@ -199,20 +206,23 @@ class CorpusCopy:
         self._claim_target()
         files = [Path(p).relative_to(self.source).as_posix() for p in iter_samples(self.source)]
         self._check_space(files)
-        counts, problems = Counter(), []
+        states, problems = {}, []
         with ThreadPoolExecutor(max_workers=workers) as pool:
             results = pool.map(lambda rel: self._attempt(rel, verify), files)
             for rel, status, detail in tqdm(results, total=len(files), desc="copy", unit="file"):
-                counts[status] += 1
+                states[rel] = status
                 if detail:
                     problems.append({"path": rel, "status": status, "detail": detail})
-        extra = sorted(
-            {Path(p).relative_to(self.target).as_posix() for p in iter_samples(self.target)}
-            - set(files))
+        present = {Path(p).relative_to(self.target).as_posix() for p in iter_samples(self.target)}
+        extra = sorted(present - set(files))
+        reported = {p["path"] for p in problems}
+        gone = [rel for rel in files if rel not in present and rel not in reported]
+        problems += [{"path": rel, "status": FAILED, "detail": GONE} for rel in gone]
+        states.update(dict.fromkeys(gone, FAILED))
         self._copy_state()
         report = {
             "source": str(self.source), "target": str(self.target), "files": len(files),
-            "counts": dict(counts), "problems": problems, "only_at_target": extra,
+            "counts": dict(Counter(states.values())), "problems": problems, "only_at_target": extra,
             "complete": bool(files) and not problems and not extra,
         }
         text = json.dumps(report, ensure_ascii=False, indent=1)
