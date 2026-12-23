@@ -136,7 +136,21 @@ def _digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def problems(scratch: Path, core: Path | None = None) -> list[str]:
+def qemu_problem(box: Path, qemu: Path, plugin: Path | None = None) -> str | None:
+    """Start QEMU inside the sandbox far enough to load every shared library."""
+    qemu = qemu.resolve()
+    execs = [qemu, *([plugin.resolve()] if plugin else [])]
+    result = subprocess.run(command("guest", [box], [qemu, "--version"], reads=[qemu.parent],
+                                    execs=execs, seconds=120),
+                            capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    if result.returncode == 0 and "QEMU emulator version" in result.stdout:
+        return None
+    return (f"{qemu} does not start in the sandbox (rc={result.returncode}): "
+            f"{(result.stderr or result.stdout).strip()[-300:]}")
+
+
+def problems(scratch: Path, core: Path | None = None, qemu: Path | None = None,
+             plugin: Path | None = None) -> list[str]:
     """Everything that would make a sandboxed run unsafe or stale; empty means ready."""
     try:
         settings = config()
@@ -177,6 +191,8 @@ def problems(scratch: Path, core: Path | None = None) -> list[str]:
         if result.returncode != 0:
             found.append(f"sandbox self-check failed rc={result.returncode}: "
                          f"{result.stderr.strip()[-300:]}")
+        elif qemu is not None:
+            found += filter(None, [qemu_problem(box, qemu, plugin)])
         box.rmdir()
         probe.rmdir()
     except OSError as error:

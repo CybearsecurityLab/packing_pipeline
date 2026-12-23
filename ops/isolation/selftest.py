@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Prove the installed sandbox contains a hostile process. Uses harmless stand-ins only.
 
-Run as the operator account:  python3 ops/isolation/selftest.py
+Run as the operator account:
+    python3 ops/isolation/selftest.py [--qemu QEMU_BINARY [--plugin PLUGIN_SO]]
+With --qemu it also proves that QEMU and its libraries load inside the sandbox.
 Exit code 0 only if every escape attempt fails and every legitimate action works.
 """
 
 from __future__ import annotations
 
+import argparse
 import http.server
 import json
 import os
@@ -255,6 +258,10 @@ def analysis(bench: Bench) -> None:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--qemu", type=Path)
+    parser.add_argument("--plugin", type=Path)
+    args = parser.parse_args()
     if os.geteuid() == 0:
         raise SystemExit("run this as the operator account, not as root")
     found = sandbox.problems(Path(sandbox.config()["scratch"][0]))
@@ -263,6 +270,9 @@ def main() -> int:
     try:
         for stage in (legitimate, attempts, limits, killed_as_a_group, refusals, analysis):
             stage(bench)
+        if args.qemu:
+            problem = sandbox.qemu_problem(bench.box, args.qemu, args.plugin)
+            record(problem is None, "QEMU and its libraries load in the sandbox", problem or "")
     finally:
         bench.close()
     record(not bench.run.exists(), "scratch is wiped afterwards")
