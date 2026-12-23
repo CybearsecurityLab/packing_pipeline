@@ -34,6 +34,7 @@ class AlienyzeProtector(BaseGUI):
         "ok_button": (0.65, 0.90),
     }
 
+    CLOSED_AFTER = 10
     STATUS_CONTROL = 2312
 
     def __init__(self, yaml_path, main_dir):
@@ -220,8 +221,13 @@ class AlienyzeProtector(BaseGUI):
         output = self.get_output_file_path(Path(file_path))
         deadline = time.time() + self.EXTRA_LONG_TIMEOUT
         status = ""
+        missing = 0
         while time.time() < deadline:
             control = self.find_control(self.STATUS_CONTROL)
+            missing = 0 if control else missing + 1
+            if missing > self.CLOSED_AFTER:
+                print(f"[ERROR] Alienyze closed itself, last status: {status!r}")
+                return None
             current = win32gui.GetWindowText(control).strip() if control else ""
             if current != status:
                 status = current

@@ -176,3 +176,14 @@ def test_shrinker_refusal_needs_a_warning_and_an_unchanged_file(
     monkeypatch.setattr(wrapper, "find_process_window", lambda *_a, **_k: box or None)
     monkeypatch.setattr(wrapper, "is_file_locked", lambda _p: False)
     assert wrapper.refused(source, before) is refused
+
+
+def test_alienyze_stops_waiting_when_the_program_closed_itself(base, monkeypatch, tmp_path, capsys):
+    alienyze = sys.modules["alienyze_protector"]
+    monkeypatch.setattr(alienyze, "time", base.time)
+    wrapper = object.__new__(getattr(alienyze, ALIEN_CLASS))
+    wrapper.release_input = lambda: None
+    looks = []
+    wrapper.find_control = lambda _id: looks.append(1)
+    assert wrapper.wait_for_protection_complete(str(tmp_path / "a.exe")) is None
+    assert "closed itself" in capsys.readouterr().out and len(looks) < 20
