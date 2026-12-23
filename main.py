@@ -12,7 +12,7 @@ from pathlib import Path
 from utils.sha_gate import GateError, file_lock
 
 ROOT = Path(__file__).resolve().parent
-COUNTS = ("packed", "skipped", "failed")
+COUNTS = ("packed", "skipped", "rejected", "failed")
 
 
 def _read_json(path: Path) -> dict:
@@ -65,10 +65,11 @@ def summarize(stages: dict[str, dict]) -> list[dict]:
 
 def _print_summary(rows: list[dict], stages: dict[str, dict]) -> None:
     width = max([len(r["packer"]) for r in rows] + [6])
-    print(f"\n{'Stage':<6}{'Packer':<{width}}  {'Packed':>7}{'Skipped':>9}{'Failed':>8}  Note")
+    print(f"\n{'Stage':<6}{'Packer':<{width}}  {'Packed':>7}{'Skipped':>9}"
+          f"{'Rejected':>10}{'Failed':>8}  Note")
     for r in rows:
         print(f"{r['stage']:<6}{r['packer']:<{width}}  {r['packed']:>7}{r['skipped']:>9}"
-              f"{r['failed']:>8}  {'; '.join(r['notes'])}")
+              f"{r['rejected']:>10}{r['failed']:>8}  {'; '.join(r['notes'])}")
     for name, result in stages.items():
         if not result["complete"]:
             print(f"[!] The {name} stage did not finish (exit code {result['exit_code']}).")
@@ -126,7 +127,7 @@ def _pack_all(args: argparse.Namespace, audit_dir: Path) -> int:
         return 130 if any(s["interrupted"] for s in stages.values()) else 2
     state_path.write_text(
         json.dumps({"started": started, "complete": True}), encoding="utf-8")
-    return 1 if any(r["failed"] or r["notes"] for r in rows) else 0
+    return 1 if any(r["failed"] or r["rejected"] or r["notes"] for r in rows) else 0
 
 
 def _positive(text: str) -> int:

@@ -444,6 +444,8 @@ def dialog_killer(stop_event, scope_to_tree=True, target_keywords=None):
         vlog(f"[*] Dialog killer closed {closed_count[0]} popup(s)")
 
 
+REJECTED_PREFIX = "Rejected by the SHA gate: "
+
 # --- CONFIGURATION ---
 # Anchor all paths to the project root (parent of this script's dir) so the
 # runner works regardless of the current working directory it is launched from.
@@ -848,7 +850,9 @@ def _pack(args, names, publish, sha_gate):
             input_sha256=payload_sha,
             staged_sha256=staged_sha,
         )
-        return result.accepted, success_message if result.accepted else result.message
+        if result.accepted:
+            return True, success_message
+        return False, f"{REJECTED_PREFIX}{result.message}"
 
     try:
         private_copy, (packer_bin, project_file) = _private_copy(
@@ -1229,6 +1233,7 @@ def run_packing(
                         "test_id": test_id,
                         "packed": 0,
                         "skipped": 0,
+                        "rejected": 0,
                         "failed": 0,
                         "total": 0,
                         "note": "packer binary not found",
@@ -1255,6 +1260,7 @@ def run_packing(
                         "test_id": test_id,
                         "packed": 0,
                         "skipped": 0,
+                        "rejected": 0,
                         "failed": 0,
                         "total": 0,
                         "note": "no x86 targets",
@@ -1311,6 +1317,7 @@ def run_packing(
 
             success_count = 0
             skipped_count = 0
+            rejected_count = 0
             failed_count = 0
 
             try:
@@ -1336,6 +1343,9 @@ def run_packing(
                                     elif msg.startswith("Skipped") or msg == "Cancelled":
                                         skipped_count += 1
                                         vlog(f"[~] {fname}: {msg}")
+                                    elif msg.startswith(REJECTED_PREFIX):
+                                        rejected_count += 1
+                                        tqdm.write(f"[-] {fname}: {msg}")
                                     else:
                                         failed_count += 1
                                         tqdm.write(f"[-] {fname}: {msg}")
@@ -1368,6 +1378,7 @@ def run_packing(
                     "test_id": test_id,
                     "packed": success_count,
                     "skipped": skipped_count,
+                    "rejected": rejected_count,
                     "failed": failed_count,
                     "total": len(targets),
                     "note": "",
@@ -1420,37 +1431,43 @@ def print_final_report(rows):
 
             header = (
                 f"{'Packer':<{name_w}}  {'Test Case':<{case_w}}  "
-                f"{'Packed':>6}  {'Skipped':>7}  {'Failed':>6}  {'Total':>6}"
+                f"{'Packed':>6}  {'Skipped':>7}  {'Rejected':>8}  {'Failed':>6}  {'Total':>6}"
             )
             lines.append(header)
             lines.append("-" * len(header))
 
-            tot_packed = tot_skipped = tot_failed = tot_total = 0
+            tot_packed = tot_skipped = tot_rejected = tot_failed = tot_total = 0
             for r in executed:
                 lines.append(
                     f"{r['packer']:<{name_w}}  {r['test_id']:<{case_w}}  "
-                    f"{r['packed']:>6}  {r['skipped']:>7}  {r['failed']:>6}  {r['total']:>6}"
+                    f"{r['packed']:>6}  {r['skipped']:>7}  {r['rejected']:>8}  "
+                    f"{r['failed']:>6}  {r['total']:>6}"
                 )
                 tot_packed += r["packed"]
                 tot_skipped += r["skipped"]
+                tot_rejected += r["rejected"]
                 tot_failed += r["failed"]
                 tot_total += r["total"]
 
             lines.append("-" * len(header))
             lines.append(
                 f"{'TOTALS':<{name_w}}  {'':<{case_w}}  "
-                f"{tot_packed:>6}  {tot_skipped:>7}  {tot_failed:>6}  {tot_total:>6}"
+                f"{tot_packed:>6}  {tot_skipped:>7}  {tot_rejected:>8}  "
+                f"{tot_failed:>6}  {tot_total:>6}"
             )
 
             # Surface packers/cases that produced nothing new but had failures.
-            problem_cases = [r for r in executed if r["failed"] > 0 and r["packed"] == 0]
+            problem_cases = [
+                r for r in executed
+                if r["failed"] + r["rejected"] > 0 and r["packed"] == 0
+            ]
             if problem_cases:
                 lines.append("")
-                lines.append("[!] Test cases that packed 0 files and had failures:")
+                lines.append("[!] Test cases that packed 0 files and had failures or rejections:")
                 for r in problem_cases:
                     lines.append(
                         f"    - {r['packer']} / {r['test_id']}: "
-                        f"{r['failed']} failed of {r['total']}"
+                        f"{r['failed']} failed, {r['rejected']} rejected of {r['total']}"
                     )
         else:
             lines.append("No test cases produced output.")
@@ -1616,7 +1633,7 @@ def main():
         except Exception as e:
             tqdm.write(f"[!] {p} aborted: {type(e).__name__}: {e}")
             rows = [{
-                "packer": p, "test_id": "-", "packed": 0, "skipped": 0,
+                "packer": p, "test_id": "-", "packed": 0, "skipped": 0, "rejected": 0,
                 "failed": 0, "total": 0, "note": f"aborted: {type(e).__name__}: {e}",
             }]
         all_results.extend(rows or [])

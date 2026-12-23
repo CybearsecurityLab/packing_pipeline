@@ -311,6 +311,23 @@ def test_dependency_runs_in_a_private_copy(tmp_path, monkeypatch):
     assert [p.name for p in dep.parent.iterdir()] == ["dep.py"]
 
 
+def test_gate_rejections_are_not_counted_as_failures(tmp_path, monkeypatch, capsys):
+    body = """
+data = open(sys.argv[1], 'rb').read()
+if b'crash' in data: sys.exit(3)
+if b'silent' in data: sys.exit(0)
+open(sys.argv[2], 'wb').write(data if b'same' in data else data + b'P')
+"""
+    row, _ = _run_all(tmp_path, monkeypatch, body, {
+        "a.exe": pe(b"good"), "b.exe": pe(b"same"), "c.exe": pe(b"crash"),
+        "d.exe": pe(b"silent")})
+    assert {k: row[k] for k in ("packed", "rejected", "failed", "total")} == {
+        "packed": 1, "rejected": 1, "failed": 2, "total": 4}
+    pr.print_final_report([row])
+    totals = [x for x in capsys.readouterr().out.splitlines() if x.startswith("TOTALS")]
+    assert totals[0].split() == ["TOTALS", "1", "0", "1", "2", "4"]
+
+
 def test_private_copy_folders_in_the_manifest_hold_the_packer_or_its_project():
     root = Path(__file__).resolve().parent.parent
     corpus = yaml.safe_load(

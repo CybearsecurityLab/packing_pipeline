@@ -184,6 +184,7 @@ class GUIWrapperRunner:
         self.main_dir = Path(main_dir).resolve()
         self.yaml_path = Path(yaml_path).resolve()
         self.sha_gate = sha_gate
+        self.last_job_rejected = False
 
         # One row per packer batch, accumulated across the whole run (including
         # partial rows recorded on Ctrl+C) and printed by print_final_report.
@@ -1482,6 +1483,7 @@ class GUIWrapperRunner:
             "zprotect": self.run_zprotect,
         }
 
+        self.last_job_rejected = False
         if packer_name not in packer_methods:
             print(f"[ERROR] Unknown packer: {packer_name}")
             print(f"[INFO] Available packers: {list(packer_methods.keys())}")
@@ -1514,6 +1516,7 @@ class GUIWrapperRunner:
             for path in self.sha_gate.quarantine_ungated(output_dir, samples_before):
                 print(f"[WARNING] File bypassed the gate, quarantined or flagged: {path}")
 
+        self.last_job_rejected = job.result is not None and not job.result.accepted
         return job.result is not None and job.result.accepted
 
     def run_single(
@@ -1535,7 +1538,9 @@ class GUIWrapperRunner:
             )
         finally:
             shutil.rmtree(output_dir / "temp", ignore_errors=True)
-        self._record_report_row(packer_name, {file_path.name: success}, [])
+        self._record_report_row(
+            packer_name, {file_path.name: success}, [],
+            rejected_files=[file_path.name] if self.last_job_rejected else [])
         return success
 
     def is_already_packed(
@@ -1662,6 +1667,7 @@ class GUIWrapperRunner:
 
         # Process each file
         results = {}
+        rejected = []
         skipped = skipped_files if skip_existing else []
         file_bar = tqdm(
             files,
@@ -1688,6 +1694,8 @@ class GUIWrapperRunner:
                     close_all_windows()
                     success = False
                 results[output_names[file_path]] = success
+                if self.last_job_rejected:
+                    rejected.append(output_names[file_path])
 
                 # Brief pause between files
                 if i < len(files):
@@ -1699,7 +1707,8 @@ class GUIWrapperRunner:
             # Always run on the way out — including a Ctrl+C mid-batch — so an
             # interrupted run still contributes its partial counts to the final
             # report and never leaves working copies behind.
-            self._record_report_row(packer_name, results, skipped)
+            self._record_report_row(
+                packer_name, results, skipped, rejected_files=rejected)
 
             # ========== DELETE TEMP DIRECTORY ==========
             temp_dir = self.get_temp_directory(output_dir)
@@ -1711,18 +1720,20 @@ class GUIWrapperRunner:
 
         # Print per-packer summary (full runs only; Ctrl+C unwinds to the final
         # report instead).
-        self.print_summary(results, skipped)
+        self.print_summary(results, skipped, rejected)
 
         return results
 
-    def print_summary(self, results: Dict[str, bool], skipped_files: List[Path] = None):
+    def print_summary(
+        self, results: Dict[str, bool], skipped_files: List[Path] = None, rejected_files=()
+    ):
         """Print processing summary"""
         print(f"\n{'=' * 60}")
         print("BATCH PROCESSING SUMMARY")
         print(f"{'=' * 60}")
 
         successful = sum(1 for v in results.values() if v is True)
-        failed = sum(1 for v in results.values() if v is False)
+        failed = sum(1 for v in results.values() if v is False) - len(rejected_files)
         dry_run_skipped = sum(1 for v in results.values() if v is None)
         already_packed = len(skipped_files) if skipped_files else 0
         total = len(results) + already_packed
@@ -1730,6 +1741,8 @@ class GUIWrapperRunner:
         for filename, status in results.items():
             if status is True:
                 status_str = "✓ SUCCESS"
+            elif filename in rejected_files:
+                status_str = "✗ REJECTED"
             elif status is False:
                 status_str = "✗ FAILED"
             else:
@@ -1743,7 +1756,8 @@ class GUIWrapperRunner:
                 print(f"    ○ {f.name}")
 
         # List failed files explicitly
-        failed_files = [name for name, status in results.items() if status is False]
+        failed_files = [name for name, status in results.items() if status is False
+                        and name not in rejected_files]
         if failed_files:
             print("\n  FAILED FILES:")
             for name in failed_files:
@@ -1751,27 +1765,30 @@ class GUIWrapperRunner:
 
         print(f"\n  Total:         {total}")
         print(f"  Successful:    {successful}")
+        print(f"  Rejected:      {len(rejected_files)}")
         print(f"  Failed:        {failed}")
         print(f"  Already packed:{already_packed}")
         if dry_run_skipped:
             print(f"  Dry run:       {dry_run_skipped}")
         print(f"{'=' * 60}")
 
-    def _record_report_row(self, packer_name, results, skipped_files, note=""):
+    def _record_report_row(self, packer_name, results, skipped_files, note="", rejected_files=()):
         """Append one packer's outcome to self.report_rows for the final report.
 
         Counts only completed files (True/False); dry-run placeholders (None)
         are ignored. Safe to call from a finally block on Ctrl+C, where results
         holds only the files finished before the interrupt.
         """
+        rejected = len(rejected_files)
         successful = sum(1 for v in results.values() if v is True)
-        failed = sum(1 for v in results.values() if v is False)
+        failed = sum(1 for v in results.values() if v is False) - rejected
         already = len(skipped_files) if skipped_files else 0
         processed = sum(1 for v in results.values() if v is not None)
         self.report_rows.append(
             {
                 "packer": packer_name,
                 "packed": successful,
+                "rejected": rejected,
                 "failed": failed,
                 "skipped": already,
                 "total": processed + already,
@@ -1805,37 +1822,42 @@ class GUIWrapperRunner:
                 name_w = max(max(len(r["packer"]) for r in executed), len("Packer"))
 
                 header = (
-                    f"{'Packer':<{name_w}}  {'Packed':>6}  {'Skipped':>7}  "
+                    f"{'Packer':<{name_w}}  {'Packed':>6}  {'Skipped':>7}  {'Rejected':>8}  "
                     f"{'Failed':>6}  {'Total':>6}"
                 )
                 lines.append(header)
                 lines.append("-" * len(header))
 
-                tot_packed = tot_skipped = tot_failed = tot_total = 0
+                tot_packed = tot_skipped = tot_rejected = tot_failed = tot_total = 0
                 for r in executed:
                     lines.append(
                         f"{r['packer']:<{name_w}}  {r['packed']:>6}  {r['skipped']:>7}  "
-                        f"{r['failed']:>6}  {r['total']:>6}"
+                        f"{r['rejected']:>8}  {r['failed']:>6}  {r['total']:>6}"
                     )
                     tot_packed += r["packed"]
                     tot_skipped += r["skipped"]
+                    tot_rejected += r["rejected"]
                     tot_failed += r["failed"]
                     tot_total += r["total"]
 
                 lines.append("-" * len(header))
                 lines.append(
                     f"{'TOTALS':<{name_w}}  {tot_packed:>6}  {tot_skipped:>7}  "
-                    f"{tot_failed:>6}  {tot_total:>6}"
+                    f"{tot_rejected:>8}  {tot_failed:>6}  {tot_total:>6}"
                 )
 
                 # Surface packers that produced nothing new but had failures.
-                problem = [r for r in executed if r["failed"] > 0 and r["packed"] == 0]
+                problem = [
+                    r for r in executed
+                    if r["failed"] + r["rejected"] > 0 and r["packed"] == 0
+                ]
                 if problem:
                     lines.append("")
-                    lines.append("[!] Packers that packed 0 files and had failures:")
+                    lines.append("[!] Packers that packed 0 files and had failures or rejections:")
                     for r in problem:
                         lines.append(
-                            f"    - {r['packer']}: {r['failed']} failed of {r['total']}"
+                            f"    - {r['packer']}: {r['failed']} failed, "
+                            f"{r['rejected']} rejected of {r['total']}"
                         )
             else:
                 lines.append("No packers produced output.")

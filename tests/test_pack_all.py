@@ -25,9 +25,9 @@ sys.exit(plan["code"])
 """
 
 
-def row(packer, packed=0, skipped=0, failed=0, note=""):
-    return {"packer": packer, "packed": packed, "skipped": skipped, "failed": failed,
-            "note": note}
+def row(packer, packed=0, skipped=0, rejected=0, failed=0, note=""):
+    return {"packer": packer, "packed": packed, "skipped": skipped, "rejected": rejected,
+            "failed": failed, "note": note}
 
 
 class Project:
@@ -73,6 +73,19 @@ def test_cli_runs_in_parallel_then_gui_serially(project):
     assert calls[1][1][:2] == ["--packer", "all"] and "--workers" not in calls[1][1]
     assert [(p["packer"], p["packed"], p["skipped"]) for p in project.summary()["packers"]] == [
         ("upx", 3, 3), ("mew", 1, 0)]
+
+
+def test_rejections_and_failures_are_separate(project, capsys):
+    code, _ = project.run(
+        {"rows": [row("upx", 1, rejected=2), row("upx", rejected=1, failed=4)]}, {})
+    assert code == 1
+    packer, = project.summary()["packers"]
+    assert (packer["rejected"], packer["failed"]) == (3, 4)
+    header, line = [x.split() for x in capsys.readouterr().out.splitlines()
+                    if x.startswith(("Stage", "CLI "))]
+    assert header[2:6] == ["Packed", "Skipped", "Rejected", "Failed"]
+    assert line[2:6] == ["1", "0", "3", "4"]
+    assert project.run({"rows": [row("upx", rejected=1)]}, {})[0] == 1
 
 
 def test_a_crashed_cli_stage_does_not_stop_the_gui_stage(project, capsys):

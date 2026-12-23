@@ -224,7 +224,12 @@ def test_every_gui_packer_is_gated(gui, project, monkeypatch, packer):
 
     def pack(data):
         state["data"] = data
-        return runner.run_single(packer, project / "benign_sources/x86/app.exe")
+        accepted = runner.run_single(packer, project / "benign_sources/x86/app.exe")
+        counts = runner.report_rows[-1]
+        assert counts["packed"] == int(accepted)
+        if not state["direct"]:
+            assert (counts["rejected"], counts["failed"]) == (int(not accepted), 0)
+        return accepted
 
     _check_gated(root, gate, pack)
     state["direct"] = True

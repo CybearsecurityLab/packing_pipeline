@@ -211,7 +211,7 @@ Output goes to `packed_sources/<packer>_<version>/` (e.g. `packed_sources/mew_1.
 uv run python main.py pack-all --workers 4 --wsl-workers 2 --mem-budget-mb 6500
 ```
 
-This runs every CLI packer with parallel workers, then every GUI packer one file at a time. A failing file or packer does not stop the rest. Stop it with Ctrl+C and run the same command again to continue: existing samples and jobs the gate already rejected in this run are skipped, failed jobs are retried. The summary per packer is printed and written to `packed_sources/_audit/pack_all_summary.json`.
+This runs every CLI packer with parallel workers, then every GUI packer one file at a time. A failing file or packer does not stop the rest. Stop it with Ctrl+C and run the same command again to continue: existing samples and jobs the gate already rejected in this run are skipped, failed jobs are retried. The summary per packer is printed and written to `packed_sources/_audit/pack_all_summary.json`. It counts `Rejected` (the packer wrote a file, the SHA gate refused it) apart from `Failed` (the packer produced nothing usable). Both make the exit code 1.
 
 ## Phase 4: Empirical Type I–VI collection
 
