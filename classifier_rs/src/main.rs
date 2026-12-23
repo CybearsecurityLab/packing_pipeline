@@ -1449,7 +1449,11 @@ struct TraceReader {
 
 impl TraceReader {
     fn open(path: &str) -> std::io::Result<Self> {
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+        if std::fs::metadata(path)?.file_type().is_fifo() {
+            let file = File::open(path)?;
+            return Ok(TraceReader { path: path.to_string(), file, direct: false, buf: AlignedBuf::new(DIRECT_CHUNK), start: 0, end: 0, offset: 0 });
+        }
         let (file, direct) = match std::fs::OpenOptions::new().read(true).custom_flags(O_DIRECT).open(path) {
             Ok(f) => (f, true),
             Err(_) => (File::open(path)?, false),
