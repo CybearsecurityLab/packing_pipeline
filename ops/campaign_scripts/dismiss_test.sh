@@ -1,5 +1,6 @@
 #!/bin/bash
 # Check that the launcher closes a message box: dismiss_test.sh MSGBOX_PROBE.exe
+# i686-w64-mingw32-gcc -O1 -static -o ops/qemu/build/msgbox_probe.exe ops/qemu/msgbox_probe.c
 set -euo pipefail
 FIXTURE=$(realpath "${1:?usage: dismiss_test.sh MSGBOX_PROBE.exe}")
 PLUGIN=${PLUGIN:-/data/determinism/paper_trace.final1.so}
