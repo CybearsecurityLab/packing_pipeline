@@ -6,25 +6,26 @@ This repository serves as the "Orchestrator" for the **Leal Security Lab** autom
 
 ## 📂 Repository Structure
 
-This project uses **Git Submodules** to keep heavy binary data (`inputs`, `tools`, `outputs`) separate from the logic.
+The packer binaries live in a **Git submodule** (`packers/`, stored with **Git LFS**) to keep heavy data separate from the logic.
 
 ```text
-packer-corpus/
-├── benign_sources/       # [Submodule] Input datasets (Linked to 'inputs' repo)
-│   └── manifest/         # JSON tracking files (processed_ids.json, x64.json)
-├── packers/              # [Submodule] Packer binaries (Linked to 'tools' repo)
+packing_pipeline/
+├── benign_sources/       # Input datasets, created by the downloader (not committed)
+│   ├── x86/              # 32-bit payloads
+│   └── manifest/         # JSON tracking files (processed_ids.json, x86.json)
+├── packers/              # [Submodule, Git LFS] Packer binaries
 │   └── exe32pack/
 ├── manifest/             # Configuration
 │   └── packer_corpus.yaml # Main definition file for packers and test cases
 ├── utils/                # Python Automation Scripts
-│   ├── beningn_source_downloader.py
+│   ├── benign_source_downloader.py
 │   ├── packer_runner.py
 │   └── update_manifest.py
 ├── pyproject.toml        # Dependency definitions
 └── uv.lock               # Lockfile for reproducible builds
 ```
 
-Note: `packed_sources/` (the generated output artifacts) is **not committed to this repo** — it's produced by GitHub Actions runs and published to a separate `outputs` repo.
+Note: `packed_sources/` (the generated output artifacts) is **not committed to this repo**; the runners create it locally.
 
 # 🚀 Prerequisites & Installation
 
@@ -55,15 +56,17 @@ The runner also sets `GO111MODULE=off` automatically for `amber_v2.0`, so you do
 
 ## 4. Clone the Repository
 
-Because this repo uses submodules, you must use the `--recurse-submodules` flag to pull the linked projects immediately.
+Install Git and Git LFS first: without LFS the packer binaries are checked out as small text pointer files and every packer fails to start. The `packers` submodule is private, so sign in with an account that can read it.
 ```powershell
-git clone --recurse-submodules https://github.com/BaylorSecurityLab/packing_pipeline.git
+git lfs install
+git clone --recurse-submodules https://github.com/CybearsecurityLab/packing_pipeline.git
 cd packing_pipeline
 ```
 
 **Already cloned without submodules?** Run this to fix it:
 ```powershell
 git submodule update --init --recursive
+git submodule foreach git lfs pull
 ```
 
 ## 5. Install Dependencies
@@ -98,7 +101,7 @@ All scripts are located in the `utils/` folder. You should execute them from the
 
 ## Phase 1: Acquire Data (Benign Sources)
 
-This script queries the Winget API, downloads distinct executables, extracts them from installers/zips, and categorizes them into `benign_sources/x64` and `benign_sources/x86`.
+This script queries the Winget API, downloads distinct executables, extracts them from installers/zips, and stores the 32-bit ones, without duplicates, in `benign_sources/x86`.
 ```powershell
 uv run utils/benign_source_downloader.py
 ```
@@ -140,32 +143,32 @@ The memory-budget scheduler is the real throttle for PEzor — the worker count 
 
 ## Phase 2b: Run GUI Packers
 
-Some packers (FSG, Themida, Obsidium, Yoda's Crypter/Protector, PECompact, ZProtect, …) are **GUI-only** and cannot be scripted through `packer_runner.py`. They are driven by GUI-automation wrappers in `wrapper/` (built on `pyautogui` / `win32gui`) and orchestrated by **`wrapper/gui_runner.py`**.
+Some packers (Themida, MEW, tElock, Yoda's Crypter/Protector, ZProtect, …) are **GUI-only** and cannot be scripted through `packer_runner.py`. They are driven by GUI-automation wrappers in `wrapper/` (built on `pyautogui` / `win32gui`) and orchestrated by **`wrapper/gui_runner.py`**.
 
 > ⚠️ **Run on an interactive Windows desktop.** These wrappers move the real mouse and keyboard and need a visible screen — they will **not** work headless, over SSH, or in CI. Don't touch the machine while a run is in progress.
 
 Paths are resolved relative to the script, so run these from the project root:
 ```powershell
-# Pack every compatible file in benign_sources/x86 with FSG
-uv run python wrapper/gui_runner.py --packer fsg_v1.0
+# Pack every compatible file in benign_sources/x86 with MEW
+uv run python wrapper/gui_runner.py --packer mew
 
 # Smoke-test on a single input first (recommended)
-uv run python wrapper/gui_runner.py --packer fsg_v1.0 --limit 1
+uv run python wrapper/gui_runner.py --packer mew --limit 1
 
 # Pack one specific file
-uv run python wrapper/gui_runner.py --packer fsg_v1.0 --file "benign_sources\x86\example.exe"
+uv run python wrapper/gui_runner.py --packer mew --file "benign_sources\x86\example.exe"
 
 # Run every GUI packer in sequence
 uv run python wrapper/gui_runner.py --packer all
 ```
 
-Output goes to `packed_sources/<packer>_<version>/` (e.g. `packed_sources/fsg_v1.0_1.0/`). Already-packed inputs are skipped by default.
+Output goes to `packed_sources/<packer>_<version>/` (e.g. `packed_sources/mew_1.1_SE/`). Already-packed inputs are skipped by default.
 
 ### Common options
 
 | Flag | Description |
 |------|-------------|
-| `--packer <name>` | GUI packer to run (`fsg_v1.0`, `themida_v3.2.4.34`, …), or `all` for every one |
+| `--packer <name>` | GUI packer to run (`mew`, `themida_v3.2.4.34`, …), or `all` for every one |
 | `--file <path>` | Pack a single file instead of the whole batch |
 | `--limit N` | Only process the first N files |
 | `--dry-run` | List the files that would be packed, without packing |
@@ -176,8 +179,6 @@ Output goes to `packed_sources/<packer>_<version>/` (e.g. `packed_sources/fsg_v1
 | `--output-dir <dir>` | Override the output directory |
 | `--list-packers` | List all GUI packers and their supported file types |
 | `--packer-info <name>` | Show a packer's configurable options |
-
-> ℹ️ FSG specifically needs a **PE32 / x86** input with an **ASCII-only path**, ideally **< 80 KB** — incompatible files trip a TLS dialog and are skipped automatically.
 
 ## Phase 4: Empirical Type I–VI collection
 
@@ -351,11 +352,11 @@ The `manifest/packer_corpus.yaml` file is the source of truth for the experiment
 
 The `packed_sources/` directory will contain obfuscated binaries that will trigger Windows Defender or other AV solutions.
 
-**Action:** Add a folder exclusion in Windows Security for your entire `packer-corpus` directory.
+**Action:** Add a folder exclusion in Windows Security for your entire `packing_pipeline` directory.
 
 ## Git Submodules:
 
-If you need to update the tools or inputs, go into their respective folders (`packers/` or `benign_sources/`), pull changes, and then commit the new reference in the main repo.
+If you need to update the packers, go into `packers/`, pull changes, and then commit the new reference in the main repo.
 
 ---
 
@@ -372,9 +373,9 @@ when a purpose-built certification fixture passes and, per condition, only on
 **exact consensus** across `n = 3 executions × ≥2 distinct payloads`.
 
 - **How to install & run it (all prerequisites, step by step):**
-  [`doc/AUTOMATIC_LABELING.md`](doc/AUTOMATIC_LABELING.md)
+  [`docs/AUTOMATIC_LABELING.md`](docs/AUTOMATIC_LABELING.md)
 - **The final packer → empirical Type document (generated):**
-  [`doc/EMPIRICAL_TYPE_LABELS.md`](doc/EMPIRICAL_TYPE_LABELS.md)
+  [`docs/EMPIRICAL_TYPE_LABELS.md`](docs/EMPIRICAL_TYPE_LABELS.md)
 
 Key components: `ops/qemu/` (QEMU build, `paper_trace.c` plugin, staging,
 `run_trace.py`, `run_condition_matrix.py`, `cert_retry_loop.sh`),

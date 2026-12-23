@@ -23,14 +23,14 @@ dependencies = [
 ]
 
 authors = [
-  {name = "codingb3ar", email = "your.email@example.com"}
+  {name = "codingb3ar"}
 ]
 
 [project.scripts]
 packer-types = "empirical_types.cli:main"
 
 [project.urls]
-Repository = "https://github.com/codingb3ar/packer-corpus"
+Repository = "https://github.com/CybearsecurityLab/packing_pipeline"
 
 [dependency-groups]
 dev = [
