@@ -1,3 +1,4 @@
+import fcntl
 import importlib.util
 import json
 import os
@@ -175,6 +176,30 @@ class NoPushTests(unittest.TestCase):
                  for path in (ROOT / folder).rglob("*") if path.suffix in (".py", ".sh")
                  and pattern.search(path.read_text(errors="replace"))]
         self.assertEqual(found, [])
+
+
+class RunLockTests(unittest.TestCase):
+    def test_lock_is_private_exclusive_and_refuses_links(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state/lock"
+            env = {**os.environ, "CORPUS_RUNLOCK": str(path)}
+            script = ("import sys; sys.path.insert(0, sys.argv[1]); import runlock\n"
+                      "with runlock.hold('test'): print('held')")
+            argv = [sys.executable, "-c", script, str(ROOT / "ops/qemu")]
+            first = subprocess.run(argv, env=env, capture_output=True, text=True)
+            self.assertEqual(first.stdout, "held\n", first.stderr)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            with path.open("r+") as holder:
+                fcntl.flock(holder, fcntl.LOCK_EX)
+                refused = subprocess.run(argv, env=env, capture_output=True, text=True)
+                self.assertIn("REFUSING TO START", refused.stderr)
+            path.unlink()
+            victim = Path(directory) / "victim"
+            victim.write_text("keep")
+            path.symlink_to(victim)
+            linked = subprocess.run(argv, env=env, capture_output=True, text=True)
+            self.assertNotEqual(linked.returncode, 0)
+            self.assertEqual(victim.read_text(), "keep")
 
 
 class NasConfigTests(unittest.TestCase):

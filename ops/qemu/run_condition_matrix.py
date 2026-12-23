@@ -19,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import delivery_iso
+import runlock
 import trace_store
 
 SAMPLE_ARGS = os.environ.get("LABEL_SAMPLE_ARGS", "").strip()
@@ -155,8 +156,7 @@ CLASSIFY_SEM = threading.Semaphore(
 
 
 def _extract_windows(work: Path, dest: Path) -> None:
-    lock = Path("/tmp") / f"corpus_extract_{Path(EXTRACT_NBD).name}.lock"
-    with lock.open("a") as handle:
+    with runlock.open_lock(runlock.STATE_DIR / f"extract_{Path(EXTRACT_NBD).name}") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         try:
             subprocess.run(["sudo", "-S", "env", f"STAGE_NBD={EXTRACT_NBD}",

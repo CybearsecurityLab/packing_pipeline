@@ -51,9 +51,8 @@ PLACEHOLDER=${SNAP_PLACEHOLDER:-$(ls empirical_results/qemu_runtime/*_s1/sample.
 # be held for the WHOLE build, not merely probed -- a check that releases immediately
 # proves nothing about the next ten minutes. flock(1) holds it for this script's
 # lifetime and releases it automatically on exit, including on a crash.
-LOCKFILE=${CORPUS_RUNLOCK:-/tmp/corpus_qemu_runlock}
-touch "$LOCKFILE" 2>/dev/null || true
-exec 9>"$LOCKFILE"
+LOCKFILE=$(python3 ops/qemu/runlock.py path)
+exec 9<>"$LOCKFILE"
 if ! flock -n 9; then
     echo "REFUSING TO START: the QEMU run lock is held by:" >&2
     cat "$LOCKFILE" >&2 || true
