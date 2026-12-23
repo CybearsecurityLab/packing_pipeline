@@ -2415,6 +2415,7 @@ test_cases:
       allow_x64_switch: false
 
   - id: "UPX_V395_004_BRUTE"
+    slow: true
     <<: *upx_v395
     command_label: "Brute Force"
     cli_template: "{bin} --brute -o {out} {in}"
@@ -2422,6 +2423,7 @@ test_cases:
       allow_x64_switch: false
 
   - id: "UPX_V395_005_ULTRA_BRUTE"
+    slow: true
     <<: *upx_v395
     command_label: "Ultra Brute"
     cli_template: "{bin} --ultra-brute -o {out} {in}"
@@ -2480,6 +2482,7 @@ test_cases:
       allow_x64_switch: false
 
   - id: "UPX_V396_004_BRUTE"
+    slow: true
     <<: *upx_v396
     command_label: "Brute Force"
     cli_template: "{bin} --brute -o {out} {in}"
@@ -2487,6 +2490,7 @@ test_cases:
       allow_x64_switch: false
 
   - id: "UPX_V396_005_ULTRA_BRUTE"
+    slow: true
     <<: *upx_v396
     command_label: "Ultra Brute"
     cli_template: "{bin} --ultra-brute -o {out} {in}"
@@ -2545,6 +2549,7 @@ test_cases:
       allow_x64_switch: false
 
   - id: "UPX_V424_004_BRUTE"
+    slow: true
     <<: *upx_v424
     command_label: "Brute Force"
     cli_template: "{bin} --brute -o {out} {in}"
@@ -2552,6 +2557,7 @@ test_cases:
       allow_x64_switch: false
 
   - id: "UPX_V424_005_ULTRA_BRUTE"
+    slow: true
     <<: *upx_v424
     command_label: "Ultra Brute"
     cli_template: "{bin} --ultra-brute -o {out} {in}"
@@ -2619,6 +2625,7 @@ test_cases:
       allow_x64_switch: false
 
   - id: "UPX_005_BRUTE"
+    slow: true
     <<: *upx_v510
     command_label: "Brute Force"
     cli_template: "{bin} --brute -o {out} {in}"
@@ -2626,6 +2633,7 @@ test_cases:
       allow_x64_switch: false
 
   - id: "UPX_006_ULTRA_BRUTE"
+    slow: true
     <<: *upx_v510
     command_label: "Ultra Brute"
     cli_template: "{bin} --ultra-brute -o {out} {in}"
@@ -2761,6 +2769,7 @@ test_cases:
       allow_x64_switch: false
 
   - id: "BEP_002_LZMA_ULTRA"
+    slow: true
     <<: *bero_v100
     command_label: "LZMA Ultra Compression"
     cli_template: "{bin} {in} {out} +CA=LZMAU"
@@ -2768,6 +2777,7 @@ test_cases:
       allow_x64_switch: false
 
   - id: "BEP_003_BRUTEFORCE"
+    slow: true
     <<: *bero_v100
     command_label: "Bruteforce Best Compression (Slow)"
     cli_template: "{bin} {in} {out} +B"
@@ -2775,6 +2785,7 @@ test_cases:
       allow_x64_switch: false
 
   - id: "BEP_004_KKRUNCHY_CTX1"
+    slow: true
     <<: *bero_v100
     command_label: "kkrunchy-based Algorithm"
     cli_template: "{bin} {in} {out} +CA=CTX1"
@@ -2782,6 +2793,7 @@ test_cases:
       allow_x64_switch: false
 
   - id: "BEP_005_TINY_64K"
+    slow: true
     <<: *bero_v100
     command_label: "Special 64kb Intro Mode"
     cli_template: "{bin} {in} {out} +64K"
@@ -2965,6 +2977,7 @@ test_cases:
       allow_x64_switch: false
 
   - id: "PETITE_V22_002_MAX_COMPRESSION"
+    slow: true
     <<: *petite_v22
     command_label: "Max Compression (Level 9)"
     cli_template: "{bin} -9 -y -b0 -o{out} {in}"
@@ -2994,6 +3007,7 @@ test_cases:
       allow_x64_switch: false
 
   - id: "PETITE_V23_002_MAX_COMPRESSION"
+    slow: true
     <<: *petite_v23
     command_label: "Max Compression (Level 9)"
     cli_template: "{bin} -9 -y -b0 -o{out} {in}"
@@ -3025,6 +3039,7 @@ test_cases:
       allow_x64_switch: false
 
   - id: "PETITE_002_MAX_COMPRESSION"
+    slow: true
     <<: *petite_v24
     command_label: "Max Compression (Level 9)"
     cli_template: "{bin} -9 -y -b0 -o{out} {in}"

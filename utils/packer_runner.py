@@ -185,7 +185,8 @@ def started_by(pid, parents, root_pid, program):
 
 
 # Packer-specific settings
-SECONDS_PER_MB = 5
+SECONDS_PER_MB = 30
+SLOW_CASE_TIMEOUT = 6 * 3600
 DEFAULT_WORKERS = 4
 
 PACKER_SETTINGS = {
@@ -271,12 +272,15 @@ def get_packer_settings(packer_name):
     return PACKER_SETTINGS.get(packer_name.lower(), PACKER_SETTINGS["_default"])
 
 
-def job_timeout(settings, size):
+def job_timeout(settings, size, slow=False):
     """Seconds one job may take: the packer's limit plus time for large files.
 
     A packer that never exits by itself always uses up its limit, so it gets
-    no extra time.
+    no extra time. A test case marked ``slow`` in the manifest, such as a brute
+    force mode, can work for hours on one large file.
     """
+    if slow:
+        return SLOW_CASE_TIMEOUT
     if settings.get("success_by_hash"):
         return settings["timeout"]
     return settings["timeout"] + size / 1048576 * SECONDS_PER_MB
@@ -1366,7 +1370,7 @@ def run_packing(
                         packer_bin,
                         test_case["cli_template"],
                         max_size_kb,
-                        job_timeout(settings, os.path.getsize(src)),
+                        job_timeout(settings, os.path.getsize(src), test_case.get("slow")),
                         output_behavior,
                         dependencies,
                         config,
