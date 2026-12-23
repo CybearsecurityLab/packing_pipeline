@@ -41,7 +41,7 @@ online='needs the internet: run firewall.sh --admin NET --dns IP --web --keep, t
 grep -qE '^[^#]+[[:space:]]/data[[:space:]]' /etc/fstab || stop "/data is not in /etc/fstab"
 ok "Ubuntu 24.04, /data mounted"
 
-wanted=(apparmor zstd p7zip-full ntfs-3g qemu-utils xorriso python3-hivex nftables rsync build-essential git)
+wanted=(apparmor zstd p7zip-full ntfs-3g qemu-utils xorriso python3-hivex nftables rsync build-essential git gcc-mingw-w64-i686)
 missing=()
 for package in "${wanted[@]}"; do
     dpkg-query -W -f '${Status}' "$package" 2>/dev/null | grep -q 'ok installed' || missing+=("$package")
@@ -65,6 +65,13 @@ elif need "build the classifier"; then
     build=(cargo build --quiet --release --locked --manifest-path "$repo/classifier_rs/Cargo.toml")
     as_operator "${build[@]}" --offline 2>/dev/null || as_operator "${build[@]}" || stop "classifier: $online"
     touch "$core"
+fi
+
+probe=$repo/ops/qemu/build/start_probe.exe
+if [ "$probe" -nt "$repo/ops/qemu/start_probe.c" ]; then ok "start probe"
+elif need "build the start probe"; then
+    as_operator mkdir -p "$repo/ops/qemu/build"
+    as_operator i686-w64-mingw32-gcc -O1 -static -o "$probe" "$repo/ops/qemu/start_probe.c"
 fi
 
 runtime=/data/qemu-runtime/det-fix

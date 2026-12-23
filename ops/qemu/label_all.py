@@ -29,6 +29,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 from empirical_types import nas_config  # noqa: E402
+sys.path.insert(0, str(REPO / "ops/qemu"))
+from pe_header import pe_launchability  # noqa: E402
 RT = REPO / "empirical_results/qemu_runtime"
 SUDO_PW = os.environ.get("LABEL_SUDO_PW", "")
 MAX_SAMPLE_ATTEMPTS = int(os.environ.get("LABEL_MAX_ATTEMPTS", "4"))
@@ -113,25 +115,8 @@ def _truncated_payload(remote: str) -> bool:
     local = _mirrored(remote)
     if local is None:
         return False
-    try:
-        size = local.stat().st_size
-        with local.open("rb") as handle:
-            head = handle.read(65536)
-        pe = int.from_bytes(head[0x3C:0x40], "little")
-        if head[:2] != b"MZ" or head[pe:pe + 4] != b"PE\0\0":
-            return False
-        sections = int.from_bytes(head[pe + 6:pe + 8], "little")
-        table = pe + 24 + int.from_bytes(head[pe + 20:pe + 22], "little")
-        needed = 0
-        for index in range(sections):
-            entry = table + 40 * index
-            raw_size = int.from_bytes(head[entry + 16:entry + 20], "little")
-            raw_pointer = int.from_bytes(head[entry + 20:entry + 24], "little")
-            if raw_size:
-                needed = max(needed, raw_pointer + raw_size)
-    except (OSError, ValueError):
-        return False
-    return needed > size
+    return pe_launchability(local)[1] in (
+        "truncated_image", "section_size_overflow", "header_cut_off", "section_table_cut_off")
 
 
 def fetch(remote: str, dest: Path) -> str:

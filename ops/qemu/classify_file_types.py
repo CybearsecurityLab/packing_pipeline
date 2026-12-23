@@ -30,7 +30,6 @@ import threading
 import time
 import zipfile
 
-import pyzipper
 from concurrent.futures import (ProcessPoolExecutor, ThreadPoolExecutor,
                                 as_completed)
 
@@ -162,6 +161,7 @@ def inspect(row: dict) -> dict:
     # 80% of these archives are WinZip AES (compress_type 99), which the stdlib
     # cannot read at all -- it raises NotImplementedError, not a bad-password error.
     # pyzipper handles AES and ZipCrypto both, so it is the only reader used.
+    import pyzipper
     try:
         with pyzipper.AESZipFile(io.BytesIO(blob)) as zf:
             members = [i for i in zf.infolist() if not i.is_dir()]
