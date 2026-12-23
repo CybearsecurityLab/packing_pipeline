@@ -77,6 +77,13 @@ class PaperCoreEquivalenceTests(unittest.TestCase):
         self.assertEqual(stats["mismatches"], [])
         self.assertGreater(stats["ok"], stats["cases"] // 2)
 
+    def test_dense_traces(self):
+        with tempfile.TemporaryDirectory() as directory:
+            stats = paper_trace_fuzz.run(BINARY, Path(directory), range(FIRST_SEED, FIRST_SEED + CASES),
+                                         paper_trace_fuzz.generate_dense_trace)
+        self.assertEqual(stats["mismatches"], [])
+        self.assertEqual(stats["ok"], stats["cases"])
+
     def test_public_entry_point_uses_core(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "trace.jsonl"

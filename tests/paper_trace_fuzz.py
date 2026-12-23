@@ -228,6 +228,83 @@ def generate_trace(seed: int) -> bytes:
     return body.encode()
 
 
+def _translate(mapping: dict, pid: int, address: int, size: int, key: str):
+    spans = []
+    offset = 0
+    while offset < size:
+        page, low = divmod(address + offset, 4096)
+        take = min(size - offset, 4096 - low)
+        frame = mapping.get((pid, page))
+        if frame is not None:
+            spans.append({"offset": offset, "size": take, "address": frame * 4096 + low})
+        elif key == "physical_spans":
+            return {}
+        offset += take
+    return {key: spans}
+
+
+def generate_dense_trace(seed: int, count: int = 400) -> bytes:
+    rng = random.Random(seed)
+    pids = PIDS[:rng.randint(1, 3)]
+    pages = [0x400 + i for i in range(rng.randint(2, 6))] + [0x500]
+    frames = list(range(0x80, 0x80 + rng.randint(3, 10)))
+    mapping = {(pid, page): rng.choice(frames) for pid in pids for page in pages
+               if rng.random() < 0.9}
+    lines = [json.dumps({"event": "process", "seq": 1, "pid": pids[0], "parent_pid": 0,
+                         "reason": "root_marker"})]
+    seq = 1
+
+    def emit(event: dict) -> None:
+        nonlocal seq
+        seq += 1
+        lines.append(json.dumps({"seq": seq, **event}))
+
+    while seq < count:
+        pid = rng.choices(pids, weights=(6, 3, 1)[:len(pids)])[0]
+        tid = rng.choice(TIDS)
+        base = rng.choice(pages) * 4096 + rng.choice((0, 0, 16, 1000, 4080, rng.randrange(4096)))
+        target = pid if rng.random() < 0.75 else rng.choice(pids)
+        roll = rng.random()
+        if roll < 0.35:
+            step = rng.choice((1, 2, 4, 4, 8, 16))
+            stride = rng.choice((step, step, step, -step, step + 1, 0))
+            for index in range(rng.randint(1, 40)):
+                address = base + index * stride
+                if rng.random() < 0.3:
+                    emit({"event": "exec", "pid": pid, "tid": tid, "address": 0x500000 + 8 * (index % 3),
+                          "size": 8, **_translate(mapping, pid, 0x500000 + 8 * (index % 3), 8, "physical_spans")})
+                emit({"event": "write", "pid": pid, "tid": tid, "target_pid": target, "address": address,
+                      "size": step, **_translate(mapping, target, address, step, "physical_spans")})
+        elif roll < 0.75:
+            address = base
+            for _ in range(rng.randint(1, 12)):
+                size = rng.randint(1, 60)
+                event = {"event": "exec", "pid": pid, "tid": tid, "address": address, "size": size,
+                         **_translate(mapping, pid, address, size, "physical_spans")}
+                if rng.random() < 0.2:
+                    event.update(file_id=rng.choice((7, 8)), file_offset=address % 8192)
+                emit(event)
+                address = address + size if rng.random() < 0.8 else base
+        elif roll < 0.85:
+            size = rng.choice((1, 100, 4096, 9000))
+            emit({"event": "file_write", "pid": pid, "tid": tid, "file_id": rng.choice((7, 8)),
+                  "file_offset": rng.choice((0, 0, 50, 4000)), "size": size})
+        elif roll < 0.92:
+            size = rng.choice((1, 100, 4096, 9000))
+            emit({"event": "file_read", "pid": pid, "tid": tid, "target_pid": target, "address": base,
+                  "size": size, "file_id": rng.choice((7, 8)), "file_offset": rng.choice((0, 0, 60, 4096)),
+                  **_translate(mapping, target, base, size, "physical_spans")})
+        elif roll < 0.96:
+            size = rng.choice((16, 4096, 8192, 12288))
+            address = base if rng.random() < 0.3 else base & ~4095
+            emit({"event": rng.choice(("free", "unmap", "invalidate")), "pid": pid, "tid": tid,
+                  "target_pid": target, "address": address, "size": size,
+                  **_translate(mapping, target, address, size, "invalidated_physical_spans")})
+        else:
+            mapping[(rng.choice(pids), rng.choice(pages))] = rng.choice(frames)
+    return ("\n".join(lines) + "\n").encode()
+
+
 def outcome_python(path: Path):
     try:
         evidence = paper._analyze_paper_jsonl_python(path, "s")
@@ -266,12 +343,12 @@ def _features(result: dict):
     return [name for name, hit in checks.items() if hit]
 
 
-def run(binary: Path, directory: Path, seeds) -> dict:
+def run(binary: Path, directory: Path, seeds, generate=generate_trace) -> dict:
     stats = {"cases": 0, "ok": 0, "errors": 0, "fallbacks": 0, "kinds": {},
              "coverage": {}, "mismatches": []}
     for seed in seeds:
         path = directory / f"trace_{seed}.jsonl"
-        path.write_bytes(generate_trace(seed))
+        path.write_bytes(generate(seed))
         expected = outcome_python(path)
         actual = outcome_core(binary, path)
         stats["cases"] += 1
@@ -305,7 +382,8 @@ if __name__ == "__main__":
     count = int(sys.argv[2]) if len(sys.argv) > 2 else 2000
     keep = Path(sys.argv[3]) if len(sys.argv) > 3 else Path(tempfile.mkdtemp(prefix="paper_fuzz_"))
     keep.mkdir(parents=True, exist_ok=True)
-    result = run(binary, keep, range(start, start + count))
+    generate = generate_dense_trace if "dense" in sys.argv[4:] else generate_trace
+    result = run(binary, keep, range(start, start + count), generate)
     print(json.dumps({k: v for k, v in result.items() if k != "mismatches"}))
     for seed, expected, actual in result["mismatches"][:20]:
         print("MISMATCH", seed, keep / f"trace_{seed}.jsonl")
