@@ -136,6 +136,15 @@ Some shareware packers (like evaluation versions) have strict file size limits. 
 uv run utils/packer_runner.py exe32pack --max-size-kb 80
 ```
 
+### Packers that write shared files
+
+Hyperion writes the payload and its settings to fixed files in its own folder, and Obsidium 1.5.2 updates a database next to its project file. Parallel jobs would mix them up and produce samples with another program's payload. `private_copy` in `manifest/packer_corpus.yaml` names such a folder: every job then runs with its own copy below `_temp_build/`, which is removed when the job ends. Set it for any new packer that writes to its own folder.
+
+`utils/hyperion_check.py` decrypts Hyperion 1.2 and 2.3.1 samples without running them and compares the payload with the originals:
+```powershell
+uv run python utils/hyperion_check.py packed_sources/hyperion_v1.2_1.2 packed_sources/hyperion_v2.3.1_2.3.1 --csv hyperion.csv
+```
+
 ### PEzor WSL worker count:
 
 PEzor shells into WSL2 and compiles C++ per job. By default it runs **4 concurrent `wsl.exe` invocations**; bump it with `--wsl-workers N` (the runner caps N at the per-packer ceiling of 8 and logs the effective value at start-up):
