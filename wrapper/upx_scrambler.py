@@ -17,7 +17,7 @@ import traceback
 
 # Add utils directory to path for packer_runner import
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "utils"))
-from packer_runner import pack_single_file, load_yaml, sanitize_filename
+from packer_runner import pack_intermediate, load_yaml, sanitize_filename
 
 
 class UpxScramblerBase(BaseGUI):
@@ -134,7 +134,7 @@ class UpxScramblerBase(BaseGUI):
         print(f"[INFO] UPX binary: {upx_bin}")
         print(f"[INFO] CLI template: {upx_test['cli_template']}")
 
-        # pack_single_file returns "Skipped (Exists)" if the destination already
+        # pack_intermediate returns "Skipped (Exists)" if the destination already
         # exists, which would make a re-run fail. Remove any stale intermediate
         # from a previous run so UPX always packs fresh.
         safe_name = sanitize_filename(Path(input_file).name)
@@ -145,10 +145,6 @@ class UpxScramblerBase(BaseGUI):
         except OSError as e:
             print(f"[WARNING] Could not remove stale UPX output {upx_packed}: {e}")
 
-        # Build args tuple for pack_single_file. This is a throwaway
-        # intermediate (the scrambler runs on top of it), so it must NOT go
-        # through the SHA gate -- pass sha_gate=None. The 11th field
-        # (packer_name) drives PACKER_SETTINGS; "upx" gets sensible defaults.
         args = (
             str(input_file),
             str(temp_dir),
@@ -160,12 +156,10 @@ class UpxScramblerBase(BaseGUI):
             [],
             config,
             "",
-            "upx",       # packer_name (required 11th field)
-            None,        # sha_gate: never gate the intermediate
-            "upx",       # packer_dir_name (unused when gate is None)
+            "upx",
         )
 
-        success, msg = pack_single_file(args)
+        success, msg = pack_intermediate(args)
         print(f"[INFO] UPX result: {msg}")
 
         if success and upx_packed.exists():
@@ -422,45 +416,3 @@ class UpxScramblerRC105(UpxScramblerBase):
 class UpxScramblerRC1b10(UpxScramblerBase):
     def __init__(self, yaml_path, main_dir):
         super().__init__(yaml_path, main_dir, "UPX_Scrambler_RC1b10")
-
-
-def main():
-    """Entry point — defaults to UPX Scrambler 3.0.4"""
-    import argparse
-
-    parser = argparse.ArgumentParser(
-        description="UPX Scrambler GUI Automation Wrapper",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-    )
-    parser.add_argument(
-        "--file-path", type=str, default=None, help="Full path to the file to process"
-    )
-    parser.add_argument(
-        "--output-dir",
-        type=str,
-        default=None,
-        help="Directory to copy the scrambled file to",
-    )
-
-    args = parser.parse_args()
-
-    script_dir = Path(__file__).parent
-    main_dir = script_dir.parent
-    yaml_path = main_dir / "manifest" / "packer_corpus.yaml"
-
-    print(f"Script directory: {script_dir}")
-    print(f"Main directory: {main_dir}")
-    print(f"YAML path: {yaml_path}")
-
-    if not yaml_path.exists():
-        print(f"\n[ERROR] YAML file not found at: {yaml_path}")
-        return 1
-
-    wrapper = UpxScrambler304(yaml_path, main_dir)
-    success = wrapper.run(file_path=args.file_path, output_dir=args.output_dir)
-
-    return 0 if success else 1
-
-
-if __name__ == "__main__":
-    sys.exit(main())

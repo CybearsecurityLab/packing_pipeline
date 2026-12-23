@@ -1,8 +1,4 @@
-"""Regression test: pack_single_file must tolerate the shorter args tuple
-built by wrapper/upx_scrambler.py (which does not pass sha_gate /
-packer_dir_name). A short tuple must degrade to "no gate", never raise
-ValueError -- that regression silently failed all 4 upx_scrambler variants.
-"""
+"""The job tuple of pack_single_file must carry a SHA gate."""
 
 from __future__ import annotations
 
@@ -34,26 +30,29 @@ def _args(n: int, tmp: Path):
         {},                              # config
         "",                              # project_file
         "upx",                           # packer_name (11th, required)
-        None,                            # sha_gate (12th, optional)
+        None,
         "upx",                           # packer_dir_name (13th, optional)
     ]
     return tuple(base[:n])
 
 
-def test_thirteen_field_tuple_does_not_raise(tmp_path: Path):
-    ok, msg = pr.pack_single_file(_args(13, tmp_path))
-    assert ok is False  # missing source -> clean failure, not a crash
+@pytest.mark.parametrize("fields", [11, 12, 13])
+def test_no_gate_means_nothing_runs(tmp_path: Path, fields):
+    with pytest.raises(pr.GateError):
+        pr.pack_single_file(_args(fields, tmp_path))
 
 
-def test_eleven_field_tuple_degrades_to_no_gate(tmp_path: Path):
-    # The upx_scrambler intermediate historically passed a short tuple.
-    ok, msg = pr.pack_single_file(_args(11, tmp_path))
-    assert ok is False
-    assert "unpack" not in msg.lower()  # never a ValueError text
+def test_run_packing_needs_a_gate():
+    with pytest.raises(TypeError):
+        pr.run_packing("upx")
+    with pytest.raises(pr.GateError):
+        pr.run_packing("upx", sha_gate=None)
 
 
-def test_ten_field_tuple_still_rejected(tmp_path: Path):
-    # Fewer than the 11 genuinely-required fields must still fail loudly
-    # (packer_name is not optional).
-    with pytest.raises(ValueError):
-        pr.pack_single_file(_args(10, tmp_path))
+def test_intermediate_output_only_goes_to_staging_folders(tmp_path: Path):
+    source = tmp_path / "x.exe"
+    source.write_bytes(b"x")
+    for folder in ("", "upx_1/CASE", "temperature"):
+        with pytest.raises(pr.GateError):
+            pr._keep_staged(source=source, destination=tmp_path / folder / "y.exe")
+    assert source.exists()

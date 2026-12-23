@@ -1,436 +1,301 @@
-"""Tests for utils.sha_gate.
-
-Run with:  uv run pytest
-"""
+"""Rules of utils.sha_gate: what may enter the corpus and what is logged."""
 
 from __future__ import annotations
 
 import hashlib
 import json
-import os
+import logging
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
-from utils.sha_gate import ShaGate
+from pe_helper import pe
+from utils import sha_gate
+from utils.sha_gate import GateError, ShaGate
 
 
-def _write_bytes(path: Path, payload: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(payload)
+class Corpus:
+    def __init__(self, tmp_path: Path):
+        self.root = tmp_path / "packed_sources"
+        self.benign = tmp_path / "benign_sources" / "x86"
+        self.benign.mkdir(parents=True)
+        self.staging = tmp_path / "staging"
+        self.staging.mkdir()
+        for name in ("a.exe", "b.exe"):
+            self.payload(name)
+
+    def payload(self, name, data=None):
+        path = self.benign / name
+        path.write_bytes(pe(data or f"payload {name}".encode()))
+        return path
+
+    def gate(self, **kw):
+        return ShaGate(self.root, pipeline="test", **kw)
+
+    def publish(self, gate, rel, data, payload="a.exe", **kw):
+        source = self.staging / "out.exe"
+        source.write_bytes(data)
+        result = gate.publish(
+            source=source,
+            destination=self.root / rel,
+            packer_dir=rel.split("/")[0],
+            app=rel.split("/")[-1],
+            input_sha256=gate.add_input(self.benign / payload),
+            **kw,
+        )
+        assert not source.exists()
+        return result
+
+    def rows(self, status=None):
+        path = self.root / "_audit" / "manifest.jsonl"
+        rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        return [r for r in rows if status in (None, r["status"])]
+
+    def files(self):
+        return sorted(
+            p.relative_to(self.root).as_posix() for p in self.root.rglob("*.exe"))
 
 
-def _make_gate(tmp_path: Path, *, packed_root: Path | None = None) -> ShaGate:
-    return ShaGate(
-        packed_root=packed_root or (tmp_path / "packed"),
-        audit_dir=tmp_path / "audit",
-        pipeline="test",
-    )
+@pytest.fixture
+def corpus(tmp_path):
+    return Corpus(tmp_path)
 
 
-def _read_manifest(gate: ShaGate) -> list[dict]:
-    path = gate._manifest_path
-    if not path.exists():
-        return []
-    rows: list[dict] = []
-    with path.open("r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            rows.append(json.loads(line))
-    return rows
+def test_publishes_and_logs_a_distinct_output(corpus):
+    gate = corpus.gate()
+    assert corpus.publish(gate, "upx_1/CASE/a.exe", pe(b"1")).accepted
+    assert corpus.publish(gate, "mew_1/b.exe", pe(b"2"), "b.exe").accepted
+    assert corpus.files() == ["mew_1/b.exe", "upx_1/CASE/a.exe"]
+    first = corpus.rows("published")[0]
+    assert first["input_sha256"] == hashlib.sha256(pe(b"payload a.exe")).hexdigest()
+    assert first["output_sha256"] == hashlib.sha256(pe(b"1")).hexdigest()
+    assert (first["packer_dir"], first["test_case"], first["app"]) == ("upx_1", "CASE", "a.exe")
 
 
-# ---------------------------------------------------------------------------
-# 1. Direct pass-through (sha_out == sha_in)
-# ---------------------------------------------------------------------------
-
-def test_rejects_output_equal_to_its_input(tmp_path: Path) -> None:
-    in_file = tmp_path / "in" / "a.exe"
-    out_file = tmp_path / "out" / "a_packed.exe"
-    _write_bytes(in_file, b"same-bytes")
-    _write_bytes(out_file, b"same-bytes")
-
-    gate = _make_gate(tmp_path)
-
-    result = gate.verify_pack(
-        input_path=in_file,
-        output_path=out_file,
-        packer_dir="packer_a_1.0",
-        app="a.exe",
-    )
-
-    assert result.accepted is False
-    assert result.code == "PACK_FAILED_PASSTHROUGH"
-    assert result.message.startswith("PACK_FAILED_PASSTHROUGH packer=packer_a_1.0")
-    assert "sha=" in result.message
-    assert not out_file.exists()
-
-    rows = _read_manifest(gate)
-    assert len(rows) == 1
-    assert rows[0]["status"] == "rejected"
-    assert rows[0]["code"] == "PACK_FAILED_PASSTHROUGH"
-    assert rows[0]["packer_dir"] == "packer_a_1.0"
+@pytest.mark.parametrize("data,kw,code", [
+    (pe(b"payload a.exe"), {}, "PACK_FAILED_PASSTHROUGH"),
+    (pe(b"stage"), {"staged_sha256": hashlib.sha256(pe(b"stage")).hexdigest()},
+     "PACK_FAILED_PASSTHROUGH"),
+    (pe(b"payload b.exe"), {}, "PACK_OUTPUT_MATCHES_OTHER_INPUT"),
+    (b"x" * 31, {}, "PACK_INVALID_PE"),
+    (b"MZ" + b"\0" * 254, {}, "PACK_INVALID_PE"),
+    (b"", {}, "PACK_INVALID_PE"),
+])
+def test_rejects_unpacked_and_broken_outputs(corpus, data, kw, code):
+    result = corpus.publish(corpus.gate(), "upx_1/CASE/a.exe", data, **kw)
+    assert not result.accepted and result.code == code
+    assert corpus.files() == []
+    assert corpus.rows()[-1]["code"] == code
 
 
-# ---------------------------------------------------------------------------
-# 2. Output equals another batch input
-# ---------------------------------------------------------------------------
-
-def test_rejects_output_matching_another_batch_input(tmp_path: Path) -> None:
-    in_a = tmp_path / "in" / "a.exe"
-    in_b = tmp_path / "in" / "b.exe"
-    out_file = tmp_path / "out" / "a_packed.exe"
-    _write_bytes(in_a, b"input-a")
-    _write_bytes(in_b, b"input-b")
-    _write_bytes(out_file, b"input-b")  # packer returned the other input's bytes
-
-    gate = _make_gate(tmp_path)
-    gate.prime_inputs([in_a, in_b])
-
-    result = gate.verify_pack(
-        input_path=in_a,
-        output_path=out_file,
-        packer_dir="packer_a_1.0",
-        app="a.exe",
-    )
-
-    assert result.accepted is False
+def test_payload_deleted_from_disk_is_still_a_known_payload(corpus):
+    corpus.gate()
+    (corpus.benign / "b.exe").unlink()
+    result = corpus.publish(corpus.gate(), "upx_1/C/a.exe", pe(b"payload b.exe"))
     assert result.code == "PACK_OUTPUT_MATCHES_OTHER_INPUT"
-    assert result.output_sha256 == result.input_sha256 or result.output_sha256 is not None
-    assert not out_file.exists()
-
-    rows = _read_manifest(gate)
-    assert any(r["code"] == "PACK_OUTPUT_MATCHES_OTHER_INPUT" for r in rows)
 
 
-# ---------------------------------------------------------------------------
-# 3. Cross-packer duplicate
-# ---------------------------------------------------------------------------
-
-def test_rejects_sha_published_by_different_packer(tmp_path: Path) -> None:
-    in_a = tmp_path / "in" / "a.exe"
-    in_b = tmp_path / "in" / "b.exe"
-    out_a = tmp_path / "packed" / "packer_a_1.0" / "a.exe"
-    out_b = tmp_path / "packed" / "packer_b_1.0" / "b.exe"
-    _write_bytes(in_a, b"input-a")
-    _write_bytes(in_b, b"input-b")
-    _write_bytes(out_a, b"packed-a-bytes")
-    # Note: out_b is NOT pre-created; the gate must be allowed to index
-    # out_a first, then reject the cross-packer duplicate.
-
-    gate = _make_gate(tmp_path)
-    gate.add_input(in_a)
-
-    first = gate.verify_pack(
-        input_path=in_a,
-        output_path=out_a,
-        packer_dir="packer_a_1.0",
-        app="a.exe",
-    )
-    assert first.accepted is True, first.message
-    assert out_a.exists()
-
-    # Now produce out_b with the same SHA under a different packer dir.
-    _write_bytes(out_b, b"packed-a-bytes")
-    gate.add_input(in_b)
-    second = gate.verify_pack(
-        input_path=in_b,
-        output_path=out_b,
-        packer_dir="packer_b_1.0",
-        app="b.exe",
-    )
-    assert second.accepted is False
-    assert second.code == "PACK_DUP_ACROSS_PACKERS"
-    assert "existing_packers=packer_a_1.0" in second.message
-    assert not out_b.exists()
-    # The first accepted artifact must remain.
-    assert out_a.exists()
+@pytest.mark.parametrize("second", ["upx_1/CASE2/a.exe", "mew_1/a.exe"])
+def test_first_file_wins_whatever_the_configuration_or_packer(corpus, second):
+    gate = corpus.gate()
+    assert corpus.publish(gate, "upx_1/CASE/a.exe", pe(b"1")).accepted
+    result = corpus.publish(gate, second, pe(b"1"))
+    assert result.code == "PACK_DUPLICATE_OUTPUT"
+    assert result.duplicate_of == str(corpus.root / "upx_1/CASE/a.exe")
+    assert corpus.files() == ["upx_1/CASE/a.exe"]
+    assert corpus.rows("rejected")[0]["duplicate_of"] == result.duplicate_of
+    assert corpus.rows("flagged_for_removal") == []
 
 
-# ---------------------------------------------------------------------------
-# 4. Happy path: distinct inputs + distinct outputs + distinct packers
-# ---------------------------------------------------------------------------
-
-def test_accepts_distinct_outputs_and_writes_manifest(tmp_path: Path) -> None:
-    in_a = tmp_path / "in" / "a.exe"
-    in_b = tmp_path / "in" / "b.exe"
-    out_a = tmp_path / "packed" / "packer_a_1.0" / "a.exe"
-    out_b = tmp_path / "packed" / "packer_b_1.0" / "b.exe"
-    _write_bytes(in_a, b"input-a")
-    _write_bytes(in_b, b"input-b")
-    _write_bytes(out_a, b"packed-a-unique")
-    _write_bytes(out_b, b"packed-b-unique")
-
-    gate = _make_gate(tmp_path)
-    gate.add_input(in_a)
-    gate.add_input(in_b)
-
-    r1 = gate.verify_pack(
-        input_path=in_a, output_path=out_a,
-        packer_dir="packer_a_1.0", app="a.exe",
-    )
-    r2 = gate.verify_pack(
-        input_path=in_b, output_path=out_b,
-        packer_dir="packer_b_1.0", app="b.exe",
-    )
-
-    assert r1.accepted is True
-    assert r2.accepted is True
-    assert out_a.exists()
-    assert out_b.exists()
-
-    rows = _read_manifest(gate)
-    accepted = [r for r in rows if r["status"] == "published"]
-    assert len(accepted) == 2
-    assert {r["packer_dir"] for r in accepted} == {"packer_a_1.0", "packer_b_1.0"}
-    assert {r["app"] for r in accepted} == {"a.exe", "b.exe"}
-    assert all(r["pipeline"] == "test" for r in accepted)
+@pytest.mark.parametrize("reopen", [False, True])
+def test_same_bytes_from_two_payloads_invalidate_both(corpus, reopen):
+    gate = corpus.gate()
+    assert corpus.publish(gate, "upx_1/CASE/a.exe", pe(b"1")).accepted
+    if reopen:
+        gate = corpus.gate()
+    result = corpus.publish(gate, "upx_1/CASE/b.exe", pe(b"1"), "b.exe")
+    assert result.code == "PACK_SAME_OUTPUT_DIFFERENT_PAYLOADS"
+    assert corpus.files() == ["upx_1/CASE/a.exe"]
+    flagged = corpus.rows("flagged_for_removal")
+    assert [r["output_path"] for r in flagged] == [str(corpus.root / "upx_1/CASE/a.exe")]
+    (corpus.root / "upx_1/CASE/a.exe").unlink()
+    again = corpus.publish(corpus.gate(), "upx_1/CASE/a.exe", pe(b"1"))
+    assert again.code == "PACK_SAME_OUTPUT_DIFFERENT_PAYLOADS"
+    assert len(corpus.rows("flagged_for_removal")) == 1
 
 
-# ---------------------------------------------------------------------------
-# 5. Same-packer duplicate is allowed; cache reconciles preexisting outputs
-# ---------------------------------------------------------------------------
-
-def test_reconciles_preexisting_output_index_without_same_packer_false_positive(tmp_path: Path) -> None:
-    packed_root = tmp_path / "packed"
-    pre_existing = packed_root / "packer_a_1.0" / "presh.exe"
-    _write_bytes(pre_existing, b"preshared-bytes")
-
-    # Construct the gate: reconciliation should index the preexisting output.
-    gate1 = ShaGate(
-        packed_root=packed_root,
-        audit_dir=tmp_path / "audit",
-        pipeline="test",
-    )
-
-    # Same packer_dir + same SHA must be accepted (re-run of an existing file).
-    new_in_same_dir = tmp_path / "in" / "c.exe"
-    new_out_same_dir = packed_root / "packer_a_1.0" / "c.exe"
-    _write_bytes(new_in_same_dir, b"input-c")
-    _write_bytes(new_out_same_dir, b"preshared-bytes")  # same SHA, same packer
-    gate1.add_input(new_in_same_dir)
-
-    r_same = gate1.verify_pack(
-        input_path=new_in_same_dir,
-        output_path=new_out_same_dir,
-        packer_dir="packer_a_1.0",
-        app="c.exe",
-    )
-    assert r_same.accepted is True, r_same.message
-
-    # Different packer_dir + same SHA must be rejected.
-    new_in_other = tmp_path / "in" / "d.exe"
-    new_out_other = packed_root / "packer_b_1.0" / "d.exe"
-    _write_bytes(new_in_other, b"input-d")
-    _write_bytes(new_out_other, b"preshared-bytes")  # same SHA, different packer
-    gate1.add_input(new_in_other)
-
-    r_other = gate1.verify_pack(
-        input_path=new_in_other,
-        output_path=new_out_other,
-        packer_dir="packer_b_1.0",
-        app="d.exe",
-    )
-    assert r_other.accepted is False
-    assert r_other.code == "PACK_DUP_ACROSS_PACKERS"
-    assert "existing_packers=packer_a_1.0" in r_other.message
-
-    # A second gate constructed from the same audit dir must keep the
-    # same published state (cache round-trip).
-    gate2 = ShaGate(
-        packed_root=packed_root,
-        audit_dir=tmp_path / "audit",
-        pipeline="test",
-    )
-    in_e = tmp_path / "in" / "e.exe"
-    out_e = packed_root / "packer_b_1.0" / "e.exe"
-    _write_bytes(in_e, b"input-e")
-    _write_bytes(out_e, b"preshared-bytes")
-    gate2.add_input(in_e)
-    r2 = gate2.verify_pack(
-        input_path=in_e,
-        output_path=out_e,
-        packer_dir="packer_b_1.0",
-        app="e.exe",
-    )
-    assert r2.accepted is False
-    assert r2.code == "PACK_DUP_ACROSS_PACKERS"
+def test_payload_of_a_file_from_before_the_gate_comes_from_its_name(corpus):
+    old = corpus.root / "upx_1" / "CASE" / "a.exe"
+    old.parent.mkdir(parents=True)
+    old.write_bytes(pe(b"1"))
+    gate = corpus.gate()
+    assert corpus.publish(gate, "mew_1/a.exe", pe(b"1")).code == "PACK_DUPLICATE_OUTPUT"
+    assert (corpus.publish(gate, "mew_1/b.exe", pe(b"1"), "b.exe").code
+            == "PACK_SAME_OUTPUT_DIFFERENT_PAYLOADS")
 
 
-# ---------------------------------------------------------------------------
-# 6. Excluded directories must not enter the published index
-# ---------------------------------------------------------------------------
-
-def test_reconciliation_excludes_temp_and_audit_dirs(tmp_path: Path) -> None:
-    packed_root = tmp_path / "packed"
-    keep = packed_root / "packer_a_1.0" / "good.exe"
-    skip_dirs = {
-        "temp": packed_root / "packer_a_1.0" / "temp" / "working_copy.exe",
-        "_temp_build": packed_root / "packer_a_1.0" / "_temp_build" / "staged.exe",
-        "_audit": packed_root / "_audit" / "manifest.jsonl.exe",
-        "_quarantine": packed_root / "_quarantine" / "old.exe",
-        "_diag": packed_root / "_diag" / "scratch.exe",
-        ".qsyncclient": packed_root / ".qsyncclient" / "lock.exe",
-    }
-    _write_bytes(keep, b"keep-me")
-    for p in skip_dirs.values():
-        _write_bytes(p, b"do-not-index")
-
-    gate = ShaGate(packed_root=packed_root, audit_dir=tmp_path / "audit", pipeline="test")
-
-    keep_key = str(keep)
-    assert keep_key in gate._published_index
-    for skip_path in skip_dirs.values():
-        assert str(skip_path) not in gate._published_index, f"should skip {skip_path}"
+def test_identical_payloads_under_two_names_are_one_payload(corpus):
+    corpus.payload("copy.exe", b"payload a.exe")
+    gate = corpus.gate()
+    assert corpus.publish(gate, "upx_1/C/a.exe", pe(b"1")).accepted
+    result = corpus.publish(gate, "upx_1/C/copy.exe", pe(b"1"), "copy.exe")
+    assert result.code == "PACK_DUPLICATE_OUTPUT"
 
 
-# ---------------------------------------------------------------------------
-# 7. PACK_SHA_GATE_ERROR on hash failure (missing input file)
-# ---------------------------------------------------------------------------
-
-def test_returns_gate_error_on_missing_input(tmp_path: Path) -> None:
-    out_file = tmp_path / "out" / "a.exe"
-    _write_bytes(out_file, b"any")
-
-    gate = _make_gate(tmp_path)
-    result = gate.verify_pack(
-        input_path=tmp_path / "in" / "does_not_exist.exe",
-        output_path=out_file,
-        packer_dir="packer_a_1.0",
-        app="a.exe",
-    )
-    assert result.accepted is False
-    assert result.code == "PACK_SHA_GATE_ERROR"
-    assert "PACK_SHA_GATE_ERROR" in result.message
+@pytest.mark.parametrize("data", [b"1", b"2"])
+def test_rerun_may_replace_its_own_file(corpus, data):
+    assert corpus.publish(corpus.gate(), "upx_1/CASE/a.exe", pe(b"1")).accepted
+    assert corpus.publish(corpus.gate(), "upx_1/CASE/a.exe", pe(data)).accepted
+    assert (corpus.root / "upx_1/CASE/a.exe").read_bytes() == pe(data)
+    if data == b"2":
+        assert corpus.publish(corpus.gate(), "upx_1/CASE2/a.exe", pe(b"1")).accepted
 
 
-# ---------------------------------------------------------------------------
-# 8. Optional debug log
-# ---------------------------------------------------------------------------
-
-def test_debug_log_records_accept_and_reject(tmp_path: Path) -> None:
-    in_a = tmp_path / "in" / "a.exe"
-    in_b = tmp_path / "in" / "b.exe"
-    out_a = tmp_path / "packed" / "packer_a_1.0" / "a.exe"
-    out_b = tmp_path / "packed" / "packer_b_1.0" / "b.exe"
-    _write_bytes(in_a, b"input-a")
-    _write_bytes(in_b, b"input-b")
-    _write_bytes(out_a, b"packed-a-unique")
-    _write_bytes(out_b, b"input-b")  # same as in_b -> pass-through
-
-    gate = ShaGate(
-        packed_root=tmp_path / "packed",
-        audit_dir=tmp_path / "audit",
-        pipeline="test",
-        log_debug=True,
-    )
-    # Register ONLY the input that is actually being packed, so the gate
-    # classifies a matching output as PACK_FAILED_PASSTHROUGH (direct)
-    # rather than PACK_OUTPUT_MATCHES_OTHER_INPUT.
-    gate.add_input(in_b)
-
-    r1 = gate.verify_pack(
-        input_path=in_a, output_path=out_a,
-        packer_dir="packer_a_1.0", app="a.exe",
-    )
-    r2 = gate.verify_pack(
-        input_path=in_b, output_path=out_b,
-        packer_dir="packer_b_1.0", app="b.exe",
-    )
-    assert r1.accepted is True
-    assert r2.accepted is False
-    assert r2.code == "PACK_FAILED_PASSTHROUGH"
-
-    log_path = tmp_path / "audit" / "gate.log"
-    assert log_path.exists()
-    text = log_path.read_text(encoding="utf-8")
-    assert "ACCEPT packer=packer_a_1.0 app=a.exe" in text
-    assert "REJECT code=PACK_FAILED_PASSTHROUGH packer=packer_b_1.0 app=b.exe" in text
+def test_a_deleted_file_no_longer_blocks_its_bytes(corpus):
+    gate = corpus.gate()
+    assert corpus.publish(gate, "upx_1/CASE/a.exe", pe(b"1")).accepted
+    (corpus.root / "upx_1/CASE/a.exe").unlink()
+    assert corpus.publish(gate, "upx_1/CASE2/a.exe", pe(b"1")).accepted
 
 
-def test_debug_log_disabled_by_default(tmp_path: Path) -> None:
-    in_a = tmp_path / "in" / "a.exe"
-    out_a = tmp_path / "packed" / "packer_a_1.0" / "a.exe"
-    _write_bytes(in_a, b"input-a")
-    _write_bytes(out_a, b"packed-a-unique")
-
-    gate = ShaGate(
-        packed_root=tmp_path / "packed",
-        audit_dir=tmp_path / "audit",
-        pipeline="test",
-    )
-    gate.add_input(in_a)
-    gate.verify_pack(
-        input_path=in_a, output_path=out_a,
-        packer_dir="packer_a_1.0", app="a.exe",
-    )
-
-    log_path = tmp_path / "audit" / "gate.log"
-    assert not log_path.exists()
+def test_concurrent_gates_see_each_others_outputs(corpus):
+    cli, gui = corpus.gate(), corpus.gate()
+    assert corpus.publish(cli, "a_1/a.exe", pe(b"1")).accepted
+    assert corpus.publish(gui, "b_1/a.exe", pe(b"1")).code == "PACK_DUPLICATE_OUTPUT"
+    assert corpus.publish(gui, "b_1/a.exe", pe(b"2")).accepted
+    corpus.gate()
+    assert corpus.publish(cli, "c_1/a.exe", pe(b"2")).code == "PACK_DUPLICATE_OUTPUT"
 
 
-def test_enable_debug_log_is_idempotent(tmp_path: Path) -> None:
-    packed = tmp_path / "packed"
-    audit = tmp_path / "audit"
-    audit.mkdir(parents=True)
-    gate = ShaGate(packed_root=packed, audit_dir=audit, pipeline="test")
+def test_racing_processes_publish_one_copy(corpus, tmp_path):
+    script = tmp_path / "race.py"
+    script.write_text(
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        "sys.path[:0] = sys.argv[4:]\n"
+        "from pe_helper import pe\n"
+        "from utils.sha_gate import ShaGate\n"
+        "root, me, go = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])\n"
+        "gate = ShaGate(root, pipeline=me)\n"
+        "sha = gate.add_input(root.parent / 'benign_sources/x86/a.exe')\n"
+        "while not go.exists(): time.sleep(0.001)\n"
+        "for i in range(30):\n"
+        "    src = root.parent / f'{me}.exe'\n"
+        "    src.write_bytes(pe(b'%d' % i))\n"
+        "    gate.publish(source=src, destination=root / me / f'{i}.exe',\n"
+        "                 packer_dir=me, app=f'{i}.exe', input_sha256=sha)\n")
+    go = tmp_path / "go"
+    tests = Path(__file__).resolve().parent
+    procs = [subprocess.Popen(
+        [sys.executable, str(script), str(corpus.root), me, str(go),
+         str(tests), str(tests.parent)]) for me in ("p1", "p2", "p3")]
+    go.touch()
+    assert [p.wait(60) for p in procs] == [0, 0, 0]
+    contents = [p.read_bytes() for p in corpus.root.rglob("*.exe")]
+    assert len(contents) == len(set(contents)) == 30
+
+
+@pytest.mark.parametrize("breakage", ["lock", "cache", "manifest", "hash", "no payload"])
+def test_nothing_is_published_when_the_gate_cannot_work(corpus, monkeypatch, breakage):
+    gate = corpus.gate()
+    kw = {}
+    if breakage == "lock":
+        monkeypatch.setattr(sha_gate, "_LOCK_TIMEOUT", 0.05)
+        holder = sha_gate.file_lock(gate._lock_path, 0)
+        holder.__enter__()
+    elif breakage in ("cache", "manifest"):
+        path = getattr(gate, f"_{breakage}_path")
+        path.unlink(missing_ok=True)
+        path.mkdir()
+    elif breakage == "hash":
+        monkeypatch.setattr(sha_gate, "get_sha256", lambda _p: 1 / 0)
+    source = corpus.staging / "o.exe"
+    source.write_bytes(pe(b"1"))
+    result = gate.publish(
+        source=source, destination=corpus.root / "upx_1/C/a.exe", packer_dir="upx_1",
+        app="a.exe", input_sha256=None if breakage == "no payload" else "0" * 64, **kw)
+    if breakage == "lock":
+        holder.__exit__(None, None, None)
+    assert not result.accepted and result.code == "PACK_SHA_GATE_ERROR"
+    assert corpus.files() == [] and not source.exists()
+
+
+def test_a_failed_log_write_takes_the_file_back(corpus, monkeypatch):
+    gate = corpus.gate()
+    real = sha_gate._append_line
+
+    def full_disk(path, row):
+        if row.get("status") == "published":
+            raise OSError("disk full")
+        real(path, row)
+
+    monkeypatch.setattr(sha_gate, "_append_line", full_disk)
+    assert corpus.publish(gate, "upx_1/C/a.exe", pe(b"1")).code == "PACK_SHA_GATE_ERROR"
+    assert corpus.files() == []
+
+
+def test_gate_does_not_open_without_its_lock(corpus, monkeypatch):
+    (corpus.root / "_audit" / "gate.lock").mkdir(parents=True)
+    with pytest.raises(GateError):
+        corpus.gate()
+
+
+def test_staging_and_audit_folders_are_not_corpus(corpus):
+    for folder in ("temp", "temp_upx", "_temp_build"):
+        path = corpus.root / "s_1" / folder / "a.exe"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(pe(b"1"))
+    for folder in ("_audit", "_quarantine", "_diag", ".qsyncclient"):
+        path = corpus.root / folder / "a.exe"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(pe(b"1"))
+    assert corpus.publish(corpus.gate(), "upx_1/C/a.exe", pe(b"1")).accepted
+
+
+def test_files_that_bypass_the_gate_are_quarantined(corpus):
+    gate = corpus.gate()
+    out = corpus.root / "mew_1"
+    (out / "CR_1.tmp").mkdir(parents=True)
+    (out / "old.exe").write_bytes(pe(b"old"))
+    before = {str(out / "old.exe")}
+    assert corpus.publish(gate, "mew_1/a.exe", pe(b"1")).accepted
+    (out / "CR_1.tmp" / "setup.exe").write_bytes(pe(b"dropped"))
+    assert gate.quarantine_ungated(out, before) == [str(out / "CR_1.tmp" / "setup.exe")]
+    assert corpus.files() == [
+        "_quarantine/ungated/mew_1/CR_1.tmp/setup.exe", "mew_1/a.exe", "mew_1/old.exe"]
+    assert corpus.rows()[-1]["code"] == "PACK_UNGATED_FILE"
+
+
+def test_payloads_and_corpus_are_hashed_once(corpus, monkeypatch):
+    gate = corpus.gate()
+    corpus.publish(gate, "upx_1/C/a.exe", pe(b"1"))
+    hashed = []
+    monkeypatch.setattr(sha_gate, "get_sha256", lambda p: hashed.append(p) or "x")
+    again = corpus.gate()
+    again.prime_inputs(corpus.benign.iterdir())
+    assert hashed == []
+
+
+def test_earlier_rejections_are_only_remembered_for_the_current_run(corpus):
+    gate = corpus.gate()
+    corpus.publish(gate, "upx_1/C/a.exe", b"broken")
+    key = ("upx_1", "C", "a.exe")
+    assert corpus.gate().earlier_rejection(*key) is None
+    since = "2000-01-01T00:00:00+00:00"
+    assert corpus.gate(skip_rejected_since=since).earlier_rejection(*key) == "PACK_INVALID_PE"
+    assert corpus.gate(skip_rejected_since="9999").earlier_rejection(*key) is None
+
+
+def test_debug_log(corpus):
+    gate = corpus.gate(log_debug=True)
     gate._enable_debug_log()
-    handler_count_1 = sum(
-        1 for h in _gate_logger().handlers
-        if getattr(h, "baseFilename", "") == str(audit / "gate.log")
-    )
-    gate._enable_debug_log()
-    handler_count_2 = sum(
-        1 for h in _gate_logger().handlers
-        if getattr(h, "baseFilename", "") == str(audit / "gate.log")
-    )
-    assert handler_count_1 == handler_count_2 == 1
-
-
-def _gate_logger():
-    import logging
-    return logging.getLogger("sha_gate")
-
-def _gate_pair(tmp_path: Path):
-    root = tmp_path / "packed"
-    src = tmp_path / "in.exe"
-    src.write_bytes(b"payload")
-    return root, src
-
-
-def _produce(gate, root: Path, src: Path, packer: str, data: bytes, **kw):
-    out = root / packer / "app.exe"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_bytes(data)
-    return gate.verify_pack(
-        input_path=src, output_path=out, packer_dir=packer, app="app.exe", **kw)
-
-
-def test_concurrent_gates_see_each_others_outputs(tmp_path: Path) -> None:
-    root, src = _gate_pair(tmp_path)
-    cli = ShaGate(root, pipeline="cli")
-    gui = ShaGate(root, pipeline="gui")
-    assert _produce(cli, root, src, "a_1", b"same").accepted
-    assert _produce(gui, root, src, "b_1", b"same").code == "PACK_DUP_ACROSS_PACKERS"
-    assert _produce(gui, root, src, "b_1", b"other").accepted
-    ShaGate(root, pipeline="cli")
-    assert _produce(cli, root, src, "c_1", b"other").code == "PACK_DUP_ACROSS_PACKERS"
-
-
-def test_leftover_upx_intermediates_do_not_block_real_upx_samples(tmp_path: Path) -> None:
-    root, src = _gate_pair(tmp_path)
-    left = root / "upx_scrambler_306_unknown" / "temp_upx" / "app.exe"
-    left.parent.mkdir(parents=True)
-    left.write_bytes(b"plain upx")
-    gate = ShaGate(root, pipeline="cli")
-    assert _produce(gate, root, src, "upx_v5.1.0", b"plain upx").accepted
-
-
-def test_returning_the_staged_file_is_a_passthrough(tmp_path: Path) -> None:
-    root, src = _gate_pair(tmp_path)
-    gate = ShaGate(root, pipeline="cli")
-    stage = hashlib.sha256(b"upx stage").hexdigest()
-    result = _produce(gate, root, src, "h_1", b"upx stage", staged_sha256=stage)
-    assert result.code == "PACK_FAILED_PASSTHROUGH"
+    log = corpus.root / "_audit" / "gate.log"
+    handlers = [h for h in logging.getLogger("sha_gate").handlers
+                if getattr(h, "baseFilename", "") == str(log)]
+    assert len(handlers) == 1
+    corpus.publish(gate, "upx_1/C/a.exe", pe(b"1"))
+    corpus.publish(gate, "upx_1/C/b.exe", b"broken", "b.exe")
+    text = log.read_text(encoding="utf-8")
+    assert "ACCEPT packer=upx_1" in text and "REJECT PACK_INVALID_PE" in text

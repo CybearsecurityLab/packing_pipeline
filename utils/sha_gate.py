@@ -1,33 +1,26 @@
-"""SHA verification gate for packed-sample production.
+"""The only way a packed sample can enter the corpus.
 
-Both the CLI runner (``utils/packer_runner.py``) and the GUI runner
-(``wrapper/gui_runner.py``) call into a single :class:`ShaGate` instance
-per top-level process so a pass-through or a cross-packer duplicate is
-detected at the moment of production rather than after the corpus is
-already published.
+``ShaGate.publish`` moves one staged file into ``packed_sources`` if, and only
+if, it passes every rule:
 
-State model
------------
-- ``_input_shas`` -- SHAs of every input that has been primed or registered
-  in this process. Used to reject an output that equals any input other
-  than the one being packed.
-- ``_published_shas_other_packers`` -- SHAs already published under a
-  *different* ``packer_dir`` in this process. Used to reject cross-packer
-  duplicates.
-- ``_published_shas_current_packer`` -- SHAs already published under the
-  current ``packer_dir``. Same-packer duplicates are intentionally allowed
-  by policy.
-- ``published_shas.jsonl`` -- authoritative cross-process state. Reconciled
-  against the on-disk tree at construction time using ``size`` + ``mtime_ns``
-  so a 30k-file corpus does not require a full rehash on every launch.
-- ``manifest.jsonl`` -- append-only provenance log. One row per
-  ``verify_pack`` call, regardless of accept/reject. Never authoritative.
+- it is a valid PE file;
+- it differs from its own payload, from the file the packer was given, and
+  from every known unpacked payload;
+- no other file in the corpus has the same SHA-256, whatever its packer, test
+  case or payload. The first accepted file wins. When the two files come from
+  different payloads both are invalid: the new one is rejected and the existing
+  one is flagged in the audit log for removal.
 
-The lock guards all state mutation, manifest append, and cache append.
-Hashing happens outside the lock so workers can run in parallel; the
-collision check and state insertion are atomic together. ``gate.lock``
-extends that to other processes on the same corpus: the decision is made
-under an OS file lock after reading the rows they appended since.
+A file keeps its right to its own path, so re-running a job may replace it.
+If the gate cannot decide, nothing is published.
+
+State, under ``packed_sources/_audit``
+--------------------------------------
+- ``published_shas.jsonl`` -- index of the files on disk, reconciled by
+  ``size`` + ``mtime_ns`` at start-up and re-read under ``gate.lock`` before
+  every decision, so concurrent processes see each other's files.
+- ``manifest.jsonl`` -- append-only log with one row per decision.
+- ``benign_shas.json`` -- SHA-256 of every known unpacked payload.
 """
 
 from __future__ import annotations
@@ -36,18 +29,21 @@ import contextlib
 import json
 import logging
 import os
+import shutil
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, NamedTuple
 
 try:
-    from .binary_info import get_sha256
-except ImportError:  # direct-script launch (e.g. `python utils/sha_gate.py`)
-    from binary_info import get_sha256
+    from .binary_info import get_sha256, is_pe_file
+    from .payloads import STAGING_DIRS, PayloadIndex, corpus_relpath
+except ImportError:
+    from binary_info import get_sha256, is_pe_file
+    from payloads import STAGING_DIRS, PayloadIndex, corpus_relpath
 
 try:
     import msvcrt
@@ -64,67 +60,125 @@ except ImportError:
 
 _log = logging.getLogger("sha_gate")
 
-
 # Directories that must never enter the published-output index.
-_EXCLUDED_DIRS = frozenset({
-    ".qsyncclient",
-    "_temp_build",
-    "_audit",
-    "_quarantine",
-    "_diag",
-    "temp",
-    "temp_upx",
-})
+_EXCLUDED_DIRS = STAGING_DIRS | {".qsyncclient", "_audit", "_quarantine", "_diag"}
 
-_LOCK_TIMEOUT = 60.0
+_LOCK_TIMEOUT = 300.0
 
+PASSTHROUGH = "PACK_FAILED_PASSTHROUGH"
+OTHER_INPUT = "PACK_OUTPUT_MATCHES_OTHER_INPUT"
+INVALID_PE = "PACK_INVALID_PE"
+DUPLICATE = "PACK_DUPLICATE_OUTPUT"
+PAYLOAD_CONFLICT = "PACK_SAME_OUTPUT_DIFFERENT_PAYLOADS"
+UNGATED = "PACK_UNGATED_FILE"
+GATE_ERROR = "PACK_SHA_GATE_ERROR"
 
-def _reconcile_one(path: str, size: int, mtime_ns: int, packed_root: Path):
-    """Worker for ``_reconcile_cache``: hash one file and return its row.
-
-    Returns ``(sha, packer_dir, size, mtime_ns)`` matching the format used
-    by the in-memory and on-disk cache, or ``None`` on hash failure.
-    """
-    try:
-        sha = get_sha256(path)
-    except OSError:
-        return None
-    return (sha, _packer_dir_of(path, packed_root), size, mtime_ns)
+FLAGGED = "flagged_for_removal"
 
 
-def _packer_dir_of(path: str, packed_root: Path) -> str:
-    """First path component of ``path`` below ``packed_root``."""
-    try:
-        rel = os.path.relpath(path, packed_root)
-    except ValueError:
-        return ""
-    return rel.replace("\\", "/").split("/", 1)[0]
+class GateError(RuntimeError):
+    """The gate cannot make a decision."""
+
+
+class _Row(NamedTuple):
+    sha: str
+    size: int
+    mtime_ns: int
+    input_sha: str | None
 
 
 @dataclass(frozen=True)
 class GateResult:
-    """Outcome of a single ``verify_pack`` call."""
+    """Outcome of a single ``publish`` call."""
 
     accepted: bool
-    code: str  # "" | "PACK_FAILED_PASSTHROUGH" | "PACK_OUTPUT_MATCHES_OTHER_INPUT" | "PACK_DUP_ACROSS_PACKERS" | "PACK_SHA_GATE_ERROR"
+    code: str
     message: str
     input_sha256: str | None
     output_sha256: str | None
+    duplicate_of: str | None = None
+
+
+@contextlib.contextmanager
+def file_lock(path: Path, timeout: float):
+    """Exclusive lock shared by every process that opens ``path``."""
+    try:
+        f = path.open("a+b")
+    except OSError as e:
+        raise GateError(f"cannot open lock file {path}: {e}") from e
+    with f:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                if msvcrt is not None:
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as e:
+                if time.monotonic() >= deadline:
+                    raise GateError(f"cannot lock {path}: {e}") from e
+                time.sleep(0.02)
+        try:
+            yield
+        finally:
+            if msvcrt is not None:
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def iter_samples(root: str | Path):
+    """Yield the path of every published .exe below ``root``."""
+    for folder, dirs, files in os.walk(root, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if d.lower() not in _EXCLUDED_DIRS)
+        for name in sorted(files):
+            if name.lower().endswith(".exe"):
+                yield os.path.join(folder, name)
+
+
+def _append_line(path: Path, row: dict) -> None:
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def _read_rows(path: Path):
+    try:
+        f = path.open("r", encoding="utf-8")
+    except FileNotFoundError:
+        return
+    with f:
+        for line in f:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict):
+                yield row
 
 
 class ShaGate:
-    """Shared SHA verification gate for the packing pipelines."""
+    """Decides, moves and records every sample. See the module docstring."""
 
     def __init__(
         self,
         packed_root: str | Path,
         *,
         pipeline: str,
+        benign_dir: str | Path | None = None,
         audit_dir: str | Path | None = None,
         log_debug: bool = False,
         hash_workers: int = 8,
+        skip_rejected_since: str | None = None,
     ) -> None:
         self._packed_root = Path(packed_root).resolve()
+        self._benign_dir = (
+            Path(benign_dir)
+            if benign_dir is not None
+            else self._packed_root.parent / "benign_sources" / "x86"
+        )
         self._pipeline = pipeline
         self._hash_workers = max(int(hash_workers), 1)
         self._audit_dir = (
@@ -135,6 +189,7 @@ class ShaGate:
         self._audit_dir.mkdir(parents=True, exist_ok=True)
         self._cache_path = self._audit_dir / "published_shas.jsonl"
         self._manifest_path = self._audit_dir / "manifest.jsonl"
+        self._benign_path = self._audit_dir / "benign_shas.json"
         self._debug_log_path = self._audit_dir / "gate.log"
         self._lock_path = self._audit_dir / "gate.lock"
         # (inode, offset) up to which the on-disk cache has been read.
@@ -145,17 +200,19 @@ class ShaGate:
 
         self._lock = threading.RLock()
         self._input_shas: set[str] = set()
-        self._input_paths_by_sha: dict[str, set[str]] = {}
-        # output_path -> (sha, packer_dir, size, mtime_ns)
-        self._published_index: dict[str, tuple[str, str, int, int]] = {}
+        self._input_cache: dict[tuple[str, int, int], str] = {}
+        self._index: dict[str, _Row] = {}
+        self._paths_by_sha: dict[str, dict[str, None]] = {}
+        self._provenance: dict[tuple[str, str], str] = {}
+        self._flagged: dict[str, str] = {}
+        self._rejected: dict[tuple[str, str, str], str] = {}
 
+        self._payload_names = PayloadIndex(self._load_payloads())
+        self._load_manifest(skip_rejected_since)
         self._reconcile_cache()
 
     def _enable_debug_log(self) -> None:
-        """Attach one append-mode FileHandler at DEBUG level.
-
-        Idempotent: a second call on the same instance is a no-op.
-        """
+        """Attach one append-mode FileHandler at DEBUG level (idempotent)."""
         if any(isinstance(h, logging.FileHandler) and
                Path(getattr(h, "baseFilename", "")) == self._debug_log_path
                for h in _log.handlers):
@@ -169,528 +226,458 @@ class ShaGate:
         _log.addHandler(handler)
         _log.setLevel(logging.DEBUG)
 
-    # -- public API ----------------------------------------------------------
+
+    def _load_payloads(self) -> dict[str, str]:
+        """Hash every payload, reusing ``benign_shas.json`` by size + mtime.
+
+        Rows of payloads that are no longer on disk stay: their bytes are
+        still an unpacked program.
+        """
+        try:
+            known = json.loads(self._benign_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            known = {}
+        before = dict(known)
+        if self._benign_dir.is_dir():
+            for entry in sorted(self._benign_dir.iterdir()):
+                if not (entry.is_file() and entry.name.lower().endswith(".exe")):
+                    continue
+                try:
+                    st = entry.stat()
+                    row = known.get(entry.name)
+                    if row and (row["size"], row["mtime_ns"]) == (st.st_size, st.st_mtime_ns):
+                        sha = row["sha256"]
+                    else:
+                        sha = get_sha256(entry)
+                except OSError as e:
+                    _log.warning("payload hash failed  path=%s  error=%s", entry, e)
+                    continue
+                known[entry.name] = {
+                    "sha256": sha, "size": st.st_size, "mtime_ns": st.st_mtime_ns,
+                }
+                self._input_cache[(str(entry), st.st_size, st.st_mtime_ns)] = sha
+        if known != before:
+            tmp = self._benign_path.with_name(f"benign_shas.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(known, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, self._benign_path)
+        for row in (*before.values(), *known.values()):
+            self._input_shas.add(row["sha256"])
+        return {name: row["sha256"] for name, row in known.items()}
+
+    def add_input(self, path: str | Path) -> str:
+        """Register one unpacked payload. Returns its SHA-256."""
+        st = os.stat(path)
+        key = (str(path), st.st_size, st.st_mtime_ns)
+        with self._lock:
+            sha = self._input_cache.get(key)
+        if sha is None:
+            sha = get_sha256(path)
+        with self._lock:
+            self._input_cache[key] = sha
+            self._input_shas.add(sha)
+        return sha
 
     def prime_inputs(self, paths: Iterable[str | Path]) -> dict[str, str]:
-        """Hash a batch of inputs upfront so an output cannot equal any
-        input later in the batch."""
+        """Register a batch of payloads before any of them is packed."""
         result: dict[str, str] = {}
         for p in paths:
             try:
-                sha = self.add_input(p)
+                result[str(p)] = self.add_input(p)
             except OSError as e:
                 _log.warning("input hash failed  path=%s  error=%s", p, e)
-                continue
-            result[str(p)] = sha
         return result
 
-    def add_input(self, path: str | Path) -> str:
-        """Register one input. Returns its SHA-256."""
-        path = Path(path)
-        sha = get_sha256(path)
-        with self._lock:
-            self._input_shas.add(sha)
-            self._input_paths_by_sha.setdefault(sha, set()).add(str(path))
-        return sha
 
-    def verify_pack(
+    def publish(
         self,
         *,
-        input_path: str | Path,
-        output_path: str | Path,
+        source: str | Path,
+        destination: str | Path,
         packer_dir: str,
         app: str,
-        input_sha256: str | None = None,
+        input_sha256: str,
         staged_sha256: str | None = None,
     ) -> GateResult:
-        """Verify one packed artifact against the gate.
+        """Move ``source`` to ``destination`` if it passes every rule.
 
         ``input_sha256`` identifies the payload. ``staged_sha256`` is the file
-        the packer was really given when that differs from the payload (e.g. a
-        UPX stage); returning it unchanged is a pass-through too.
-
-        Returns a :class:`GateResult`. When ``accepted`` is ``False`` the
-        caller is responsible for removing ``output_path`` (the gate also
-        attempts a best-effort ``unlink`` so a missed caller cleanup does
-        not leave bad artifacts on disk).
+        the packer was really given, when that may differ from the payload.
+        ``source`` never survives a rejection.
         """
-        output_path = Path(output_path)
-        if input_sha256 is None:
-            try:
-                input_sha256 = get_sha256(input_path)
-            except OSError as e:
-                return self._gate_error(
-                    packer_dir, app, output_path, input_sha256=None,
-                    output_sha256=None,
-                    reason=f"input hash failed: {e}",
-                )
-
-        try:
-            output_sha256 = get_sha256(output_path)
-        except OSError as e:
-            return self._gate_error(
-                packer_dir, app, output_path, input_sha256,
-                output_sha256=None,
-                reason=f"output hash failed: {e}",
-            )
-
-        # Locks hold for the entire decision so two workers or two processes
-        # cannot race into the same SHA being accepted under different packers.
-        with self._lock, self._process_lock():
-            self._read_new_cache_rows()
-            existing_packers = self._other_packers_for_sha(output_sha256, packer_dir)
-
-            if output_sha256 in (input_sha256, staged_sha256):
-                return self._reject(
-                    "PACK_FAILED_PASSTHROUGH",
-                    packer_dir, app, output_path,
-                    input_sha256, output_sha256,
-                    "sha_out equals sha_in",
-                    None,
-                )
-
-            # The current input is in self._input_shas, so check the
-            # *other* inputs explicitly to avoid the trivial self-match.
-            other_inputs = self._input_shas - {input_sha256}
-            if output_sha256 in other_inputs:
-                return self._reject(
-                    "PACK_OUTPUT_MATCHES_OTHER_INPUT",
-                    packer_dir, app, output_path,
-                    input_sha256, output_sha256,
-                    "sha_out equals another batch input",
-                    None,
-                )
-
-            if existing_packers:
-                return self._reject(
-                    "PACK_DUP_ACROSS_PACKERS",
-                    packer_dir, app, output_path,
-                    input_sha256, output_sha256,
-                    "sha_out already published under a different packer",
-                    sorted(existing_packers),
-                )
-
-            self._publish(output_path, output_sha256, packer_dir)
-            self._append_manifest(
-                accepted=True,
-                packer_dir=packer_dir,
-                app=app,
-                output_path=output_path,
-                input_sha256=input_sha256,
-                output_sha256=output_sha256,
-                code="",
-                reason=None,
-            )
-            _log.debug(
-                "ACCEPT packer=%s app=%s input_sha=%s output_sha=%s",
-                packer_dir, app, input_sha256, output_sha256,
-            )
-            return GateResult(
-                accepted=True,
-                code="",
-                message="",
-                input_sha256=input_sha256,
-                output_sha256=output_sha256,
-            )
-
-    # -- internals -----------------------------------------------------------
-
-    def _other_packers_for_sha(self, sha: str, current_packer_dir: str) -> set[str]:
-        out: set[str] = set()
-        for path, (s, pdir, _size, _mtime) in self._published_index.items():
-            if s == sha and pdir != current_packer_dir:
-                out.add(pdir)
-        return out
-
-    def _publish(self, output_path: Path, sha: str, packer_dir: str) -> None:
-        try:
-            st = output_path.stat()
-            size = st.st_size
-            mtime_ns = st.st_mtime_ns
-        except OSError:
-            size = -1
-            mtime_ns = -1
-        key = str(output_path)
-        self._published_index[key] = (sha, packer_dir, size, mtime_ns)
-        self._append_cache_row(key, sha, packer_dir, size, mtime_ns)
-
-    def _reject(
-        self,
-        code: str,
-        packer_dir: str,
-        app: str,
-        output_path: Path,
-        input_sha256: str | None,
-        output_sha256: str | None,
-        reason: str,
-        existing_packers: list[str] | None,
-    ) -> GateResult:
-        # Best-effort delete; a missed cleanup is the caller's problem but
-        # the gate also tries so a single-orphan artifact cannot survive.
-        try:
-            output_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        if existing_packers:
-            message = (
-                f"{code} packer={packer_dir} app={json.dumps(app, ensure_ascii=False)} "
-                f"sha={output_sha256} existing_packers={','.join(existing_packers)}"
-            )
-        else:
-            message = (
-                f"{code} packer={packer_dir} app={json.dumps(app, ensure_ascii=False)} "
-                f"sha={output_sha256}"
-            )
-        self._append_manifest(
-            accepted=False,
-            packer_dir=packer_dir,
-            app=app,
-            output_path=output_path,
-            input_sha256=input_sha256,
-            output_sha256=output_sha256,
-            code=code,
-            reason=reason,
-        )
-        _log.debug(
-            "REJECT code=%s packer=%s app=%s input_sha=%s output_sha=%s reason=%s",
-            code, packer_dir, app, input_sha256, output_sha256, reason,
-        )
-        return GateResult(
-            accepted=False,
-            code=code,
-            message=message,
-            input_sha256=input_sha256,
-            output_sha256=output_sha256,
-        )
-
-    def _gate_error(
-        self,
-        packer_dir: str,
-        app: str,
-        output_path: Path,
-        input_sha256: str | None,
-        output_sha256: str | None,
-        reason: str,
-    ) -> GateResult:
-        try:
-            output_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        message = (
-            f"PACK_SHA_GATE_ERROR packer={packer_dir} "
-            f"app={json.dumps(app, ensure_ascii=False)} error={json.dumps(reason, ensure_ascii=False)}"
-        )
-        self._append_manifest(
-            accepted=False,
-            packer_dir=packer_dir,
-            app=app,
-            output_path=output_path,
-            input_sha256=input_sha256,
-            output_sha256=output_sha256,
-            code="PACK_SHA_GATE_ERROR",
-            reason=reason,
-        )
-        _log.debug(
-            "GATE_ERROR packer=%s app=%s reason=%s", packer_dir, app, reason,
-        )
-        return GateResult(
-            accepted=False,
-            code="PACK_SHA_GATE_ERROR",
-            message=message,
-            input_sha256=input_sha256,
-            output_sha256=output_sha256,
-        )
-
-    # -- cache + manifest IO -------------------------------------------------
-
-    @contextlib.contextmanager
-    def _process_lock(self):
-        """Exclusive lock shared by every process that uses this audit dir."""
-        with self._lock_path.open("a+b") as f:
-            deadline = time.monotonic() + _LOCK_TIMEOUT
-            held = False
-            while not held:
-                try:
-                    if msvcrt is not None:
-                        f.seek(0)
-                        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-                    else:
-                        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    held = True
-                except OSError as e:
-                    if time.monotonic() >= deadline:
-                        _log.warning("gate lock unavailable, continuing without it: %s", e)
-                        break
-                    time.sleep(0.02)
-            try:
-                yield
-            finally:
-                if held:
-                    if msvcrt is not None:
-                        f.seek(0)
-                        msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
-                    else:
-                        fcntl.flock(f, fcntl.LOCK_UN)
-
-    def _read_new_cache_rows(self) -> None:
-        """Merge cache rows that other processes wrote since the last read."""
-        try:
-            st = os.stat(self._cache_path)
-            inode, offset = self._cache_pos
-            if st.st_ino != inode or st.st_size < offset:
-                offset = 0
-            if st.st_size == offset:
-                return
-            with self._cache_path.open("rb") as f:
-                f.seek(offset)
-                data = f.read()
-        except OSError:
-            return
-        for line in data.splitlines():
-            try:
-                row = json.loads(line)
-                self._published_index[row["path"]] = (
-                    row["sha256"],
-                    row["packer_dir"],
-                    int(row["size"]),
-                    int(row["mtime_ns"]),
-                )
-            except (KeyError, TypeError, ValueError):
-                continue
-        self._cache_pos = (st.st_ino, offset + len(data))
-
-    def _append_cache_row(
-        self, path: str, sha: str, packer_dir: str, size: int, mtime_ns: int,
-    ) -> None:
-        row = {
-            "path": path,
-            "sha256": sha,
-            "size": size,
-            "mtime_ns": mtime_ns,
-            "packer_dir": packer_dir,
-        }
-        with self._cache_path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(row, ensure_ascii=False) + "\n")
-
-    def _append_manifest(
-        self,
-        *,
-        accepted: bool,
-        packer_dir: str,
-        app: str,
-        output_path: Path,
-        input_sha256: str | None,
-        output_sha256: str | None,
-        code: str,
-        reason: str | None,
-    ) -> None:
-        row = {
-            "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "pipeline": self._pipeline,
-            "status": "published" if accepted else "rejected",
-            "reason": reason,
-            "code": code,
+        source = Path(source)
+        job = {
             "packer_dir": packer_dir,
             "app": app,
             "input_sha256": input_sha256,
-            "output_sha256": output_sha256,
-            "output_path": str(output_path),
+            "output_sha256": None,
         }
-        with self._manifest_path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(row, ensure_ascii=False) + "\n")
-
-    # -- reconciliation ------------------------------------------------------
-
-    def _reconcile_cache(self) -> None:
-        """Load ``published_shas.jsonl``, then walk the packed tree once.
-        Rows whose ``size`` and ``mtime_ns`` still match keep their cached
-        SHA; changed/missing rows are rehashed or dropped. The reconciled
-        cache is rewritten atomically.
-        """
-        cached: dict[str, tuple[str, str, int, int]] = {}
-        if self._cache_path.exists():
-            try:
-                with self._cache_path.open("r", encoding="utf-8") as f:
-                    for line in f:
-                        line = line.strip()
-                        if not line:
-                            continue
-                        try:
-                            row = json.loads(line)
-                        except json.JSONDecodeError:
-                            continue
-                        path = row.get("path")
-                        if not path:
-                            continue
-                        try:
-                            cached[path] = (
-                                row["sha256"],
-                                row.get("packer_dir", ""),
-                                int(row.get("size", -1)),
-                                int(row.get("mtime_ns", -1)),
-                            )
-                        except (KeyError, TypeError, ValueError):
-                            continue
-            except OSError:
-                cached = {}
-
-        live_paths: set[str] = set()
-        for root, dirs, files in os.walk(self._packed_root, followlinks=False):
-            dirs[:] = sorted(
-                d for d in dirs if d.lower() not in _EXCLUDED_DIRS
+        try:
+            destination = Path(destination).parent.resolve() / Path(destination).name
+            job["output_path"] = str(destination)
+            if not input_sha256:
+                raise GateError("no payload hash")
+            st = source.stat()
+            sha = get_sha256(source)
+            job["output_sha256"] = sha
+            with self._lock, file_lock(self._lock_path, _LOCK_TIMEOUT):
+                if not is_pe_file(source):
+                    return self._reject(source, job, INVALID_PE, "not a valid PE file")
+                self._read_new_cache_rows()
+                refusal = self._refusal(
+                    sha, str(destination), input_sha256, staged_sha256
+                )
+                if refusal:
+                    return self._reject(source, job, *refusal)
+                now = source.stat()
+                if (now.st_size, now.st_mtime_ns) != (st.st_size, st.st_mtime_ns):
+                    raise GateError("output changed while it was being checked")
+                self._accept(source, destination, sha, job)
+        except Exception as e:
+            return self._reject(
+                source, job, GATE_ERROR, f"{type(e).__name__}: {e}"
             )
-            for fname in sorted(files):
-                if not fname.lower().endswith(".exe"):
-                    continue
-                full = Path(root) / fname
-                live_paths.add(str(full))
+        _log.debug("ACCEPT packer=%s app=%s input_sha=%s output_sha=%s",
+                   packer_dir, app, input_sha256, sha)
+        return GateResult(True, "", "", input_sha256, sha)
 
-        # Bootstrap: if nas_cleanup's inventory.state.json exists alongside
-        # the gate's own cache, pre-populate with its rows so a first run
-        # on a corpus that was already inventoried does not re-hash 27k
-        # files. Rows are validated against current size+mtime before use.
-        cleanup_state = self._audit_dir / "inventory.state.json"
-        if cleanup_state.exists():
-            try:
-                with cleanup_state.open("r", encoding="utf-8") as f:
-                    cleanup_data = json.load(f)
-                for rel, row in cleanup_data.items():
-                    full = str(self._packed_root / rel.replace("/", os.sep))
-                    if full not in live_paths:
-                        continue
-                    try:
-                        cached[full] = (
-                            row["sha256"],
-                            row.get("packer_dir", ""),
-                            int(row.get("size", -1)),
-                            int(row.get("mtime_ns", -1)),
-                        )
-                    except (KeyError, TypeError, ValueError):
-                        continue
-            except (OSError, json.JSONDecodeError):
-                pass
+    def _refusal(self, sha, destination, input_sha, staged_sha):
+        """``(code, reason, duplicate_of)`` if the file must not be published."""
+        if sha in (input_sha, staged_sha):
+            return PASSTHROUGH, "output equals the packer's input", None
+        if sha in self._input_shas:
+            return OTHER_INPUT, "output equals a known unpacked payload", None
+        if sha in self._flagged:
+            return (
+                PAYLOAD_CONFLICT,
+                "these bytes were already produced for different payloads",
+                self._flagged[sha],
+            )
+        twins = self._live_twins(sha, destination)
+        if not twins:
+            return None
+        payloads = {path: self._payload_of(path) for path in twins}
+        if any(p is not None and p != input_sha for p in payloads.values()):
+            for path in twins:
+                self._flag(path, sha, payloads[path], destination)
+            return (
+                PAYLOAD_CONFLICT,
+                "same output as a file made from a different payload",
+                twins[0],
+            )
+        reason = "same output already published"
+        if None in payloads.values():
+            reason += " (payload of the existing file is unknown)"
+        return DUPLICATE, reason, twins[0]
 
-        # Stat every live file once, then split into "use cache" vs
-        # "needs hash" buckets without hashing yet.
-        to_hash: list[tuple[str, int, int]] = []
-        from_cache = 0
-        for path in live_paths:
+    def _live_twins(self, sha: str, destination: str) -> list[str]:
+        """Other corpus files that really hold these bytes right now."""
+        own = os.path.normcase(destination)
+        twins = []
+        for path in list(self._paths_by_sha.get(sha, ())):
+            if os.path.normcase(path) == own:
+                continue
+            row = self._index[path]
             try:
                 st = os.stat(path)
-                size = st.st_size
-                mtime_ns = st.st_mtime_ns
-            except OSError:
+            except FileNotFoundError:
+                self._forget(path)
                 continue
-            cached_row = cached.get(path)
-            if (
-                cached_row is not None
-                and cached_row[2] == size
-                and cached_row[3] == mtime_ns
-            ):
-                from_cache += 1
-            else:
-                to_hash.append((path, size, mtime_ns))
+            if (st.st_size, st.st_mtime_ns) != (row.size, row.mtime_ns):
+                current = get_sha256(path)
+                self._remember(path, _Row(current, st.st_size, st.st_mtime_ns, None))
+                if current != sha:
+                    continue
+            twins.append(path)
+        return twins
 
-        _log.info(
-            "gate reconcile  total=%d  cache_hits=%d  to_hash=%d",
-            len(live_paths), from_cache, len(to_hash),
+    def _payload_of(self, path: str) -> str | None:
+        """SHA-256 of the payload an existing corpus file was made from."""
+        row = self._index[path]
+        if row.input_sha:
+            return row.input_sha
+        rel = self._rel(path)
+        logged = self._provenance.get((rel, row.sha))
+        if logged in self._input_shas:
+            return logged
+        return self._payload_names.resolve(rel)
+
+    def _flag(self, path, sha, payload, conflicting) -> None:
+        self._flagged[sha] = path
+        parts = self._rel(path).split("/")
+        _append_line(self._manifest_path, self._manifest_row(
+            FLAGGED,
+            {
+                "packer_dir": parts[0],
+                "app": parts[-1],
+                "input_sha256": payload,
+                "output_sha256": sha,
+                "output_path": path,
+            },
+            PAYLOAD_CONFLICT,
+            "same output was produced for different payloads",
+            conflicting,
+        ))
+        _log.warning("FLAG path=%s sha=%s also produced as %s", path, sha, conflicting)
+
+    def _accept(self, source: Path, destination: Path, sha: str, job: dict) -> None:
+        for log in (self._cache_path, self._manifest_path):
+            with log.open("a", encoding="utf-8"):
+                pass
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.replace(source, destination)
+        except OSError:
+            partial = destination.with_name(destination.name + ".partial")
+            shutil.copyfile(source, partial)
+            if get_sha256(partial) != sha:
+                partial.unlink()
+                raise GateError("copy into the corpus is corrupt")
+            os.replace(partial, destination)
+            source.unlink()
+        try:
+            st = destination.stat()
+            row = _Row(sha, st.st_size, st.st_mtime_ns, job["input_sha256"])
+            _append_line(self._cache_path, self._cache_row(str(destination), row))
+            _append_line(self._manifest_path, self._manifest_row("published", job))
+        except BaseException:
+            destination.unlink(missing_ok=True)
+            self._forget(str(destination))
+            raise
+        self._remember(str(destination), row)
+
+    def _reject(self, source, job, code, reason, duplicate_of=None) -> GateResult:
+        try:
+            source.unlink(missing_ok=True)
+        except OSError as e:
+            _log.warning("could not remove rejected file %s: %s", source, e)
+        message = (
+            f"{code} packer={job['packer_dir']} "
+            f"app={json.dumps(job['app'], ensure_ascii=False)} "
+            f"sha={job['output_sha256']} reason={json.dumps(reason, ensure_ascii=False)}"
+        )
+        if duplicate_of:
+            message += f" duplicate_of={json.dumps(duplicate_of, ensure_ascii=False)}"
+        try:
+            with self._lock:
+                _append_line(self._manifest_path, self._manifest_row(
+                    "rejected", job, code, reason, duplicate_of))
+        except OSError as e:
+            _log.error("could not log rejection: %s", e)
+        _log.debug("REJECT %s input_sha=%s", message, job["input_sha256"])
+        return GateResult(
+            False, code, message, job["input_sha256"], job["output_sha256"], duplicate_of
         )
 
-        # Hash the misses in parallel so the first-time-ever reconcile on
-        # a 27k-file corpus doesn't take hours. Lock is unnecessary -- each
-        # result writes to its own key in `fresh` and is merged below.
-        fresh: dict[str, tuple[str, str, int, int]] = {}
-        if to_hash:
-            with ThreadPoolExecutor(max_workers=self._hash_workers) as pool:
-                futs = {
-                    pool.submit(_reconcile_one, path, size, mtime_ns, self._packed_root): path
-                    for path, size, mtime_ns in to_hash
-                }
-                with tqdm(
-                    total=len(to_hash),
-                    desc="gate-reconcile",
-                    unit="file",
-                    leave=False,
-                ) as bar:
-                    for fut in as_completed(futs):
-                        r = fut.result()
-                        if r is not None:
-                            fresh[futs[fut]] = r
-                        bar.update(1)
-        else:
-            print(f"[*] Gate cache hit on all {from_cache} file(s) (no reconcile needed).")
+    def quarantine_ungated(
+        self, output_dir: str | Path, known_before: Iterable[str]
+    ) -> list[str]:
+        """Move new samples that did not come through ``publish`` out of the corpus.
 
-        reconciled: dict[str, tuple[str, str, int, int]] = {}
-        for path in live_paths:
-            cached_row = cached.get(path)
-            try:
-                st = os.stat(path)
-                size = st.st_size
-                mtime_ns = st.st_mtime_ns
-            except OSError:
-                continue
-            if (
-                cached_row is not None
-                and cached_row[2] == size
-                and cached_row[3] == mtime_ns
-            ):
-                reconciled[path] = (
-                    cached_row[0],
-                    _packer_dir_of(path, self._packed_root),
-                    size,
-                    mtime_ns,
-                )
-            elif path in fresh:
-                reconciled[path] = fresh[path]
+        Packers, and programs they start, can write next to their input. Only
+        files that are absent from ``known_before`` and from the index move.
+        """
+        output_dir = Path(output_dir).resolve()
+        known = {os.path.normcase(p) for p in known_before}
+        moved = []
+        with self._lock, file_lock(self._lock_path, _LOCK_TIMEOUT):
+            self._read_new_cache_rows()
+            known |= {os.path.normcase(p) for p in self._index}
+            for path in list(iter_samples(output_dir)):
+                if os.path.normcase(path) in known:
+                    continue
+                rel = self._rel(path)
+                if rel.startswith("..") or os.path.isabs(rel):
+                    rel = os.path.relpath(path, output_dir)
+                target = self._packed_root / "_quarantine" / "ungated" / rel
+                n = 0
+                while target.exists():
+                    n += 1
+                    target = target.with_name(f"{Path(rel).stem}_{n}{Path(rel).suffix}")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                sha = get_sha256(path)
+                shutil.move(path, target)
+                _append_line(self._manifest_path, self._manifest_row(
+                    "rejected",
+                    {
+                        "packer_dir": self._rel(path).split("/", 1)[0],
+                        "app": os.path.basename(path),
+                        "input_sha256": None,
+                        "output_sha256": sha,
+                        "output_path": path,
+                    },
+                    UNGATED, f"moved to {target}",
+                ))
+                moved.append(path)
+        return moved
 
-        with self._process_lock():
-            self._rewrite_cache(reconciled, live_paths)
+    def earlier_rejection(self, packer_dir: str, test_case: str, app: str) -> str | None:
+        """Code this job was rejected with since ``skip_rejected_since``."""
+        return self._rejected.get((packer_dir, test_case, app))
 
-    def _rewrite_cache(
-        self,
-        reconciled: dict[str, tuple[str, str, int, int]],
-        live_paths: set[str],
-    ) -> None:
-        # Keep what another process published after the walk above.
-        self._published_index = {}
-        self._read_new_cache_rows()
-        for path, row in self._published_index.items():
-            if path in live_paths:
-                continue
-            try:
-                st = os.stat(path)
-            except OSError:
-                continue
-            if (st.st_size, st.st_mtime_ns) == row[2:]:
-                rel = os.path.relpath(path, self._packed_root).replace("\\", "/")
-                if not any(p.lower() in _EXCLUDED_DIRS for p in rel.split("/")):
-                    reconciled[path] = row
 
-        self._published_index = reconciled
-
-        # Rewrite cache atomically.
-        tmp = self._cache_path.with_suffix(".jsonl.tmp")
+    def _rel(self, path: str) -> str:
         try:
+            return os.path.relpath(path, self._packed_root).replace("\\", "/")
+        except ValueError:
+            return path.replace("\\", "/")
+
+    def _test_case(self, output_path: str) -> str:
+        return "/".join(self._rel(output_path).split("/")[1:-1])
+
+    def _remember(self, path: str, row: _Row) -> None:
+        self._forget(path)
+        self._index[path] = row
+        self._paths_by_sha.setdefault(row.sha, {})[path] = None
+
+    def _forget(self, path: str) -> None:
+        row = self._index.pop(path, None)
+        if row is not None:
+            self._paths_by_sha.get(row.sha, {}).pop(path, None)
+
+    def _cache_row(self, path: str, row: _Row) -> dict:
+        return {
+            "path": path,
+            "sha256": row.sha,
+            "size": row.size,
+            "mtime_ns": row.mtime_ns,
+            "packer_dir": self._rel(path).split("/", 1)[0],
+            "input_sha256": row.input_sha,
+        }
+
+    @staticmethod
+    def _parse_cache_row(row: dict) -> tuple[str, _Row] | None:
+        try:
+            return row["path"], _Row(
+                row["sha256"], int(row["size"]), int(row["mtime_ns"]),
+                row.get("input_sha256"),
+            )
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def _manifest_row(self, status, job, code="", reason=None, duplicate_of=None) -> dict:
+        output_path = job.get("output_path", "")
+        return {
+            "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "pipeline": self._pipeline,
+            "status": status,
+            "reason": reason,
+            "code": code,
+            "packer_dir": job["packer_dir"],
+            "test_case": self._test_case(output_path) if output_path else "",
+            "app": job["app"],
+            "input_sha256": job["input_sha256"],
+            "output_sha256": job["output_sha256"],
+            "output_path": output_path,
+            "duplicate_of": duplicate_of,
+        }
+
+    def _load_manifest(self, skip_rejected_since: str | None) -> None:
+        for row in _read_rows(self._manifest_path):
+            status = row.get("status")
+            sha = row.get("output_sha256")
+            path = row.get("output_path") or ""
+            if status == "published":
+                rel = corpus_relpath(path, row.get("packer_dir"))
+                if rel and row.get("input_sha256"):
+                    self._provenance[(rel, sha)] = row["input_sha256"]
+            elif status == FLAGGED:
+                self._flagged[sha] = path
+            if skip_rejected_since and row.get("timestamp", "") >= skip_rejected_since:
+                key = (row.get("packer_dir"), row.get("test_case"), row.get("app"))
+                if status == "published":
+                    self._rejected.pop(key, None)
+                elif status == "rejected" and row.get("code") not in (GATE_ERROR, UNGATED):
+                    self._rejected[key] = row.get("code")
+
+    def _read_new_cache_rows(self) -> None:
+        """Merge cache rows that other processes wrote since the last read."""
+        inode, offset = self._cache_pos
+        try:
+            st = os.stat(self._cache_path)
+        except FileNotFoundError:
+            return
+        if st.st_ino != inode or st.st_size < offset:
+            offset = 0
+        if st.st_size == offset:
+            return
+        with self._cache_path.open("rb") as f:
+            f.seek(offset)
+            data = f.read()
+        for line in data.splitlines():
+            try:
+                parsed = self._parse_cache_row(json.loads(line))
+            except ValueError:
+                continue
+            if parsed:
+                self._remember(*parsed)
+        self._cache_pos = (st.st_ino, offset + len(data))
+
+    def _reconcile_cache(self) -> None:
+        """Index the files on disk, hashing only new or changed ones."""
+        cached: dict[str, _Row] = {}
+        for row in _read_rows(self._cache_path):
+            parsed = self._parse_cache_row(row)
+            if parsed:
+                cached[parsed[0]] = parsed[1]
+
+        try:
+            state = json.loads(
+                (self._audit_dir / "inventory.state.json").read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError):
+            state = {}
+        for rel, row in state.items():
+            full = str(self._packed_root / rel.replace("/", os.sep))
+            parsed = self._parse_cache_row({**row, "path": full})
+            if parsed and full not in cached:
+                cached[full] = parsed[1]
+
+        live: dict[str, _Row] = {}
+        to_hash = []
+        for path in iter_samples(self._packed_root):
+            try:
+                st = os.stat(path)
+            except FileNotFoundError:
+                continue
+            row = cached.get(path)
+            if row and (row.size, row.mtime_ns) == (st.st_size, st.st_mtime_ns):
+                live[path] = row
+            else:
+                to_hash.append((path, st.st_size, st.st_mtime_ns))
+        _log.info("gate reconcile  cache_hits=%d  to_hash=%d", len(live), len(to_hash))
+
+        with ThreadPoolExecutor(max_workers=self._hash_workers) as pool:
+            futures = {pool.submit(get_sha256, item[0]): item for item in to_hash}
+            for future in tqdm(
+                as_completed(futures), total=len(futures),
+                desc="gate-reconcile", unit="file", leave=False,
+            ):
+                path, size, mtime_ns = futures[future]
+                try:
+                    live[path] = _Row(future.result(), size, mtime_ns, None)
+                except FileNotFoundError:
+                    continue
+
+        with file_lock(self._lock_path, _LOCK_TIMEOUT):
+            self._read_new_cache_rows()
+            newer = {p: r for p, r in self._index.items() if p not in live}
+            self._index, self._paths_by_sha = {}, {}
+            for path in sorted(live):
+                self._remember(path, live[path])
+            for path, row in newer.items():
+                try:
+                    st = os.stat(path)
+                except OSError:
+                    continue
+                parts = self._rel(path).lower().split("/")
+                if (st.st_size, st.st_mtime_ns) == (row.size, row.mtime_ns) and not (
+                    _EXCLUDED_DIRS & set(parts)
+                ):
+                    self._remember(path, row)
+            tmp = self._cache_path.with_suffix(".jsonl.tmp")
             with tmp.open("w", encoding="utf-8") as f:
-                for path, (sha, packer_dir, size, mtime_ns) in sorted(reconciled.items()):
-                    f.write(json.dumps(
-                        {
-                            "path": path,
-                            "sha256": sha,
-                            "size": size,
-                            "mtime_ns": mtime_ns,
-                            "packer_dir": packer_dir,
-                        },
-                        ensure_ascii=False,
-                    ) + "\n")
+                for path, row in self._index.items():
+                    f.write(json.dumps(self._cache_row(path, row), ensure_ascii=False) + "\n")
             os.replace(tmp, self._cache_path)
             st = os.stat(self._cache_path)
             self._cache_pos = (st.st_ino, st.st_size)
-        except OSError:
-            # Cache rewrite failure is non-fatal -- the in-memory index is
-            # authoritative for this process; just leave the on-disk cache
-            # in its previous state.
-            try:
-                tmp.unlink()
-            except OSError:
-                pass

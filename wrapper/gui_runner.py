@@ -3,7 +3,6 @@ GUI Wrapper Runner
 Scans benign_sources/x86 directory and runs appropriate GUI packers on compatible files
 """
 
-import os
 import sys
 import re
 import shutil
@@ -21,19 +20,26 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 try:
-    from utils.binary_info import is_pe_file
-    from utils.packer_runner import assign_output_names, sanitize_filename
-    from utils.sha_gate import ShaGate
+    from utils.binary_info import get_sha256
+    from utils.packer_runner import (
+        assign_output_names,
+        sanitize_filename,
+        write_json_report,
+    )
+    from utils.sha_gate import GateError, ShaGate, file_lock, iter_samples
 except ImportError:
-    from binary_info import is_pe_file
-    from packer_runner import assign_output_names, sanitize_filename
-    from sha_gate import ShaGate
+    from binary_info import get_sha256
+    from packer_runner import (
+        assign_output_names,
+        sanitize_filename,
+        write_json_report,
+    )
+    from sha_gate import GateError, ShaGate, file_lock, iter_samples
 
 from base_gui import (
+    PublishJob,
     BaseGUI,
     close_all_windows,
-    clear_last_moved_output,
-    consume_last_moved_output,
 )
 from asm_guard import AsmGuard
 from alienyze_protector import AlienyzeProtector
@@ -161,7 +167,7 @@ class GUIWrapperRunner:
         source_dir: str,
         main_dir: str,
         yaml_path: str,
-        sha_gate: Optional[object] = None,
+        sha_gate: ShaGate,
     ):
         """
         Initialize the GUI Wrapper Runner
@@ -170,8 +176,10 @@ class GUIWrapperRunner:
             source_dir: Directory containing files to pack (e.g., benign_sources/x86)
             main_dir: Main project directory
             yaml_path: Path to packer_corpus.yaml
-            sha_gate: Optional ShaGate instance shared with the CLI runner.
+            sha_gate: The gate every sample is published through.
         """
+        if sha_gate is None:
+            raise GateError("GUIWrapperRunner needs a SHA gate")
         self.source_dir = Path(source_dir).resolve()
         self.main_dir = Path(main_dir).resolve()
         self.yaml_path = Path(yaml_path).resolve()
@@ -180,6 +188,7 @@ class GUIWrapperRunner:
         # One row per packer batch, accumulated across the whole run (including
         # partial rows recorded on Ctrl+C) and printed by print_final_report.
         self.report_rows = []
+        self.report_json = None
 
         # Validate paths
         if not self.source_dir.exists():
@@ -1484,63 +1493,28 @@ class GUIWrapperRunner:
         # Copy input file to temp directory inside output directory.
         temp_file = self.copy_to_temp(file_path, output_dir, output_name)
 
-        # The SHA gate needs an input SHA that does not change after the
-        # wrapper runs (the GUI packer frequently modifies or moves the
-        # temp copy in place). Hash it immediately while its bytes are
-        # guaranteed to be the pre-pack input.
-        input_sha = (
-            self.sha_gate.add_input(temp_file)
-            if self.sha_gate is not None
-            else None
-        )
+        input_sha = self.sha_gate.add_input(file_path)
+        staged_sha = get_sha256(temp_file)
+        samples_before = set(iter_samples(output_dir.resolve()))
 
-        # Clear any stale thread-local path from a previous wrapper call
-        # so we only consume the move THIS call performs.
-        clear_last_moved_output()
-
-        wrapper_ok = packer_methods[packer_name](
-            temp_file,
-            packer_config=packer_config,
-            output_dir=output_dir,
-        )
-
-        if not wrapper_ok:
-            return False
-
-        final_path = consume_last_moved_output()
-        if final_path is None:
-            if self.sha_gate is not None:
-                print(
-                    f"[ERROR] [PACK_SHA_GATE_ERROR] packer={packer_name} "
-                    f"app={file_path.name}: wrapper reported success without a "
-                    f"final output path"
-                )
-            return False
-
-        if not is_pe_file(final_path):
-            print(f"[ERROR] Output is not a valid PE file: {final_path}")
-            Path(final_path).unlink(missing_ok=True)
-            return False
-
-        if self.sha_gate is None:
-            return True
-
-        result = self.sha_gate.verify_pack(
-            input_path=temp_file,
-            input_sha256=input_sha,
-            output_path=final_path,
-            packer_dir=self.get_packer_directory_name(packer_name),
-            app=temp_file.name,
-        )
-        if result.accepted:
-            return True
-
-        print(f"[ERROR] [GATE] {result.message}")
         try:
-            Path(final_path).unlink(missing_ok=True)
-        except OSError as e:
-            print(f"[WARNING] Could not remove rejected output {final_path}: {e}")
-        return False
+            with PublishJob(
+                self.sha_gate,
+                packer_dir=self.get_packer_directory_name(packer_name),
+                app=temp_file.name,
+                input_sha256=input_sha,
+                staged_sha256=staged_sha,
+            ) as job:
+                packer_methods[packer_name](
+                    temp_file,
+                    packer_config=packer_config,
+                    output_dir=output_dir,
+                )
+        finally:
+            for path in self.sha_gate.quarantine_ungated(output_dir, samples_before):
+                print(f"[WARNING] Quarantined file that bypassed the gate: {path}")
+
+        return job.result is not None and job.result.accepted
 
     def run_single(
         self,
@@ -1635,6 +1609,10 @@ class GUIWrapperRunner:
                     f.with_name(output_names[f]), packer_name, output_dir
                 ):
                     skipped_files.append(f)
+                elif self.sha_gate.earlier_rejection(
+                    self.get_packer_directory_name(packer_name), "", output_names[f]
+                ):
+                    skipped_files.append(f)
                 else:
                     files_to_process.append(f)
 
@@ -1676,8 +1654,7 @@ class GUIWrapperRunner:
         # individual run_packer() call still re-hashes the per-file temp
         # copy (which may differ when --no-skip overrides existing outputs),
         # so the gate's input set is authoritative.
-        if self.sha_gate is not None:
-            self.sha_gate.prime_inputs(files)
+        self.sha_gate.prime_inputs(files)
 
         # ========== SNAPSHOT SOURCE DIRECTORY BEFORE PROCESSING ==========
         print("\n[INFO] Taking snapshot of source directory before processing...")
@@ -1698,13 +1675,18 @@ class GUIWrapperRunner:
             for i, file_path in enumerate(file_bar, 1):
                 file_bar.set_postfix_str(file_path.name)
 
-                success = self.run_packer(
-                    packer_name,
-                    file_path,
-                    packer_config=packer_config,
-                    output_dir=output_dir,
-                    output_name=output_names[file_path],
-                )
+                try:
+                    success = self.run_packer(
+                        packer_name,
+                        file_path,
+                        packer_config=packer_config,
+                        output_dir=output_dir,
+                        output_name=output_names[file_path],
+                    )
+                except Exception as e:
+                    print(f"[ERROR] {file_path.name}: {type(e).__name__}: {e}")
+                    close_all_windows()
+                    success = False
                 results[output_names[file_path]] = success
 
                 # Brief pause between files
@@ -1796,6 +1778,7 @@ class GUIWrapperRunner:
                 "note": note,
             }
         )
+        write_json_report(self.report_json, self.report_rows, complete=False)
 
     def print_final_report(self):
         """Print an aggregated summary of every packer batch and write it to file.
@@ -2062,11 +2045,12 @@ Examples:
     )
 
     parser.add_argument(
-        "--sha-gate",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Reject SHA pass-throughs and cross-packer duplicate outputs "
-             "(default: enabled; use --no-sha-gate for legacy/debug runs).",
+        "--skip-rejected-since",
+        metavar="UTC_TIMESTAMP",
+        help="Do not repeat jobs the SHA gate rejected since this time.",
+    )
+    parser.add_argument(
+        "--report-json", metavar="PATH", help="Also write the results as JSON."
     )
 
     # Add packer-specific options for default packer
@@ -2176,13 +2160,25 @@ Examples:
     # state (input SHAs, published output SHAs) is shared across every
     # GUI packer in this process.
     packed_root = main_dir / "packed_sources"
-    sha_gate = ShaGate(packed_root, pipeline="gui") if args.sha_gate else None
-    if sha_gate is not None:
-        print("[*] SHA gate: ENABLED  (use --no-sha-gate to disable)")
-    else:
-        print("[!] SHA gate: DISABLED  (pass-throughs and cross-packer "
-              "duplicates will be accepted)")
+    try:
+        sha_gate = ShaGate(
+            packed_root, pipeline="gui", skip_rejected_since=args.skip_rejected_since
+        )
+    except Exception as e:
+        print(f"[ERROR] SHA gate failed to open, nothing was packed: {type(e).__name__}: {e}")
+        return 2
 
+    try:
+        with file_lock(packed_root / "_audit" / "gui.lock", 0):
+            return _run(args, sha_gate, packers_to_run, source_dir, output_dir,
+                        main_dir, yaml_path)
+    except GateError:
+        print("[ERROR] Another GUI packing run is active on this corpus.")
+        return 2
+
+
+def _run(args, sha_gate, packers_to_run, source_dir, output_dir, main_dir, yaml_path):
+    multi_run = len(packers_to_run) > 1
     runner = None
     try:
         runner = GUIWrapperRunner(
@@ -2191,6 +2187,7 @@ Examples:
             yaml_path=str(yaml_path),
             sha_gate=sha_gate,
         )
+        runner.report_json = args.report_json
 
         # Build packer-specific config from args. Per-packer options only
         # make sense for a single packer; a multi-packer run uses defaults.
@@ -2236,19 +2233,27 @@ Examples:
                     tqdm.write(f"\n{'#' * 60}")
                     tqdm.write(f"PACKER: {packer_name}")
                     tqdm.write(f"{'#' * 60}")
-                    results = runner.run_batch(
-                        packer_name=packer_name,
-                        packer_config=None,
-                        output_dir=None,
-                        recursive=args.recursive,
-                        dry_run=args.dry_run,
-                        limit=args.limit,
-                        skip_existing=not args.no_skip,
-                    )
+                    try:
+                        results = runner.run_batch(
+                            packer_name=packer_name,
+                            packer_config=None,
+                            output_dir=None,
+                            recursive=args.recursive,
+                            dry_run=args.dry_run,
+                            limit=args.limit,
+                            skip_existing=not args.no_skip,
+                        )
+                    except Exception as e:
+                        print(f"[ERROR] {packer_name} aborted: {type(e).__name__}: {e}")
+                        runner._record_report_row(
+                            packer_name, {}, [], note=f"aborted: {type(e).__name__}: {e}"
+                        )
+                        results = {packer_name: False}
                     if any(v is False for v in results.values()):
                         any_failed = True
 
             packer_bar.close()
+            write_json_report(args.report_json, runner.report_rows, complete=True)
             return 1 if any_failed else 0
 
         # Single-packer mode

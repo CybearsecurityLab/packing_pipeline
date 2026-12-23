@@ -1,5 +1,5 @@
 import argparse
-import base64
+import json
 import os
 import shutil
 import signal
@@ -16,10 +16,12 @@ import re
 
 try:
     from .binary_info import get_sha256, is_pe_file
-    from .sha_gate import ShaGate
+    from .payloads import STAGING_DIRS, job_stem, sanitize_filename
+    from .sha_gate import INVALID_PE, GateError, GateResult, ShaGate, iter_samples
 except ImportError:  # direct-script launch (e.g. `python utils/packer_runner.py`)
     from binary_info import get_sha256, is_pe_file
-    from sha_gate import ShaGate
+    from payloads import STAGING_DIRS, job_stem, sanitize_filename
+    from sha_gate import INVALID_PE, GateError, GateResult, ShaGate, iter_samples
 
 # Inputs include non-ASCII filenames (e.g. CJK installer names). When stdout is
 # redirected to a file on Windows it defaults to cp1252, so printing a failure
@@ -49,7 +51,8 @@ class MemoryGate:
     job whose estimate alone exceeds the budget is skipped as unpackable here.
     """
 
-    def __init__(self, budget_mb, floor_mb, per_input_mb):
+    def __init__(self, budget_mb, floor_mb, per_input_mb, skip_oversize=True):
+        self.skip_oversize = skip_oversize
         self.budget_mb = float(budget_mb)
         self.floor_mb = float(floor_mb)
         self.per_input_mb = float(per_input_mb)
@@ -61,7 +64,7 @@ class MemoryGate:
 
     def fits(self, est_mb):
         """True if a job this large can ever run (estimate <= whole budget)."""
-        return est_mb <= self.budget_mb
+        return not self.skip_oversize or est_mb <= self.budget_mb
 
     def acquire(self, est_mb):
         # A single job may reserve up to the entire budget (runs alone).
@@ -210,6 +213,10 @@ PACKER_SETTINGS = {
 }
 
 
+DEFAULT_MEM_FLOOR_MB = 150
+DEFAULT_MEM_PER_INPUT_MB = 12
+
+
 # Global verbosity flag. When False (default) we only show progress bars,
 # failures, the active packer, and its test cases. When True we print everything.
 VERBOSE = False
@@ -240,7 +247,6 @@ def _maybe_success_by_hash(
     packer_settings,
     pre_hash,
     staging_path,
-    dst_path,
     output_behavior,
 ):
     """Fallback success detector for packers that never exit cleanly.
@@ -250,7 +256,7 @@ def _maybe_success_by_hash(
     with exit code 0xFFFFFFFF even though the file was packed. When
     PACKER_SETTINGS[packer]["success_by_hash"] is True, compare the
     staged input's SHA-256 before vs after: a change means packing
-    succeeded -- return True and promote staging_path to dst_path.
+    succeeded.
     """
     if not packer_settings or not packer_settings.get("success_by_hash"):
         return False
@@ -263,13 +269,7 @@ def _maybe_success_by_hash(
             post_hash = hashlib.sha256(f.read()).hexdigest()
     except OSError:
         return False
-    if post_hash == pre_hash or not is_pe_file(staging_path):
-        return False
-    try:
-        shutil.copyfile(staging_path, dst_path)
-    except OSError:
-        return False
-    return True
+    return post_hash != pre_hash and is_pe_file(staging_path)
 
 
 def _kill_process_tree(proc):
@@ -323,76 +323,24 @@ def _run_command(command, *, timeout, input=None, **popen_kwargs):
     return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
 
 
-def _move_into_place(produced, dst_path):
-    """Move a produced artifact onto dst_path, atomically when on the same volume.
+def _keep_staged(*, source, destination, **_job):
+    """Stand-in for ShaGate.publish for files that are not samples.
 
-    Using os.replace keeps dst_path from ever holding a half-written file: it
-    only appears once a complete, packed artifact exists.
+    Only accepts destinations inside a staging folder, which no part of the
+    pipeline treats as corpus content.
     """
-    _silent_remove(dst_path)
-    try:
-        os.replace(produced, dst_path)
-    except OSError:
-        # Cross-volume (e.g. packer dropped output on a different drive).
-        shutil.move(produced, dst_path)
+    folders = os.path.dirname(os.path.abspath(destination)).lower().split(os.sep)
+    if not STAGING_DIRS.intersection(folders):
+        raise GateError(f"not a staging folder: {destination}")
+    if not is_pe_file(source):
+        return GateResult(False, INVALID_PE, INVALID_PE, None, None)
+    shutil.move(source, destination)
+    return GateResult(True, "", "", None, None)
 
 
-def _apply_sha_gate(
-    sha_gate, *, input_path, output_path, packer_dir, app,
-    input_sha256=None, staged_sha256=None,
-):
-    """Verify one packed artifact against the shared SHA gate.
-
-    Returns ``(True, None)`` when the gate is disabled or accepts the
-    artifact. Returns ``(False, message)`` and best-effort deletes
-    ``output_path`` when the gate rejects it (defense in depth -- callers
-    should also delete on rejection to keep their accounting honest).
-    """
-    if sha_gate is None:
-        return True, None
-    result = sha_gate.verify_pack(
-        input_path=input_path,
-        output_path=output_path,
-        packer_dir=packer_dir,
-        app=app,
-        input_sha256=input_sha256,
-        staged_sha256=staged_sha256,
-    )
-    if result.accepted:
-        return True, None
-    _silent_remove(output_path)
-    return False, result.message
-
-
-def sanitize_filename(filename):
-    """
-    Convert filename to ASCII-safe version, replacing spaces with underscores.
-    """
-    # 1. Replace spaces with underscores immediately
-    filename = filename.replace(" ", "_")
-
-    try:
-        filename.encode("ascii")
-        return filename  # Already ASCII-safe
-    except UnicodeEncodeError:
-        pass
-
-    name, ext = os.path.splitext(filename)
-
-    # Extract ASCII portions
-    ascii_parts = re.findall(r"[\x00-\x7F]+", name)
-    # Join and strip bad chars
-    ascii_portion = "".join(ascii_parts).strip("_-")
-
-    # Create short hash of original name for uniqueness
-    name_hash = hashlib.md5(name.encode("utf-8")).hexdigest()[:8]
-
-    if ascii_portion:
-        safe_name = f"{ascii_portion}_{name_hash}"
-    else:
-        safe_name = f"packed_{name_hash}"
-
-    return safe_name + ext
+def list_samples(output_dir):
+    """Samples below output_dir, for ShaGate.quarantine_ungated()."""
+    return set(iter_samples(os.path.realpath(output_dir)))
 
 
 def assign_output_names(paths, root=None, sanitize=True):
@@ -586,14 +534,29 @@ def to_wsl_path(win_path):
 
 
 def pack_single_file(args):
-    """Worker function to pack a single file."""
+    """Pack one file and publish it through the SHA gate.
+
+    ``args`` is the 11 job fields, the gate, and optionally the packer
+    directory name and the output filename. Without a gate nothing runs.
+    """
+    if len(args) < 12 or args[11] is None:
+        raise GateError("pack_single_file needs a SHA gate")
+    sha_gate, *names = args[11:]
+    return _pack(args[:11], names, sha_gate.publish, sha_gate)
+
+
+def pack_intermediate(args):
+    """Run a packer whose output is the input of another packer.
+
+    ``args`` is the 11 job fields; the output folder must be a staging folder.
+    """
+    return _pack(args, [], _keep_staged, None)
+
+
+def _pack(args, names, publish, sha_gate):
     if _cancel_event.is_set():
         return False, "Cancelled"
 
-    # Unpack defensively. The first 11 fields are required; sha_gate and
-    # packer_dir_name are optional trailing fields so external callers that
-    # build a shorter tuple (e.g. wrapper/upx_scrambler.py's internal UPX
-    # pre-pack) degrade to "no gate" instead of raising ValueError.
     (
         src_path,
         output_dir,
@@ -606,15 +569,13 @@ def pack_single_file(args):
         config,
         project_file,
         packer_name,
-        *rest,
     ) = args
-    sha_gate = rest[0] if len(rest) > 0 else None
-    packer_dir_name = rest[1] if len(rest) > 1 else os.path.basename(
+    packer_dir_name = names[0] if names else os.path.basename(
         os.path.normpath(output_dir)
     )
 
     filename = os.path.basename(src_path)
-    safe_filename = rest[2] if len(rest) > 2 else sanitize_filename(filename)
+    safe_filename = names[1] if len(names) > 1 else sanitize_filename(filename)
     dst_path = os.path.join(output_dir, safe_filename)
 
     # Per-packer settings (timeout, success_by_hash, etc.). The
@@ -629,6 +590,12 @@ def pack_single_file(args):
 
     if os.path.exists(dst_path):
         return False, "Skipped (Exists)"
+
+    if sha_gate is not None:
+        test_id = os.path.basename(os.path.normpath(output_dir))
+        code = sha_gate.earlier_rejection(packer_dir_name, test_id, safe_filename)
+        if code:
+            return False, f"Skipped (Rejected earlier in this run: {code})"
 
     # Estimate this job's peak RAM (for packers with a memory gate). Inputs whose
     # estimate alone exceeds the whole budget can't run on this VM -> skip them.
@@ -648,9 +615,7 @@ def pack_single_file(args):
     # happy; the unique suffix means a packer that drops output into its own CWD
     # writes a unique name there instead of a shared "in.packed.exe" that
     # parallel workers would otherwise fight over.
-    stem = "i" + base64.b32encode(
-        hashlib.md5(safe_filename.encode("utf-8")).digest()
-    ).decode("ascii").lower()[:7]
+    stem = job_stem(safe_filename)
 
     # Use the stem (not the human filename) for the _temp_build subdir too, so the
     # ENTIRE staged path is [a-z0-9_]-safe. PEzor passes this path through
@@ -773,10 +738,21 @@ def pack_single_file(args):
     payload_sha = staged_sha = None
     if sha_gate is not None:
         try:
-            payload_sha = get_sha256(src_path)
+            payload_sha = sha_gate.add_input(src_path)
             staged_sha = get_sha256(safe_input_path)
         except OSError as e:
             return False, f"Failed to hash input: {e}"
+
+    def deliver(produced, success_message):
+        result = publish(
+            source=produced,
+            destination=dst_path,
+            packer_dir=packer_dir_name,
+            app=safe_filename,
+            input_sha256=payload_sha,
+            staged_sha256=staged_sha,
+        )
+        return result.accepted, success_message if result.accepted else result.message
 
     # Everything is produced inside local_temp and only moved to dst_path on a
     # verified success, so a crash mid-pack can never leave a partial dst_path
@@ -947,23 +923,7 @@ def pack_single_file(args):
         )
 
         if produced:
-            if not is_pe_file(produced):
-                return False, "Failed (Output is not a valid PE file)"
-            _move_into_place(produced, dst_path)
-
-        if os.path.exists(dst_path):
-            accepted, gate_msg = _apply_sha_gate(
-                sha_gate,
-                input_path=src_path,
-                output_path=dst_path,
-                packer_dir=packer_dir_name,
-                app=safe_filename,
-                input_sha256=payload_sha,
-                staged_sha256=staged_sha,
-            )
-            if not accepted:
-                return False, gate_msg
-            return True, "Packed"
+            return deliver(produced, "Packed")
 
         combined_output = (
             f"STDOUT: {result.stdout.strip()} | STDERR: {result.stderr.strip()}"
@@ -980,61 +940,25 @@ def pack_single_file(args):
         # success_by_hash in PACKER_SETTINGS tells us to fall back to a
         # staged-input hash comparison.
         if _maybe_success_by_hash(
-            pk_settings, staged_pre_hash, staging_out, dst_path,
-            output_behavior,
+            pk_settings, staged_pre_hash, staging_out, output_behavior,
         ):
-            accepted, gate_msg = _apply_sha_gate(
-                sha_gate,
-                input_path=src_path,
-                output_path=dst_path,
-                packer_dir=packer_dir_name,
-                app=safe_filename,
-                input_sha256=payload_sha,
-                staged_sha256=staged_sha,
-            )
-            if not accepted:
-                return False, gate_msg
-            return True, "Packed (detected via hash change after timeout)"
+            return deliver(staging_out, "Packed (detected via hash change after timeout)")
         return False, "Timeout (possible stuck dialog)"
 
     except subprocess.CalledProcessError as e:
         out = e.stdout.strip() if e.stdout else ""
         err = e.stderr.strip() if e.stderr else ""
         if _maybe_success_by_hash(
-            pk_settings, staged_pre_hash, staging_out, dst_path,
-            output_behavior,
+            pk_settings, staged_pre_hash, staging_out, output_behavior,
         ):
-            accepted, gate_msg = _apply_sha_gate(
-                sha_gate,
-                input_path=src_path,
-                output_path=dst_path,
-                packer_dir=packer_dir_name,
-                app=safe_filename,
-                input_sha256=payload_sha,
-                staged_sha256=staged_sha,
-            )
-            if not accepted:
-                return False, gate_msg
-            return True, "Packed (detected via hash change after non-zero exit)"
+            return deliver(staging_out, "Packed (detected via hash change after non-zero exit)")
         return False, f"Exit Code {e.returncode} - STDOUT: {out} | STDERR: {err}"
 
     except Exception as e:
         if _maybe_success_by_hash(
-            pk_settings, staged_pre_hash, staging_out, dst_path,
-            output_behavior,
+            pk_settings, staged_pre_hash, staging_out, output_behavior,
         ):
-            accepted, gate_msg = _apply_sha_gate(
-                sha_gate,
-                input_path=src_path,
-                output_path=dst_path,
-                packer_dir=packer_dir_name,
-                app=safe_filename,
-                input_sha256=payload_sha,
-                staged_sha256=staged_sha,
-            )
-            if not accepted:
-                return False, gate_msg
-            return True, "Packed (detected via hash change after exception)"
+            return deliver(staging_out, "Packed (detected via hash change after exception)")
         return False, f"Exception: {str(e)}"
 
     finally:
@@ -1051,8 +975,12 @@ def run_packing(
     config=None,
     workers=1,
     wsl_workers=None,
-    sha_gate=None,
+    mem_budget_mb=None,
+    *,
+    sha_gate,
 ):
+    if sha_gate is None:
+        raise GateError("run_packing needs a SHA gate")
     _cancel_event.clear()
     if config is None:
         config = load_yaml(YAML_CONFIG_FILE)
@@ -1102,9 +1030,17 @@ def run_packing(
     # If the packer's per-job memory scales with input size, install a memory
     # gate so concurrency is throttled by estimated RAM rather than thread count.
     global _mem_gate
-    if pk_settings.get("mem_budget_mb"):
+    own_budget = pk_settings.get("mem_budget_mb")
+    if not own_budget and mem_budget_mb:
         _mem_gate = MemoryGate(
-            budget_mb=pk_settings["mem_budget_mb"],
+            budget_mb=mem_budget_mb,
+            floor_mb=DEFAULT_MEM_FLOOR_MB,
+            per_input_mb=DEFAULT_MEM_PER_INPUT_MB,
+            skip_oversize=False,
+        )
+    elif own_budget:
+        _mem_gate = MemoryGate(
+            budget_mb=min(own_budget, mem_budget_mb or own_budget),
             floor_mb=pk_settings.get("mem_floor_mb", 0),
             per_input_mb=pk_settings.get("mem_per_input_mb", 0),
         )
@@ -1217,8 +1153,8 @@ def run_packing(
             # Prime the SHA gate with the input batch BEFORE submitting any
             # jobs so an output cannot equal an input that hasn't been
             # packed yet. Repeated calls are no-ops on duplicates.
-            if sha_gate is not None:
-                sha_gate.prime_inputs(targets)
+            sha_gate.prime_inputs(targets)
+            samples_before = list_samples(output_dir)
 
             # Get the behavior from the definition (defaults to explicit)
             output_behavior = packer_def.get("output_behavior", "explicit")
@@ -1309,6 +1245,8 @@ def run_packing(
                         shutil.rmtree(temp_build_dir)
                     except Exception as e:
                         tqdm.write(f"    [!] Warning: Could not remove temp dir: {e}")
+                for path in sha_gate.quarantine_ungated(output_dir, samples_before):
+                    tqdm.write(f"    [!] Quarantined file that bypassed the gate: {path}")
 
             tqdm.write(f"    Result: {success_count}/{len(targets)} packed.")
 
@@ -1334,6 +1272,16 @@ def run_packing(
             killer_thread.join(timeout=1)
 
     return report_rows
+
+
+def write_json_report(path, rows, complete):
+    """Write the per-case rows for a caller such as `main.py pack-all`."""
+    if not path:
+        return
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"complete": complete, "rows": rows}, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
 
 
 def print_final_report(rows):
@@ -1420,7 +1368,8 @@ def print_final_report(rows):
         print(f"[!] Warning: could not write report file: {e}")
 
 
-if __name__ == "__main__":
+def main():
+    global VERBOSE
     parser = argparse.ArgumentParser(description="Multi-threaded packer runner.")
     parser.add_argument(
         "packer_names",
@@ -1461,11 +1410,19 @@ if __name__ == "__main__":
         help="Run pack verification in dry-run mode (report only, no deletes).",
     )
     parser.add_argument(
-        "--sha-gate",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Reject SHA pass-throughs and cross-packer duplicate outputs "
-             "(default: enabled; use --no-sha-gate for legacy/debug runs).",
+        "--mem-budget-mb",
+        type=int,
+        default=None,
+        help="Limit the estimated RAM of all parallel jobs together. Also "
+        "lowers the PEzor budget when smaller.",
+    )
+    parser.add_argument(
+        "--skip-rejected-since",
+        metavar="UTC_TIMESTAMP",
+        help="Do not repeat jobs the SHA gate rejected since this time.",
+    )
+    parser.add_argument(
+        "--report-json", metavar="PATH", help="Also write the results as JSON."
     )
     parser.add_argument(
         "-v",
@@ -1519,31 +1476,42 @@ if __name__ == "__main__":
     # SHAs, published output SHAs) is shared across every packer in an
     # 'all' run. The constructor reconciles the on-disk cache so re-runs
     # do not re-hash the existing ~30k corpus.
-    sha_gate = (
-        ShaGate(PACKED_OUTPUT_DIR, pipeline="cli", hash_workers=args.workers)
-        if args.sha_gate
-        else None
-    )
-    if sha_gate is not None:
-        print("[*] SHA gate: ENABLED  (use --no-sha-gate to disable)")
-    else:
-        print("[!] SHA gate: DISABLED  (pass-throughs and cross-packer "
-              "duplicates will be accepted)")
+    try:
+        sha_gate = ShaGate(
+            PACKED_OUTPUT_DIR,
+            pipeline="cli",
+            hash_workers=args.workers,
+            skip_rejected_since=args.skip_rejected_since,
+        )
+    except Exception as e:
+        packer_bar.close()
+        print(f"[!] SHA gate failed to open, nothing was packed: {type(e).__name__}: {e}")
+        sys.exit(2)
 
     all_results = []
     for p in packer_bar:
         packer_bar.set_postfix_str(p)
-        rows = run_packing(
-            p,
-            args.max_size_kb,
-            main_config,
-            args.workers,
-            wsl_workers=args.wsl_workers,
-            sha_gate=sha_gate,
-        )
+        try:
+            rows = run_packing(
+                p,
+                args.max_size_kb,
+                main_config,
+                args.workers,
+                wsl_workers=args.wsl_workers,
+                mem_budget_mb=args.mem_budget_mb,
+                sha_gate=sha_gate,
+            )
+        except Exception as e:
+            tqdm.write(f"[!] {p} aborted: {type(e).__name__}: {e}")
+            rows = [{
+                "packer": p, "test_id": "-", "packed": 0, "skipped": 0,
+                "failed": 0, "total": 0, "note": f"aborted: {type(e).__name__}: {e}",
+            }]
         all_results.extend(rows or [])
+        write_json_report(args.report_json, all_results, complete=False)
         tqdm.write("=" * 40)
     packer_bar.close()
+    write_json_report(args.report_json, all_results, complete=True)
     print_final_report(all_results)
 
     # Post-packing verification
@@ -1557,3 +1525,7 @@ if __name__ == "__main__":
             verify_directory(packed_dir, dry_run=args.verify_dry_run)
         else:
             print(f"[!] No packed output directory found at: {packed_dir}")
+
+
+if __name__ == "__main__":
+    main()

@@ -7,7 +7,6 @@ GUI-based packer applications on Windows.
 
 import yaml
 import time
-import json
 import hashlib
 import threading
 from pathlib import Path
@@ -16,7 +15,6 @@ import subprocess
 import pygetwindow as gw
 import win32gui
 import win32process
-import shutil
 import win32file
 import pywintypes
 from screeninfo import get_monitors
@@ -47,17 +45,6 @@ _ACTIVE_WRAPPERS = set()
 _ACTIVE_WRAPPERS_LOCK = threading.Lock()
 
 
-# --- PASS-THROUGH GUARD ---
-# Every GUI wrapper decides "packing finished" by watching the staged file
-# until it stops being locked. An untouched file is trivially unlocked, so a
-# packer that silently no-ops looks identical to one that succeeded, and the
-# unmodified input gets published as a packed sample. Hashing the artifact at
-# the single publish point and rejecting anything that still equals one of the
-# benign inputs turns that silent no-op into a visible failure.
-_BENIGN_SHAS = None
-_BENIGN_SHAS_LOCK = threading.Lock()
-
-
 def _sha256_file(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -66,82 +53,34 @@ def _sha256_file(path):
     return h.hexdigest()
 
 
-def _benign_shas(main_dir):
-    """SHA-256 of every benign input, hashed once per process and cached on
-    disk keyed by (size, mtime_ns) so a restart does not re-hash ~11 GB."""
-    global _BENIGN_SHAS
-    with _BENIGN_SHAS_LOCK:
-        if _BENIGN_SHAS is not None:
-            return _BENIGN_SHAS
-
-        benign_dir = Path(main_dir) / "benign_sources" / "x86"
-        cache_path = Path(main_dir) / "packed_sources" / "_audit" / "benign_shas.json"
-        cached = {}
-        try:
-            with open(cache_path, "r", encoding="utf-8") as f:
-                cached = json.load(f)
-        except (OSError, ValueError):
-            cached = {}
-
-        shas = set()
-        fresh = {}
-        if benign_dir.is_dir():
-            for entry in sorted(benign_dir.iterdir()):
-                if not (entry.is_file() and entry.name.lower().endswith(".exe")):
-                    continue
-                try:
-                    st = entry.stat()
-                except OSError:
-                    continue
-                key = entry.name
-                row = cached.get(key)
-                if row and row.get("size") == st.st_size and row.get("mtime_ns") == st.st_mtime_ns:
-                    sha = row["sha256"]
-                else:
-                    try:
-                        sha = _sha256_file(entry)
-                    except OSError:
-                        continue
-                fresh[key] = {"sha256": sha, "size": st.st_size, "mtime_ns": st.st_mtime_ns}
-                shas.add(sha)
-
-        if fresh != cached:
-            try:
-                cache_path.parent.mkdir(parents=True, exist_ok=True)
-                with open(cache_path, "w", encoding="utf-8") as f:
-                    json.dump(fresh, f)
-            except OSError:
-                pass
-
-        _BENIGN_SHAS = shas
-        return _BENIGN_SHAS
+_CURRENT_JOB = threading.local()
 
 
-# --- THREAD-LOCAL MOVE RESULT BRIDGE ---
-# The SHA gate (utils/sha_gate.ShaGate) needs to know the *final* on-disk path
-# of every produced GUI artifact so it can verify and, on rejection, delete
-# it. Each wrapper's ``run()`` returns only ``bool`` and discards the path
-# ``move_protected_file_to_output()`` returns. Thread-local storage lets the
-# wrapper publish the path and ``GUIWrapperRunner.run_packer()`` consume it
-# without touching ~28 individual wrapper classes.
-_LAST_MOVED_OUTPUT = threading.local()
+class PublishJob:
+    """One payload being packed by one GUI packer."""
 
+    def __init__(self, gate, *, packer_dir, app, input_sha256, staged_sha256):
+        self._gate = gate
+        self._job = {
+            "packer_dir": packer_dir,
+            "app": app,
+            "input_sha256": input_sha256,
+            "staged_sha256": staged_sha256,
+        }
+        self.result = None
 
-def clear_last_moved_output() -> None:
-    """Drop any stale value from the current thread before a wrapper call."""
-    _LAST_MOVED_OUTPUT.path = None
+    def __enter__(self):
+        _CURRENT_JOB.job = self
+        return self
 
+    def __exit__(self, *_exc):
+        _CURRENT_JOB.job = None
 
-def consume_last_moved_output():
-    """Return and clear the path the most recent wrapper published."""
-    path = getattr(_LAST_MOVED_OUTPUT, "path", None)
-    _LAST_MOVED_OUTPUT.path = None
-    return path
-
-
-def _publish_last_moved_output(path) -> None:
-    """Called by ``move_protected_file_to_output`` after a successful move."""
-    _LAST_MOVED_OUTPUT.path = str(path) if path is not None else None
+    def publish(self, source, destination):
+        self.result = self._gate.publish(
+            source=source, destination=destination, **self._job
+        )
+        return self.result
 
 
 def close_all_windows():
@@ -898,14 +837,14 @@ class BaseGUI(ABC):
         self, protected_file_path, output_dir=None, max_retries=5, retry_delay=2
     ):
         """
-        Move the protected file to specified output directory.
+        Publish the protected file through the SHA gate of the current job.
 
         Args:
             protected_file_path: Path to the protected file
-            output_dir: Destination directory (if None, file stays in place)
+            output_dir: Destination directory
 
         Returns:
-            str: Final file path or None on failure
+            str: Final file path, or None if nothing was published
         """
         if not protected_file_path:
             return None
@@ -915,58 +854,33 @@ class BaseGUI(ABC):
             print(f"[ERROR] Protected file not found: {source}")
             return None
 
-        try:
-            produced_sha = _sha256_file(source)
-        except OSError as e:
-            print(f"[ERROR] Could not hash produced file {source}: {e}")
-            return None
-
-        if produced_sha in _benign_shas(self.main_dir):
+        job = getattr(_CURRENT_JOB, "job", None)
+        if job is None or output_dir is None:
             print(
-                f"[REJECTED] PASS-THROUGH: {source.name} is byte-identical to its "
-                f"benign input (sha={produced_sha[:16]}). The packer did not modify "
-                f"the file, so this is a failed pack, not a sample."
+                "[ERROR] Not published: GUI packers only publish through "
+                "wrapper/gui_runner.py"
             )
-            try:
-                source.unlink()
-            except OSError:
-                pass
             return None
-
-        # If no output directory specified, leave file in place
-        if output_dir is None:
-            print(f"\n[INFO] No output directory specified, file remains at: {source}")
-            _publish_last_moved_output(source.resolve())
-            return str(source)
-
-        output_dir = Path(output_dir)
-        output_dir.mkdir(parents=True, exist_ok=True)
-        destination = output_dir / source.name
-
-        print(f"\n[INFO] Moving protected file to output directory...")
-        print(f"  From: {source}")
-        print(f"  To:   {destination}")
 
         for attempt in range(max_retries):
-            try:
-                if self.is_file_locked(source):
-                    print(
-                        f"  [Attempt {attempt + 1}/{max_retries}] File still locked, waiting {retry_delay}s..."
-                    )
-                    time.sleep(retry_delay)
-                    continue
-                shutil.move(str(source), str(destination))
-                print(f"[SUCCESS] File moved to: {destination}")
-                _publish_last_moved_output(destination.resolve())
-                return str(destination)
-            except PermissionError as e:
-                print(
-                    f"  [Attempt {attempt + 1}/{max_retries}] File in use, retrying in {retry_delay}s..."
-                )
-                time.sleep(retry_delay)
+            if not self.is_file_locked(source):
+                break
+            print(
+                f"  [Attempt {attempt + 1}/{max_retries}] File still locked, "
+                f"waiting {retry_delay}s..."
+            )
+            time.sleep(retry_delay)
+        else:
+            print(f"[ERROR] File still locked after {max_retries} attempts")
+            return None
 
-        print(f"[ERROR] Failed to move file after {max_retries} attempts")
-        return None
+        destination = Path(output_dir) / source.name
+        result = job.publish(source, destination)
+        if not result.accepted:
+            print(f"[REJECTED] {result.message}")
+            return None
+        print(f"[SUCCESS] Published: {destination}")
+        return str(destination)
 
     def cleanup_on_failure(self, input_file_path):
         """

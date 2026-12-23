@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import struct
 import sys
 import threading
 import time
@@ -17,11 +16,8 @@ if str(_UTILS) not in sys.path:
     sys.path.insert(0, str(_UTILS))
 
 import packer_runner as pr  # noqa: E402
+from pe_helper import pe  # noqa: E402
 from sha_gate import ShaGate  # noqa: E402
-
-
-def pe(payload: bytes = b"") -> bytes:
-    return b"MZ" + b"\0" * 0x3A + struct.pack("<I", 0x40) + b"PE\0\0" + payload
 
 
 def _script(tmp: Path, body: str) -> Path:
@@ -36,12 +32,13 @@ def _pack(tmp: Path, body: str, *, src=None, behavior="explicit", timeout=20,
     if src is None:
         src = tmp / "app.exe"
         src.write_bytes(pe(b"input"))
-    out = tmp / "out"
-    out.mkdir(exist_ok=True)
+    out = tmp / "packed" / "fake_1.0" / "CASE"
+    out.mkdir(parents=True, exist_ok=True)
     args = [
         str(src), str(out), str(_script(tmp, body)),
         template or "{python} {bin} {in} {out}", 0, timeout, behavior,
-        list(deps), config or {}, "", packer, None, "fake_1.0",
+        list(deps), config or {}, "", packer,
+        ShaGate(tmp / "packed", pipeline="cli"), "fake_1.0",
     ]
     if name:
         args.append(name)
@@ -121,28 +118,6 @@ def test_colliding_sanitized_names_get_distinct_outputs():
     assert len(set(both.values())) == 2
 
 
-def test_gate_keeps_packer_identity_from_cleanup_inventory(tmp_path):
-    from nas_cleanup import InventoryState, create_inventory
-
-    root = tmp_path / "packed"
-    sample = root / "fake_1.0" / "CASE" / "app.exe"
-    sample.parent.mkdir(parents=True)
-    sample.write_bytes(pe(b"packed"))
-    audit = root / "_audit"
-    create_inventory(root, audit / "nas_inventory.jsonl",
-                     state=InventoryState(audit / "inventory.state.json"))
-
-    gate = ShaGate(root, pipeline="cli")
-    src = tmp_path / "in.exe"
-    src.write_bytes(pe(b"in"))
-    again = root / "fake_1.0" / "CASE2" / "app.exe"
-    again.parent.mkdir()
-    again.write_bytes(pe(b"packed"))
-    result = gate.verify_pack(input_path=src, output_path=again,
-                              packer_dir="fake_1.0", app="app.exe")
-    assert result.accepted, result.message
-
-
 def test_prime_inputs_skips_unreadable_files(tmp_path):
     gate = ShaGate(tmp_path / "packed", pipeline="cli")
     good = tmp_path / "good.exe"
@@ -180,7 +155,8 @@ def test_interrupt_cancels_queued_jobs(tmp_path, monkeypatch):
                         "cli_template": "{bin}"}],
     }
     with pytest.raises(KeyboardInterrupt):
-        pr.run_packing("fake", config=config, workers=1)
+        pr.run_packing("fake", config=config, workers=1,
+                       sha_gate=ShaGate(tmp_path / "packed", pipeline="cli"))
     assert len(ran) <= 2
     assert not list((tmp_path / "packed").rglob("_temp_build"))
 
