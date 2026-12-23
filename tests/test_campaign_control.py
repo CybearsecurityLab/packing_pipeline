@@ -114,6 +114,39 @@ class SandboxClientTests(unittest.TestCase):
         self.assertFalse({"PACKER_NAS_PASSWORD", "MALWARE_SUDO_PW", "MALWAREBAZAAR_AUTH_KEY"} & set(env))
 
 
+class BudgetTierTests(unittest.TestCase):
+    def test_only_budget_bound_untyped_samples_get_a_higher_tier(self):
+        script = ROOT / "ops/campaign_scripts/budget_tier.py"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "low").mkdir()
+            (root / "high").mkdir()
+
+            def verdict(where, name, source, end, kind=None):
+                (root / where / f"{name}.json").write_text(json.dumps({
+                    "sample_file": f"{name}.exe", "zip_file": "z", "packer_type": kind,
+                    "type_source": source, "rep_diag": [{"termination": end}]}))
+
+            verdict("low", "bound", "unresolved", "instruction_budget")
+            verdict("low", "retry", "unresolved", "guest_instruction_budget")
+            verdict("low", "typed", "dynamic", "instruction_budget", "TYPE_I")
+            verdict("low", "exited", "unresolved", "all_monitored_processes_exited")
+            verdict("low", "broken", "failed:no_trace", "instruction_budget")
+            verdict("high", "bound", "dynamic", "instruction_budget", "TYPE_III")
+            verdict("high", "retry", "failed:classify_failed", "instruction_budget")
+            subprocess.run([sys.executable, script, "select", root / "low", root / "work"],
+                           check=True, stdout=subprocess.DEVNULL)
+            rows = [json.loads(line) for line in (root / "work").read_text().splitlines()]
+            self.assertEqual(rows, [{"sample_file": f"{n}.exe", "zip_file": "z"}
+                                    for n in ("bound", "retry")])
+            subprocess.run([sys.executable, script, "merge", root / "low", root / "high",
+                            root / "out"], check=True, stdout=subprocess.DEVNULL)
+            merged = {p.stem: json.loads(p.read_text())["type_source"]
+                      for p in (root / "out").glob("*.json")}
+            self.assertEqual(merged, {"bound": "dynamic", "retry": "unresolved", "typed": "dynamic",
+                                      "exited": "unresolved", "broken": "failed:no_trace"})
+
+
 class NasConfigTests(unittest.TestCase):
     def test_server_has_no_default_and_stored_addresses_move(self):
         with mock.patch.dict(os.environ), mock.patch.object(nas_config, "ENV_FILE", Path("/nonexistent")):
