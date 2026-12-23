@@ -250,8 +250,9 @@ verdict run. Pass `--rerun-failed` (or set `MALWARE_RERUN_FAILED=1` /
 `failed:*`, `error:*`, `trace_oversize`, `sample_would_not_launch`, trace loss on every
 rep, or a packer condition with any non-Type run. Re-queued verdicts are moved to a
 `*.rerun-failed/` directory beside the originals, never deleted. Each malware verdict
-records `guest_image`, a hash of the snapshot it ran on. EXEs whose section table is
-larger than the file are skipped as `not_process_launchable:truncated_image`.
+records `guest_image`, a hash of the snapshot it ran on. A file with a
+suspicious header is first offered to the guest's own Windows; if that refuses it, the verdict is
+`does_not_start:<Windows error>`.
 
 ### VM arm
 
