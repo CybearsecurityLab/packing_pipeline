@@ -60,6 +60,9 @@ def test_only_the_exact_output_name_counts_as_packed(runner, tmp_path):
     (out / "mybc_tool.exe").write_bytes(pe(b"x"))
     source = _add(tmp_path, "bc.exe", b"1")
     assert not runner.is_already_packed(source, "mew", out)
+    (out / "bc.alien.exe").write_bytes(pe(b"y"))
+    assert runner.is_already_packed(source, "mew", out)
+    (out / "bc.alien.exe").unlink()
     (out / "bc_protected.exe").write_bytes(pe(b"y"))
     assert runner.is_already_packed(source, "mew", out)
 

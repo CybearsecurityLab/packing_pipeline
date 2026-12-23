@@ -7,6 +7,7 @@ from pathlib import Path
 from base_gui import BaseGUI, activate_window
 import pyautogui
 import pyperclip
+import win32gui
 import subprocess
 import pygetwindow as gw
 import traceback
@@ -32,6 +33,8 @@ class AlienyzeProtector(BaseGUI):
         "integrity_dropdown": (0.50, 0.63),
         "ok_button": (0.65, 0.90),
     }
+
+    STATUS_CONTROL = 2312
 
     def __init__(self, yaml_path, main_dir):
         """Initialize Alienyze wrapper"""
@@ -194,12 +197,16 @@ class AlienyzeProtector(BaseGUI):
             print(f"[ERROR] Failed to center window: {e}")
             return False
 
+    def get_output_file_path(self, input_path):
+        """Alienyze writes {stem}.alien.exe next to the input file."""
+        return input_path.with_name(f"{input_path.stem}.alien{input_path.suffix}")
+
     def wait_for_protection_complete(self, file_path):
         """
-        Wait for the protection process to complete with stability verification.
+        Wait until Alienyze reports the end of the build.
 
-        Requires the file to remain unlocked for 5 consecutive checks to ensure
-        the packer hasn't just momentarily dropped the lock due to an error.
+        The panel below the path shows "Finished ..." or "Error: ...", for
+        example "Error: invalid sub system." for console programs.
 
         Args:
             file_path: Path to the file being protected
@@ -210,65 +217,23 @@ class AlienyzeProtector(BaseGUI):
         # Interaction is complete; release the input lock so other packers can
         # interact while this one watches its output file.
         self.release_input()
-        timeout = self.EXTRA_LONG_TIMEOUT
-        file_path = Path(file_path)
-        check_interval = self.LONG_TIMEOUT
-
-        # Stability settings
-        required_stable_checks = 5
-        stable_count = 0
-
-        print("\n[INFO] Waiting for protection to complete...")
-        print(f"[INFO] Watching: {file_path}")
-        print(
-            f"[INFO] Stability Requirement: {required_stable_checks} consecutive unlocked checks"
-        )
-        print(f"[INFO] Interval: {check_interval}s | Timeout: {timeout}s")
-
-        start_time = time.time()
-
-        # Initial buffer to let the packer start its work
-        time.sleep(20)
-
-        while time.time() - start_time < timeout:
-            elapsed = int(time.time() - start_time)
-
-            if file_path.exists():
-                current_size = file_path.stat().st_size
-
-                if self.is_file_locked(str(file_path)):
-                    # File is busy; reset the stability counter
-                    if stable_count > 0:
-                        print(
-                            f"  [{elapsed}s] Lock reappeared! Resetting stability counter."
-                        )
-
-                    stable_count = 0
-                    print(f"  [{elapsed}s] Protecting... {current_size:,} bytes")
-                else:
-                    # File is unlocked; increment stability counter
-                    stable_count += 1
-                    print(
-                        f"  [{elapsed}s] File unlocked. Verification {stable_count}/{required_stable_checks}..."
-                    )
-
-                    if stable_count >= required_stable_checks:
-                        print(
-                            f"\n[SUCCESS] Protection complete and verified stable! ({elapsed}s)"
-                        )
-                        print(f"[INFO] Output file: {file_path}")
-                        print(f"[INFO] Final size: {current_size:,} bytes")
-                        return str(file_path)
-            else:
-                print(f"  [{elapsed}s] File not found, waiting...")
-                stable_count = 0  # Reset if file disappears
-
-            time.sleep(check_interval)
-
-        # Timeout reached
-        print(
-            f"\n[ERROR] Timeout after {timeout}s waiting for stable protection completion"
-        )
+        output = self.get_output_file_path(Path(file_path))
+        deadline = time.time() + self.EXTRA_LONG_TIMEOUT
+        status = ""
+        while time.time() < deadline:
+            control = self.find_control(self.STATUS_CONTROL)
+            current = win32gui.GetWindowText(control).strip() if control else ""
+            if current != status:
+                status = current
+                print(f"[INFO] Alienyze: {status}")
+            if status.lower().startswith("error"):
+                print(f"[ERROR] Alienyze refused the file: {status}")
+                return None
+            if status.startswith("Finished") and output.exists():
+                if not self.is_file_locked(str(output)):
+                    return str(output)
+            time.sleep(1)
+        print(f"[ERROR] Timeout, last status: {status!r}")
         return None
 
     def get_alienyze_windows(self):

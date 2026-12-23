@@ -1551,8 +1551,8 @@ class GUIWrapperRunner:
         Check if a file has already been packed (output exists in output_dir)
 
         Matches the exact names the wrappers produce: the input name (UPX
-        Scrambler sanitizes it first), "<stem>_protected" (ASM Guard, Themida)
-        and "<stem>.zp" (ZProtect).
+        Scrambler sanitizes it first), "<stem>_protected" (ASM Guard, Themida),
+        "<stem>.zp" (ZProtect) and "<stem>.alien" (Alienyze).
         """
         if output_dir is None:
             output_dir = self.get_output_directory(packer_name)
@@ -1560,7 +1560,7 @@ class GUIWrapperRunner:
         return any(
             (output_dir / f"{stem}{suffix}{file_path.suffix}").is_file()
             for stem in stems
-            for suffix in ("", "_protected", ".zp")
+            for suffix in ("", "_protected", ".zp", ".alien")
         )
 
     def run_batch(
