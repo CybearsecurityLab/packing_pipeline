@@ -195,12 +195,13 @@ All labelling runs on one certified backend identity, recorded in
 
 | Component | Value |
 |---|---|
-| QEMU | `/data/determinism/qemu-det-build`, `-icount shift=2,sleep=off,det=on`, blkdet |
+| QEMU | `/data/qemu-runtime/det-fix/qemu-system-x86_64`, `-icount shift=2,sleep=off,det=on`, blkdet |
 | Tracer plugin | `/data/determinism/paper_trace.final1.so` (sha256 `9b51dab0…`) |
 | Guest | Windows 10 x64, Defender off, with VC++ 2010–2022 and DirectX 9–11 runtimes (`/data/determinism/snap_redist`), resumed per run, sample delivered on a CD |
 | Launcher | `guest_launcher.delivery.exe` (sha256 `812b7303…`) |
 
-Traces are byte-reproducible run to run. A run whose identity differs from the stamp is
+Runs resumed from the same snapshot repeat exactly, apart from rare small differences in very long
+runs (see [`docs/ISOLATION.md`](docs/ISOLATION.md)). A run whose identity differs from the stamp is
 never labelled. Recertify after changing any component with the channel fixture
 (`ops/qemu/validate_fixture_trace.py`).
 
@@ -210,15 +211,30 @@ never labelled. Recertify after changing any component with the channel fixture
 |---|---|---|
 | Benign packers | `ops/qemu/label_all.py` | 105 packer conditions, 2 payloads × 3 reps, exact consensus |
 | EMBER 2024 test set | `ops/qemu/label_malware_types.py run` with `MALWARE_WORKLIST=/data/ember2024/worklist.jsonl` | 5,080 Win32 samples |
-| Malware corpus | `ops/qemu/label_malware_types.py run` | 25,820 packed Win32 samples |
+| Malware corpus | `ops/campaign_scripts/malware_campaign.sh` | 25,820 packed Win32 samples |
 
 All three corpora are typed **dynamically only**. A static packer name never
 assigns a Type; for malware samples whose static name maps to a labelled packer
 family, that family's Type is kept as `static_family_type` purely for comparison.
-Every run stops at the same bound: 100M sample instructions or a 20e9 guest-wide
-instruction cap.
+Every run stops at a fixed bound: 1 billion sample instructions or 200 billion guest-wide
+(malware and EMBER). Packer conditions have their own budgets in
+[`docs/PACKER_RUN_PARAMETERS.md`](docs/PACKER_RUN_PARAMETERS.md).
 
-Campaign settings live in `.env` (`MALWARE_*`); packer settings are exported by
+### The typer VM
+
+Malware runs only on a dedicated VM: own VLAN, no way out, and a sandbox around every QEMU, unzip and
+classifier process. Never unpack a sample anywhere else.
+
+```bash
+sudo ops/isolation/setup.sh                              # set up or repair the VM; a second run changes nothing
+ops/campaign_scripts/malware_campaign.sh prepare         # hash the samples and write the lists
+ops/campaign_scripts/malware_campaign.sh start pilot     # then: status, report, stop, start full
+ops/campaign_scripts/pull_results.sh DEST                # on the dev station: fetch the results
+```
+
+Setup, network, sample delivery over SSH and measured speed: [`docs/ISOLATION.md`](docs/ISOLATION.md).
+
+The malware campaign's settings are in `malware_campaign.sh`; other runs read `.env` (`MALWARE_*`). Packer settings are exported by
 `LABEL_*` variables (`LABEL_QEMU`, `LABEL_PLUGIN`, `LABEL_TRACE_ARGS`,
 `LABEL_INCOMING`, `LABEL_BOOTED_BASE`, `LABEL_WORKLIST`, `LABEL_LOCAL_MIRROR`,
 `LABEL_RELABEL`, `LABEL_DONE_DIR`, `LABEL_RUNS_ROOT`, `LABEL_NO_GIT`,
@@ -368,9 +384,9 @@ when a purpose-built certification fixture passes and, per condition, only on
 **exact consensus** across `n = 3 executions × ≥2 distinct payloads`.
 
 - **How to install & run it (all prerequisites, step by step):**
-  [`doc/AUTOMATIC_LABELING.md`](doc/AUTOMATIC_LABELING.md)
+  [`docs/AUTOMATIC_LABELING.md`](docs/AUTOMATIC_LABELING.md)
 - **The final packer → empirical Type document (generated):**
-  [`doc/EMPIRICAL_TYPE_LABELS.md`](doc/EMPIRICAL_TYPE_LABELS.md)
+  [`docs/EMPIRICAL_TYPE_LABELS.md`](docs/EMPIRICAL_TYPE_LABELS.md)
 
 Key components: `ops/qemu/` (QEMU build, `paper_trace.c` plugin, staging,
 `run_trace.py`, `run_condition_matrix.py`, `cert_retry_loop.sh`),

@@ -24,7 +24,7 @@ Adding QEMU's own `-sandbox` would need a new QEMU build, because this one was c
 
 ## How a run works
 
-1. **Fetch** (trusted, network): `ops/qemu/mirror_malware_local.py` copies password-protected zips to the local mirror.
+1. **Deliver** (trusted): the password-protected zips are streamed to `/data/malware_zips` over SSH, see [Sample delivery](#sample-delivery). The VM never contacts the NAS.
 2. **Run** (untrusted, no network): `label_malware_types.py run` never contacts the NAS. A missing zip becomes `failed:not_mirrored`.
 3. For each sample, separate sandboxes unzip it, run QEMU, compress the trace, and classify it. The zip is opened only then. The scratch mount is `noexec`.
 4. Each sandbox writes to its own directory. The runner opens results without following links, checks type and size, and deletes everything afterwards.
@@ -33,53 +33,128 @@ The first process in every sandbox is `guard.py`. It checks user, capabilities, 
 
 `CORPUS_SANDBOX` is the one switch. Unset or `1` means required. `0` brings back the old bubblewrap path, for the old host only.
 
-## Install
+## Set up or check the VM
+
+One script does the whole setup on Ubuntu 24.04: packages, Python environment, classifier, QEMU copy, sandbox, network, firewall and self-test. Each step looks first and changes only what is wrong, so a second run changes nothing. It never starts a sample and never deletes samples, results or snapshots.
+
+Before the first run: mount `/data` from `/etc/fstab`, restore `/data/determinism` and `/data/malware_runtime` (see [MIGRATION_HANDOFF.md](MIGRATION_HANDOFF.md)), and install `uv` and Rust for the operator.
 
 ```bash
-sudo apt install apparmor zstd p7zip-full ntfs-3g qemu-utils xorriso python3-hivex
-uv python install 3.13
-(cd classifier_rs && cargo build --release)
-sudo ops/isolation/install.sh --operator resbears
-# log out and in once
-python3 ops/isolation/selftest.py --qemu /data/qemu-runtime/det-fix/qemu-system-x86_64 \
-    --plugin /data/determinism/paper_trace.final1.so
+sudo install -m 0644 ops/isolation/typer.conf.example /etc/corpus-typer.conf   # then fill it in
+sudo ops/isolation/setup.sh --check    # only says what it would change; exit code 1 if anything
+sudo ops/isolation/setup.sh
 ```
 
-Run the installer again after changing the classifier or anything in `ops/isolation`; until then the runner refuses to start. `--uninstall` removes it.
+After the first run, log out and in once (new group) and reboot (network). Run it again after changing the classifier or anything in `ops/isolation`; until then the campaign refuses to start. It refuses to replace the sandbox while samples run, and refuses the firewall if your own login comes from outside `ADMIN_NET`.
 
-The runner also needs `MALWARE_TRACE_TAP=1`, `MALWARE_INCOMING` and `MALWARE_BOOTED_BASE`. Without a RAM snapshot, staging mounts guest disks on the host as root, so that path is refused.
+The steps can also be run alone:
 
-Restored QEMU builds have lost their firmware links, because the archive stored each link as a small text file. Make a repaired runtime copy once and use it everywhere; the binary is identical, so its certified identity is too:
+| Script | Does | Undo |
+|---|---|---|
+| `install.sh` | sandbox, AppArmor profile, limits, `noexec` scratch | `--uninstall` |
+| `network.sh` | systemd-networkd files for the next boot | `--undo`, then reboot |
+| `firewall.sh` | nftables rules; without `--keep` a 3-minute trial | `--remove` |
+| `selftest.py` | 42 checks that the sandbox really confines | |
+
+The installer keeps the two Python wheels it needs in `/var/cache/corpus-sandbox`, checked against `uv.lock`, so a reinstall works with the firewall closed.
+
+Restored QEMU builds have lost their firmware links, because the archive stored each link as a small text file. `setup.sh` makes a repaired copy in `/data/qemu-runtime/det-fix` and checks QEMU and the plugin against the certified hashes. The binary is identical, so its certified identity is too.
+
+To re-certify, run `ops/campaign_scripts/recert_det.sh` or `recert_vmarm.sh`. Both trace the fixture in the sandbox, write only to a new directory under `/data/recert`, and never change a stamp.
+
+## Network and firewall
+
+The VM has one card on the trunk and tags its own traffic: VLAN 30, 802.1ad, MTU 1496. Netplan cannot do 802.1ad, so `network.sh` writes systemd-networkd files.
+
+| Direction | Allowed |
+|---|---|
+| In | SSH and ping from `ADMIN_NET` |
+| Out | answers to those connections, nothing else |
+| NAS | not reachable, and it stays that way |
+| DNS | closed; no resolver is configured either |
+| Time server | not needed |
+| Sandbox users | rejected before every other rule, even though they have no network at all |
+
+**Why no DNS:** guests have no network card, sandbox processes have an empty network namespace, and the runner contacts nobody.
+
+**Why no time server:** guest time comes from the instruction count, and the VM reads its clock from Proxmox at boot. Reboot before installs if the clock has drifted, because TLS checks dates.
+
+Every rejected outgoing packet is counted and logged with the user that sent it. On an idle or working VM both counters stay at 0, so any other value deserves a look:
 
 ```bash
-python3 ops/qemu/copy_qemu_runtime.py /data/determinism/qemu-det-fix /data/qemu-runtime/det-fix
+sudo nft list chain inet corpus output | grep counter
+sudo journalctl -k | grep 'corpus-.*OUT='       # corpus-sandbox-out: from a sandbox; corpus-out: anything else
 ```
 
-To re-certify, install `python3-hivex` and run `ops/campaign_scripts/recert_det.sh` or `recert_vmarm.sh`. Both trace the fixture in the sandbox, write only to a new directory under `/data/recert`, and never change a stamp.
+### Installs and updates
 
-## Firewall inside the VM
+Stop the campaign first, and open the same ports in the router for that time.
 
 ```bash
-sudo ops/isolation/firewall.sh --admin ADMIN_NET --dns RESOLVER          # 3-minute trial
-sudo ops/isolation/firewall.sh --admin ADMIN_NET --dns RESOLVER --keep   # while samples run
+sudo ops/isolation/firewall.sh --admin ADMIN_NET --dns RESOLVER --web --keep
+sudo resolvectl dns typer30 RESOLVER         # until the next boot
+# ... install ...
+sudo ops/isolation/setup.sh                  # closes everything again
 ```
 
-No time server is needed. Guest time comes from the instruction count, and the VM reads its clock from Proxmox at boot. Reboot it before installs if the clock has drifted, because TLS checks dates.
+`setup.sh` turns off the automatic updates, because they cannot work behind this firewall. Update by hand between campaigns.
 
-Add `--nas IP` while mirroring and `--web` while installing, and drop both before running samples. Incoming traffic is SSH from the admin network only. Sandbox users are rejected first, even though they have no network to begin with. Outside the VM, block it from the management network, the NAS during runs, and other VMs.
+If the VM does not come up, log in on the Proxmox console and run `network.sh --undo` and reboot, or `firewall.sh --remove`.
 
-## Moving the VM to another network
+## Sample delivery
 
-`network.sh` writes one netplan file for the next boot and removes all others, including old static routes. The rules in `firewall.sh` name no interface and do not depend on the MTU.
+Samples go NAS → controller → dev station (pipe only) → typer. They stay in their password-protected zips the whole way and are opened only in the typer's sandbox.
+
+1. **Mount the share with UTF-8 names**, read-only, on the controller. Without `iocharset=utf8` Linux shows every character outside Latin-1 as `?` and cannot open those files; 120 samples looked missing for that reason. The option needs the kernel module `nls_utf8` (on Ubuntu in `linux-modules-extra-$(uname -r)`).
+
+   ```bash
+   sudo mount -t cifs //NAS/samples /mnt/qnap_utf8 -o ro,vers=3.0,iocharset=utf8,credentials=FILE
+   ```
+
+2. **Match by exact name** against `zip_file` in the worklist. Never match by `?` patterns: several files share the same pattern.
+3. **Stream** the listed files, with the names separated by zero bytes:
+
+   ```bash
+   ssh -n CONTROLLER 'cd /mnt/qnap_utf8/flat_zip_malware && tar --null --no-unquote -T LIST -cf -' \
+       | ssh malware-typer 'tar -C /data/malware_zips -xf -'
+   ```
+
+4. **Compare SHA-256 per file** on both sides. Compare sorted lists, not one hash over the output of parallel jobs: the order of that output is random. Use the same order on both machines:
+
+   ```bash
+   find . -maxdepth 1 -name '*.zip' -printf '%f\0' | xargs -0 -P 16 -n 200 sha256sum -- > unsorted
+   LC_ALL=C sort -k2 unsorted > zips.sha256
+   ```
+
+5. **Copy the worklist last**, to `/data/malware_worklist.jsonl`. Its presence means the delivery is complete.
+
+`ops/qemu/mirror_malware_local.py` still copies straight from the NAS, but not from this VM.
+
+## Running the campaign
+
+All settings are in `ops/campaign_scripts/malware_campaign.sh`: certified lane, 1 repetition, 1 billion sample instructions, 16 guests. No `.env` is needed.
 
 ```bash
-sudo ops/isolation/network.sh --address ADDRESS/24 --gateway GATEWAY --dns RESOLVER --mtu 1496
-sudo ops/isolation/firewall.sh --admin ADMIN_NET --dns RESOLVER          # trial; test a second SSH login
-sudo ops/isolation/firewall.sh --admin ADMIN_NET --dns RESOLVER --keep
-sudo poweroff                                                            # then move the network card
+C=ops/campaign_scripts/malware_campaign.sh
+$C prepare           # hash, size and kind of every sample, read in the sandbox; writes the lists
+$C start pilot       # /data/malware_campaign/pilot.jsonl, 50 samples
+$C start full        # everything, in a fixed random order
+$C status full       # progress, outcomes, samples per hour, expected end, memory, disk
+$C stop              # clean stop; "start" continues where it was, also after a reboot
+$C report full       # every sample with its outcome and reason; disagreements with the packer table
+RERUN=1 $C start full   # once at the end: failed samples again
 ```
 
-If the VM does not come up, log in on the Proxmox console and run `network.sh --undo` or `firewall.sh --remove`. Installs and updates need `--web` and the same opening in the router.
+- **Order:** random with a fixed seed that depends only on the sample names, so a partial result is representative of the whole list.
+- **Identity:** `zip_file` identifies a sample. Verdicts are named by its hash. Names from before December 2026 used the first 40 characters of the sample name; in this worklist 70 samples would have shared a file with another one.
+- **Duplicates:** `prepare` keeps one row per SHA-256 in `full.jsonl` and lists the others in `duplicates.jsonl`. The current worklist has none.
+- **What a verdict checks:** the hash of the unpacked sample must equal the inventory, otherwise `failed:sha256_mismatch`.
+
+Fetch results from the dev station. Treat them as untrusted data, because they come from the machine that ran the malware:
+
+```bash
+ops/campaign_scripts/pull_results.sh DEST    # small text files only; no links, samples or traces
+```
 
 ## Accuracy after sandboxing
 

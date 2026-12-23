@@ -1,8 +1,21 @@
 # Handoff and restore guide: corpus analysis host ("debian", 10.100.99.69)
 
-> **Update, 2026-12-23.** Moved to Ubuntu 24.04 without Xen. Malware runs now need the sandbox in
-> [ISOLATION.md](ISOLATION.md). The classifier no longer needs hundreds of GB, stable Rust is enough,
-> and all tests pass. Where this file differs from ISOLATION.md or `.env.example`, those are right.
+> **Update, 2026-12-23: the typer now runs on its own VM.** This file describes the old host and how
+> to restore its data. For everything about running the typer, [ISOLATION.md](ISOLATION.md) is right
+> where the two differ. What changed:
+>
+> | | Old host (below) | Now |
+> |---|---|---|
+> | Machine | `debian`, 10.100.99.69, Xen dom0, 352 GB | `malware-typer`, 10.0.3.10, Proxmox VM, 32 vCPU, 128 GB, 100 GB OS disk and about 920 GB `/data` |
+> | System | Debian 12 | Ubuntu 24.04, no Xen |
+> | Network | lab network, NAS and internet | VLAN 30 (802.1ad, MTU 1496); SSH in from 10.100.203.0/24; nothing out: no NAS, DNS or internet |
+> | Setup | sections 3, 4 and 7 by hand | section 5 for the data, then `ops/isolation/setup.sh` |
+> | Samples | read from the NAS | streamed to `/data/malware_zips` over SSH |
+> | Containment | service account and bubblewrap | sandbox, required for every run |
+> | QEMU path | `/data/determinism/qemu-det-fix` | `/data/qemu-runtime/det-fix`: same binary, repaired firmware links |
+> | Settings | `.env` | `ops/campaign_scripts/malware_campaign.sh` |
+> | Guests at once | 11 | 16 |
+> | Classifier | up to 300 GB, nightly Rust | 12 GB limit, stable Rust |
 
 Written 2026-12-09 when the vCenter cluster was decommissioned and work moved to Proxmox.
 Audience: a new agent (Claude Code or human) rebuilding this machine from scratch.
@@ -69,6 +82,8 @@ They are not in git. Every credential is written out verbatim in the Box copy of
 
 ## 3. Proxmox VM to create
 
+> Written for the old memory needs. 128 GB is enough for 16 guests now; use Ubuntu 24.04. Keep CPU type `host` and `/data` at its path.
+
 | Setting | Recommendation | Why |
 |---|---|---|
 | CPU | 32 vCPU, **type `host`** | QEMU was built with `-march=native` on an Ice Lake Xeon. `host` exposes the same ISA so the archived binaries run. A generic `x86-64-v2` type can SIGILL them. |
@@ -84,6 +99,8 @@ Install Debian 12 (bookworm), standard plus SSH. Create user `resbears` (uid 100
 ---
 
 ## 4. Packages
+
+> Now done by `ops/isolation/setup.sh`. The list below is for building QEMU or snapshots.
 
 The exact original list is in `02_system_etc_root.zip`. `sysinfo/` (also uploaded) has `apt_manual.txt` (308 manually installed packages), `dpkg_selections.txt` and `dpkg_l.txt`. The quickest route on a fresh Debian 12:
 
@@ -278,7 +295,10 @@ The verdict for `5869f52973…` should be `dynamic TYPE_VI-F`, matching `/data/e
 - Four samples needed huge classifier memory (a hashbrown table at 2^31 buckets). They were finished one at a time with `MALWARE_CLASSIFY_MEM_GB=300`.
 - The full narrative is in `docs/LESSONS_LEARNED_PACKER_CAMPAIGN.md` §§1–11. **Keep this doc updated with every new finding** (standing owner instruction).
 
-### Malware campaign: NOT STARTED, waiting for the owner's go-ahead
+### Malware campaign: full run NOT STARTED, waiting for the owner's go-ahead
+
+> 2026-12-23: the samples are on the typer and a pilot was approved. Run it as in ISOLATION.md,
+> "Running the campaign". The instructions below are the old way.
 
 - Worklist: `empirical_results/malware/worklist.jsonl` (25,820 rows, all Win32 x86 packed). Sources are NAS `flat_zip_malware` (18,506) and `dike_dataset` (7,314).
 - Copies for the loop-profiler agent are on the NAS at `//<NAS address, PACKER_NAS_SERVER in .env>/samples/loop_profiler_runs/malware_worklist.{next,arch,added_since_19144}.jsonl`.
@@ -310,7 +330,7 @@ The verdict for `5869f52973…` should be `dynamic TYPE_VI-F`, matching `/data/e
   - `dike_dataset`;
   - `loop_profiler_runs/`.
 - These were **not** copied to Box. If the NAS is also being decommissioned, copy them first (ask the owner).
-- To recreate the local mirrors after restore, use `ops/qemu/mirror_malware_local.py` (to `/data/malware_zips`). For EMBER, copy `//<NAS address, PACKER_NAS_SERVER in .env>/samples/ember2024_testset/binaries` to `/data/ember2024/binaries`.
+- For the typer VM see ISOLATION.md, "Sample delivery": it cannot reach the NAS, and names with non-ASCII characters need a mount with `iocharset=utf8`. On a machine with NAS access, use `ops/qemu/mirror_malware_local.py` (to `/data/malware_zips`). For EMBER, copy `//<NAS address, PACKER_NAS_SERVER in .env>/samples/ember2024_testset/binaries` to `/data/ember2024/binaries`.
 - Python SMB access uses `smbprotocol` / `smbclient` (`smbclient.register_session("<NAS address, PACKER_NAS_SERVER in .env>", username=..., password=...)`); see `empirical_types/nas.py`. Load creds with `set -a && source .env && set +a`.
 
 ---
