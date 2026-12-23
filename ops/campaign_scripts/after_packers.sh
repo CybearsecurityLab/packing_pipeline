@@ -23,7 +23,7 @@ stamp "stage 2: packer label report and commit"
 uv run python /data/determinism/scripts/packer_label_report.py > docs/PACKER_RELABEL_2026-11.md 2>/data/determinism/vmarm/report.err
 uv run python ops/qemu/build_label_document.py >/dev/null 2>&1 || true
 git add manifest/type docs/EMPIRICAL_TYPE_LABELS.md docs/PACKER_TYPE_LABELS.md docs/PACKER_RELABEL_2026-11.md
-git commit -q -m "Relabel the benign packer corpus on the redist guest with the corrected paper classifier and record the VM arm for unresolved conditions" && git push -q origin main
+git commit -q -m "Relabel the benign packer corpus on the redist guest with the corrected paper classifier and record the VM arm for unresolved conditions"
 stamp "stage 2 committed rc=$?"
 
 stamp "stage 3: EMBER certified lane at 1B"

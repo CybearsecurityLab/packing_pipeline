@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Empirically label EVERY packer family+version in the NAS (one representative
 testcase per family_version -- the Type is invariant across a family+version's
-testcases).  Resumable; commits+pushes each label.  Sample-fallback: if the chosen
+testcases).  Resumable; commits each label, never pushes.  Sample-fallback: if the chosen
 payloads do not yield a consensus Type (a sample that evades/crashes/doesn't
 unpack), it retries with DIFFERENT samples before recording an UNRESOLVED reason.
 
@@ -455,8 +455,6 @@ def label_condition_vmarm(w: dict) -> None:
             sh(["git", "commit", "-q", "-m",
                 f"VM arm: {tag} -> {result['vm_arm_outcome']} "
                 f"({result['vm_arm_type'] or 'no Type'})"])
-            sh(["git", "push", "origin", "feature/empirical-type-backend"],
-               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     rd = REPO / f"{RUNS_ROOT}/{tag}"
     traces = sorted(rd.glob("*/trace.jsonl"))
     keep = {traces[0]} if traces and not result["vm_arm_type"] else set()
@@ -557,8 +555,6 @@ def label_condition(w: dict) -> None:
             sh(["git", "add", f"empirical_results/qemu_runtime/configs/{tag}.json"])
             sh(["git", "commit", "-q", "-m",
                 f"Empirical label: {tag} -> {label} ({w['testcase']})"])
-            sh(["git", "push", "origin", "feature/empirical-type-backend"],
-               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     rd = REPO / f"{RUNS_ROOT}/{tag}"
     traces = sorted(rd.glob("*/trace.jsonl"))
     keep = set()

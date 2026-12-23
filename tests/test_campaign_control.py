@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -165,6 +166,15 @@ class QemuRuntimeTests(unittest.TestCase):
             self.assertEqual([(out / n).read_bytes() for n in ("bios.bin", "linked.bin", "plain.bin")],
                              [b"\xeaBIOS", b"\xeaBIOS", b"rom"])
             self.assertEqual((share / "bios.bin").read_text(), str(root / "src.bin"))
+
+
+class NoPushTests(unittest.TestCase):
+    def test_no_script_pushes(self):
+        pattern = re.compile(r"git\b[^\n;|&]*\bpush\b|[\"']push[\"']")
+        found = [str(path.relative_to(ROOT)) for folder in ("ops", "empirical_types")
+                 for path in (ROOT / folder).rglob("*") if path.suffix in (".py", ".sh")
+                 and pattern.search(path.read_text(errors="replace"))]
+        self.assertEqual(found, [])
 
 
 class NasConfigTests(unittest.TestCase):
