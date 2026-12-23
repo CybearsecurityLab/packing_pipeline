@@ -11,6 +11,7 @@ begin dismiss-test
 echo 1 > "$OUT/DISMISS.TXT"
 stage DISMISS.TXT "$OUT/DISMISS.TXT"
 trace
+# dismiss.log is written only by the debug launcher
 for name in dismiss.log msgbox_done.txt; do
   python3 - "$RUN" "$OUT" "$name" <<'PY'
 import subprocess, sys
@@ -31,3 +32,5 @@ except OSError:
 PY
 done
 finish
+grep -q closed "$OUT/msgbox_done.txt" 2>/dev/null || die "the message box was not closed"
+echo "[recert] the launcher closed the message box"

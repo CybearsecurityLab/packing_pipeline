@@ -1,12 +1,17 @@
-#include <stdio.h>
 #include <windows.h>
 
 int main(void)
 {
-    int answer = MessageBoxA(NULL, "Close me", "msgbox_probe", MB_OK);
-    FILE *file = fopen("C:\\Panda\\msgbox_done.txt", "w");
-    if (!file) return 1;
-    fprintf(file, "closed %d\n", answer);
-    fclose(file);
+    static const char text[] = "message box closed\r\n";
+    DWORD written;
+    HANDLE file;
+
+    MessageBoxA(NULL, "Close me", "msgbox_probe", MB_OK);
+    file = CreateFileA("C:\\Panda\\msgbox_done.txt", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                       FILE_FLAG_WRITE_THROUGH, NULL);
+    if (file == INVALID_HANDLE_VALUE) return 1;
+    WriteFile(file, text, sizeof(text) - 1, &written, NULL);
+    FlushFileBuffers(file);
+    CloseHandle(file);
     return 0;
 }
