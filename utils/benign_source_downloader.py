@@ -10,6 +10,11 @@ import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from tqdm import tqdm
 
+try:
+    from .binary_info import get_pe_machine, get_sha256
+except ImportError:  # direct-script launch (e.g. `uv run utils/benign_source_downloader.py`)
+    from binary_info import get_pe_machine, get_sha256
+
 # --- CONFIGURATION ---
 LIMIT = 200
 # Max seconds to wait for a single package download before skipping it
@@ -19,7 +24,9 @@ MAX_WORKERS = max(1, int((os.cpu_count() or 1) * 0.80))
 
 # Guards shared manifest state and folder post-processing across threads
 _manifest_lock = threading.Lock()
-BASE_DIR = "../benign_sources"
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BASE_DIR = os.path.join(PROJECT_ROOT, "benign_sources")
+IMAGE_FILE_MACHINE_I386 = 0x014C
 MANIFEST_DIR = os.path.join(BASE_DIR, "manifest")
 
 # File mappings (Removed x64)
@@ -108,6 +115,17 @@ def delete_yaml_files(folder):
             pass
 
 
+def unique_path(folder, name):
+    """Path for `name` in `folder`, numbered if that name is already taken."""
+    stem, ext = os.path.splitext(name)
+    dest = os.path.join(folder, name)
+    n = 0
+    while os.path.exists(dest):
+        n += 1
+        dest = os.path.join(folder, f"{stem}_{n}{ext}")
+    return dest
+
+
 def handle_zips(folder):
     """
     Finds .zip files, extracts executables, moves them to the root of 'folder',
@@ -132,13 +150,11 @@ def handle_zips(folder):
                 for file in files:
                     if file.lower().endswith((".exe", ".msi")):
                         source = os.path.join(root, file)
-                        dest = os.path.join(folder, file)
 
                         # Move the executable out to the main folder
-                        if not os.path.exists(dest):
-                            shutil.move(source, dest)
-                            found_exe = True
-                            tqdm.write(f"   -> Extracted: {file}")
+                        shutil.move(source, unique_path(folder, file))
+                        found_exe = True
+                        tqdm.write(f"   -> Extracted: {file}")
 
             # Cleanup: Delete the zip and the temp folder
             os.remove(zip_path)
@@ -153,11 +169,34 @@ def handle_zips(folder):
             tqdm.write(f"   -> Zip Error: {e}")
 
 
+def _add_payload(src, x86_dir, safe_id, manifest_data):
+    """Move one exe into x86_dir unless its content is already there."""
+    size = os.path.getsize(src)
+    sha = None
+    for entry in os.scandir(x86_dir):
+        if entry.is_file() and entry.stat().st_size == size:
+            sha = sha or get_sha256(src)
+            if get_sha256(entry.path) == sha:
+                tqdm.write(
+                    f"   -> Duplicate of {entry.name}, dropped: {os.path.basename(src)}"
+                )
+                return False
+    name = os.path.basename(src)
+    if os.path.exists(os.path.join(x86_dir, name)):
+        stem, ext = os.path.splitext(name)
+        name = f"{stem}__{safe_id}{ext}"
+    dest = unique_path(x86_dir, name)
+    shutil.move(src, dest)
+    manifest_data["x86"].append(os.path.basename(dest))
+    return True
+
+
 def download_one(app_id, manifest_data):
     """Download a package and keep only its .exe output.
 
     The package is counted as successful ONLY if it produces at least one
-    .exe. Any .msi or other installer artifacts are discarded. Returns True
+    new 32-bit .exe: packages requested as x86 can still carry x64 binaries,
+    and packages can share one installer. Any .msi or other installer artifacts are discarded. Returns True
     on success.
     """
     x86_dir = os.path.join(BASE_DIR, "x86")
@@ -200,28 +239,22 @@ def download_one(app_id, manifest_data):
         for root, _dirs, files in os.walk(staging):
             for f in files:
                 if f.lower().endswith(".exe") and ".packed" not in f.lower():
-                    produced.append(os.path.join(root, f))
+                    path = os.path.join(root, f)
+                    if get_pe_machine(path) == IMAGE_FILE_MACHINE_I386:
+                        produced.append(path)
 
         if produced:
             # Move exes into the shared x86 dir + record them under the lock.
             with _manifest_lock:
-                for src in produced:
-                    name = os.path.basename(src)
-                    dest = os.path.join(x86_dir, name)
-                    # Disambiguate clashing names so packages don't clobber.
-                    if os.path.exists(dest):
-                        stem, ext = os.path.splitext(name)
-                        name = f"{stem}__{safe_id}{ext}"
-                        dest = os.path.join(x86_dir, name)
-                    if not os.path.exists(dest):
-                        shutil.move(src, dest)
-                    if name not in manifest_data["x86"]:
-                        manifest_data["x86"].append(name)
-            tqdm.write(f"[x86] Success ({len(produced)} exe): {app_id}")
-            success = True
+                added = sum(
+                    _add_payload(src, x86_dir, safe_id, manifest_data)
+                    for src in produced
+                )
+            tqdm.write(f"[x86] Added {added} of {len(produced)} exe: {app_id}")
+            success = added > 0
         else:
             # No usable executable (e.g. msi-only) -> discard, do not count.
-            tqdm.write(f"[x86] No .exe produced, discarded: {app_id}")
+            tqdm.write(f"[x86] No 32-bit .exe produced, discarded: {app_id}")
 
     except subprocess.TimeoutExpired:
         # Download took longer than DOWNLOAD_TIMEOUT seconds, skip and move on
