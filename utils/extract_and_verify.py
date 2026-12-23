@@ -33,15 +33,22 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from multiprocessing import cpu_count
+
+try:
+    from .binary_info import get_sha256
+except ImportError:  # direct-script launch (e.g. `python utils/extract_and_verify.py`)
+    from binary_info import get_sha256
 
 # -----------------------------------------------------------------------
 # 7-Zip
 # -----------------------------------------------------------------------
 _7Z_CANDIDATES = [
-    r"C:\Users\resbears\scoop\shims\7z.exe",
+    os.path.join(os.path.expanduser("~"), "scoop", "shims", "7z.exe"),
     r"C:\Program Files\7-Zip\7z.exe",
     r"C:\Program Files (x86)\7-Zip\7z.exe",
     "7z",
@@ -238,9 +245,51 @@ def _is_archive_by_magic(path):
         return False
 
 
+def _move_extracted(staging, output_dir):
+    """Move extracted files into output_dir without overwriting another sample.
+
+    A name that is already taken gets a numeric suffix, unless the content is
+    identical, in which case the duplicate is dropped.
+    """
+    for dirpath, _, files in os.walk(staging):
+        for name in files:
+            source = os.path.join(dirpath, name)
+            if os.path.islink(source):
+                continue
+            sha = get_sha256(source)
+            stem, ext = os.path.splitext(name)
+            target = os.path.join(output_dir, name)
+            n = 0
+            while os.path.lexists(target):
+                if os.path.isfile(target) and get_sha256(target) == sha:
+                    break
+                n += 1
+                target = os.path.join(output_dir, f"{stem}_{n}{ext}")
+            else:
+                shutil.move(source, target)
+
+
 def extract_archive(seven_z, archive_path, output_dir, passwords, tracker):
-    """Try each password; update tracker; return True on success."""
+    """Try each password; update tracker; return True on success.
+
+    Every attempt extracts into its own staging dir. 7-Zip leaves empty files
+    behind when the password is wrong, and those must never be verified as
+    samples.
+    """
     os.makedirs(output_dir, exist_ok=True)
+    staging_root = os.path.join(output_dir, "_temp_build")
+    os.makedirs(staging_root, exist_ok=True)
+    try:
+        return _extract_with_passwords(
+            seven_z, archive_path, output_dir, staging_root, passwords, tracker
+        )
+    finally:
+        shutil.rmtree(staging_root, ignore_errors=True)
+
+
+def _extract_with_passwords(
+    seven_z, archive_path, output_dir, staging_root, passwords, tracker
+):
     name = os.path.basename(archive_path)
     tried = []
 
@@ -249,14 +298,16 @@ def extract_archive(seven_z, archive_path, output_dir, passwords, tracker):
         tried.append(pw)
         _log.debug(f"  Trying {label}  →  {name}")
 
-        cmd = [seven_z, "e", archive_path, f"-o{output_dir}",
-               "-y", "-aoa", f"-p{pw}"]
+        staging = tempfile.mkdtemp(dir=staging_root)
+        cmd = [seven_z, "e", archive_path, f"-o{staging}",
+               "-y", "-aou", f"-p{pw}"]
         try:
             r = subprocess.run(cmd, capture_output=True, timeout=600,
                                text=True, encoding="utf-8", errors="replace")
             combined = (r.stdout + r.stderr).lower()
 
             if r.returncode == 0:
+                _move_extracted(staging, output_dir)
                 _log.info(f"  OK   password={label}  {name}")
                 tracker.mark(archive_path, "ok", password=pw, tried=tried)
                 return True
@@ -485,8 +536,7 @@ def main():
         return
 
     if exe_count == 0:
-        _log.warning("No .exe files found — nothing to verify.")
-        return
+        _log.warning("No .exe files found — only extensionless PE files will be verified.")
 
     # --- Step 2: Verify ---
     _log.info(f"Running pack_verifier  →  {csv_path}")

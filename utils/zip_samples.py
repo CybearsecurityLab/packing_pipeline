@@ -26,13 +26,17 @@ Options:
 """
 
 import argparse
-import collections
 import concurrent.futures
 import csv
 import os
 import subprocess
 import sys
 from multiprocessing import cpu_count
+
+try:
+    from .make_final_csv import resolve_zip_names
+except ImportError:  # direct-script launch (e.g. `python utils/zip_samples.py`)
+    from make_final_csv import resolve_zip_names
 
 # Force UTF-8 output so filenames with non-ASCII chars don't crash on Windows terminals
 if hasattr(sys.stdout, "reconfigure"):
@@ -41,7 +45,7 @@ if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 _7Z_CANDIDATES = [
-    r"C:\Users\resbears\scoop\shims\7z.exe",
+    os.path.join(os.path.expanduser("~"), "scoop", "shims", "7z.exe"),
     r"C:\Program Files\7-Zip\7z.exe",
     r"C:\Program Files (x86)\7-Zip\7z.exe",
     "7z",
@@ -57,26 +61,6 @@ def _find_7z():
         except Exception:
             continue
     return None
-
-
-def _resolve_zip_names(sample_files):
-    """
-    Build a list of (sample_file, zip_basename) pairs.
-    Collisions: first occurrence keeps bare name; subsequent get _1, _2, …
-    """
-    seen = collections.Counter()
-    results = []
-    for sf in sample_files:
-        fname = os.path.basename(sf)           # e.g. "malware.exe"
-        stem, ext = os.path.splitext(fname)   # "malware", ".exe"
-        count = seen[fname]
-        seen[fname] += 1
-        if count == 0:
-            zip_name = fname + ".zip"          # malware.exe.zip
-        else:
-            zip_name = f"{stem}_{count}{ext}.zip"  # malware_1.exe.zip
-        results.append((sf, zip_name))
-    return results
 
 
 def _zip_one(seven_z, sample_path, zip_path, password):
@@ -168,20 +152,27 @@ def main():
     with open(csv_path, newline="", encoding="utf-8") as f:
         rows = list(csv.DictReader(f))
 
-    if args.only_packed:
-        rows = [r for r in rows if r.get("packed", "").strip().lower() in ("true", "yes", "1")]
-        print(f"[*] --only-packed: {len(rows)} packed samples selected")
+    # Name every row before filtering so a zip always gets the name that
+    # make_final_csv.py wrote for it, whatever subset is being zipped.
+    if rows and all(r.get("zip_file") for r in rows):
+        names = [r["zip_file"] for r in rows]
+    else:
+        names = resolve_zip_names(r["sample_file"] for r in rows)
+    named_rows = list(zip(rows, names))
 
-    # Resolve output zip names (collision-safe)
-    sample_files = [r["sample_file"] for r in rows]
-    name_pairs   = _resolve_zip_names(sample_files)   # [(sample_file, zip_basename), ...]
+    if args.only_packed:
+        named_rows = [
+            (r, name) for r, name in named_rows
+            if r.get("packed", "").strip().lower() in ("true", "yes", "1")
+        ]
+        print(f"[*] --only-packed: {len(named_rows)} packed samples selected")
 
     # Build work list — resolve full paths, skip already-done zips
     work = []
     skipped = 0
     missing_src = 0
-    for sf, zip_name in name_pairs:
-        full_sample = os.path.join(base_dir, sf)
+    for row, zip_name in named_rows:
+        full_sample = os.path.join(base_dir, row["sample_file"])
         zip_path    = os.path.join(output_dir, zip_name)
 
         if os.path.exists(zip_path):
@@ -192,7 +183,7 @@ def main():
             continue
         work.append((full_sample, zip_path))
 
-    total = len(rows)
+    total = len(named_rows)
     print(f"\n[*] Total samples:   {total:,}")
     if skipped:
         print(f"[*] Already zipped:  {skipped:,}  (skipping)")

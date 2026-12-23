@@ -10,9 +10,9 @@ extract_and_verify.py and writes a slim CSV:
     packer_label  — named packer (e.g. "upx", "vmprotect") or
                     "unknown" when packed but unidentified, or
                     "" when not packed
-    packed        — True / False
+    packed        — True / False, or "" when every detector errored
 
-zip_file naming mirrors zip_samples.py exactly:
+zip_file naming is shared with zip_samples.py:
   • First occurrence of a basename → basename + ".zip"  (e.g. setup.exe.zip)
   • Subsequent collisions          → stem_N + ext + ".zip"  (e.g. setup_1.exe.zip)
 
@@ -21,6 +21,7 @@ This means every row in this CSV maps 1-to-1 to a file in the flat zip directory
 Rules
 -----
 * packed  = overall_packed == 'yes'   → True
+            overall_packed == 'error' → ""  (no verdict, not a negative)
             otherwise                 → False
 
 * packer_label:
@@ -45,14 +46,27 @@ import os
 import sys
 
 
-def _resolve_zip_name(basename: str, seen: collections.Counter) -> str:
-    """Return the flat zip filename for this sample, matching zip_samples.py logic."""
-    stem, ext = os.path.splitext(basename)
-    count = seen[basename]
-    seen[basename] += 1
-    if count == 0:
-        return basename + ".zip"          # setup.exe.zip
-    return f"{stem}_{count}{ext}.zip"    # setup_1.exe.zip
+def resolve_zip_names(sample_files) -> list[str]:
+    """Return one flat zip filename per sample, in order, never repeating one.
+
+    Uniqueness is case-insensitive because the zips live on NTFS / SMB: two
+    rows sharing a name would point one of the labels at the wrong sample.
+    """
+    counts = collections.Counter()
+    used = set()
+    names = []
+    for sample_file in sample_files:
+        basename = os.path.basename(sample_file)
+        stem, ext = os.path.splitext(basename)
+        while True:
+            count = counts[basename]
+            counts[basename] += 1
+            name = f"{basename}.zip" if count == 0 else f"{stem}_{count}{ext}.zip"
+            if name.lower() not in used:
+                break
+        used.add(name.lower())
+        names.append(name)
+    return names
 
 
 def make_final_csv(input_path: str, output_path: str) -> None:
@@ -67,25 +81,23 @@ def make_final_csv(input_path: str, output_path: str) -> None:
     unpacked_count = 0
     unknown_count  = 0
     named_count    = 0
-
-    seen_basenames = collections.Counter()
+    error_count    = 0
 
     with open(input_path, newline="", encoding="utf-8") as fin, \
          open(output_path, "w", newline="", encoding="utf-8") as fout:
 
-        reader = csv.DictReader(fin)
+        rows = list(csv.DictReader(fin))
+        zip_names = resolve_zip_names(row.get("file", "") for row in rows)
         writer = csv.DictWriter(
             fout,
             fieldnames=["zip_file", "sample_file", "packer_label", "packed"],
         )
         writer.writeheader()
 
-        for row in reader:
+        for row, zip_file in zip(rows, zip_names):
             sample_file = row.get("file", "")
-            basename    = os.path.basename(sample_file)
-            zip_file    = _resolve_zip_name(basename, seen_basenames)
-
-            is_packed = row.get("overall_packed", "no") == "yes"
+            verdict     = row.get("overall_packed", "no")
+            is_packed   = verdict == "yes"
 
             if is_packed:
                 packed_count += 1
@@ -97,8 +109,12 @@ def make_final_csv(input_path: str, output_path: str) -> None:
                     packer_label = "unknown"
                     unknown_count += 1
             else:
-                unpacked_count += 1
                 packer_label = ""
+                if verdict == "error":
+                    is_packed = ""
+                    error_count += 1
+                else:
+                    unpacked_count += 1
 
             writer.writerow({
                 "zip_file":     zip_file,
@@ -107,7 +123,7 @@ def make_final_csv(input_path: str, output_path: str) -> None:
                 "packed":       is_packed,
             })
 
-    total = packed_count + unpacked_count
+    total = packed_count + unpacked_count + error_count
     print(f"[*] Read   {total:,} rows from {input_path}")
     print(f"[*] Wrote  {total:,} rows to   {output_path}")
     print(f"")
@@ -115,6 +131,7 @@ def make_final_csv(input_path: str, output_path: str) -> None:
     print(f"      named      : {named_count:,}")
     print(f"      unknown    : {unknown_count:,}")
     print(f"    packed=False : {unpacked_count:,}")
+    print(f"    no verdict   : {error_count:,}")
 
 
 def main():
