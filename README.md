@@ -351,7 +351,7 @@ uv run python utils/size_report.py packed_sources benign_sources/x86 --content -
 
 ### Data appended to installers
 
-Installers carry their files behind the last section of the program. Some packers copy this data, others drop it and leave only the installer's own code. The gate accepts both. `published_shas.jsonl`, `manifest.jsonl` and `size_report.csv` record it per file, so that samples can be filtered later without packing again: `appended_size` is the size of the data in the original (without the certificate), and `appended_data` is one of:
+Installers carry their files behind the last section of the program. Some packers copy this data, others drop it and leave only the installer's own code. The gate accepts both on purpose, because the corpus is for studying the packer and its unpacking code, not the payload: stripped installers stay in and are only marked. `published_shas.jsonl`, `manifest.jsonl` and `size_report.csv` record it per file, so that samples can be filtered later without packing again: `appended_size` is the size of the data in the original (without the certificate), and `appended_data` is one of:
 
 | Value | Meaning |
 |---|---|
