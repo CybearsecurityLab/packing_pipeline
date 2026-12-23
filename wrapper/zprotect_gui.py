@@ -5,10 +5,10 @@ ZProtect by Licho is a GUI-only PE protector.
 This wrapper:
   1. Launches ZProtect.exe
   2. Finds the main window
-  3. Clicks the file open button (0.8 x, 0.15 y) to open Windows Explorer
+  3. Clicks the file open button to open the file picker
   4. Selects the input file via the file picker
   5. Presses Enter to confirm
-  6. Clicks second File menu option (0.12 x, 0.05 y) to trigger protection
+  6. Clicks the green Protect button in the toolbar
   7. Watches for output file ({stem}.zp.exe in input directory)
   8. Moves output to output_dir
   9. Closes the application
@@ -21,6 +21,7 @@ from pathlib import Path
 from base_gui import BaseGUI
 
 ZPROTECT_TIMEOUT = 60
+OPEN_BUTTON = 1054
 
 
 class ZProtectGUI(BaseGUI):
@@ -103,7 +104,7 @@ class ZProtectGUI(BaseGUI):
             time.sleep(0.5)
 
             # Click file open button to trigger Windows Explorer file picker
-            if not self.click_at_percent(0.8, 0.15, "file open button"):
+            if not self.click_control(OPEN_BUTTON, "file open button"):
                 self.close_application()
                 return False
 
@@ -118,8 +119,7 @@ class ZProtectGUI(BaseGUI):
             print("[INFO] Pressed Enter to confirm file selection")
             time.sleep(0.5)
 
-            # Click second File menu option to trigger protection
-            if not self.click_at_percent(0.12, 0.05, "File menu second option"):
+            if not self.click_at_percent(0.177, 0.05, "Protect toolbar button"):
                 self.close_application()
                 return False
             time.sleep(0.5)
