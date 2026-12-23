@@ -144,9 +144,26 @@ def qemu_problem(box: Path, qemu: Path, plugin: Path | None = None) -> str | Non
                                     execs=execs, seconds=120),
                             capture_output=True, text=True, stdin=subprocess.DEVNULL)
     if result.returncode == 0 and "QEMU emulator version" in result.stdout:
-        return None
+        return qemu_firmware_problem(box, qemu, execs)
     return (f"{qemu} does not start in the sandbox (rc={result.returncode}): "
             f"{(result.stderr or result.stdout).strip()[-300:]}")
+
+
+def qemu_firmware_problem(box: Path, qemu: Path, execs) -> str | None:
+    """Create the machine, which loads the BIOS and VGA ROM, then quit before running it."""
+    firmware = qemu.parent / "qemu-bundle/usr/local/share/qemu"
+    reads = [qemu.parent, *({entry.resolve().parent for entry in firmware.iterdir()}
+                            if firmware.is_dir() else ())]
+    result = subprocess.run(
+        command("guest", [box], [qemu, "-machine", "pc", "-accel", "tcg", "-cpu", "qemu64",
+                                 "-m", "64", "-display", "none", "-net", "none", "-S",
+                                 "-monitor", "stdio"], reads=reads, execs=execs, seconds=120),
+        capture_output=True, text=True, input="quit\n")
+    if result.returncode == 0:
+        return None
+    return (f"{qemu} cannot create a machine in the sandbox (rc={result.returncode}): "
+            f"{result.stderr.strip()[-300:]}; if firmware is missing, see "
+            f"ops/qemu/copy_qemu_runtime.py")
 
 
 def problems(scratch: Path, core: Path | None = None, qemu: Path | None = None,

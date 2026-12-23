@@ -147,6 +147,26 @@ class BudgetTierTests(unittest.TestCase):
                                       "exited": "unresolved", "broken": "failed:no_trace"})
 
 
+class QemuRuntimeTests(unittest.TestCase):
+    def test_links_stored_as_text_are_repaired_and_the_build_is_untouched(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            share = root / "build/qemu-bundle/usr/local/share/qemu"
+            share.mkdir(parents=True)
+            (root / "build/qemu-system-x86_64").write_bytes(b"binary")
+            (root / "src.bin").write_bytes(b"\xeaBIOS")
+            (share / "bios.bin").write_text(str(root / "src.bin"))
+            (share / "linked.bin").symlink_to(root / "src.bin")
+            (share / "plain.bin").write_bytes(b"rom")
+            script = ROOT / "ops/qemu/copy_qemu_runtime.py"
+            subprocess.run([sys.executable, script, root / "build", root / "new"], check=True,
+                           stdout=subprocess.DEVNULL)
+            out = root / "new/qemu-bundle/usr/local/share/qemu"
+            self.assertEqual([(out / n).read_bytes() for n in ("bios.bin", "linked.bin", "plain.bin")],
+                             [b"\xeaBIOS", b"\xeaBIOS", b"rom"])
+            self.assertEqual((share / "bios.bin").read_text(), str(root / "src.bin"))
+
+
 class NasConfigTests(unittest.TestCase):
     def test_server_has_no_default_and_stored_addresses_move(self):
         with mock.patch.dict(os.environ), mock.patch.object(nas_config, "ENV_FILE", Path("/nonexistent")):
