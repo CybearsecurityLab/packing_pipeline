@@ -10,9 +10,16 @@ import yaml
 
 
 LABEL_PATTERN = re.compile(
-    r"^(?:TYPE_(?:I|II|III|IV)|TYPE_(?:V|VI)-[PFBG]|"
+    r"^(?:TYPE_(?:0|I|II|III|IV)|TYPE_(?:V|VI)-[PFBG]|"
     r"(?:PROVISIONAL_|HYPOTHESIS_ONLY_)TYPE_(?:I|II|III|IV|V|VI))$"
 )
+EMPIRICAL_STATUSES = {
+    "empirical_exact_trace_consensus",
+    "empirical_max_observed_complexity",
+    "empirical_dynamic_type0",
+    "empirical_vm_arm_exact_consensus",
+    "empirical_family_version_inference",
+}
 BASE_TYPE_PATTERN = re.compile(r"TYPE_(VI|IV|III|II|V|I)(?:$|-[PFBG])")
 
 
@@ -28,6 +35,10 @@ def _type_group_conflicts(
         if match:
             grouped.setdefault(group, set()).add(f"TYPE_{match.group(1)}")
     return {group: values for group, values in grouped.items() if len(values) > 1}
+
+
+def _as_json(value):
+    return json.loads(json.dumps(value))
 
 
 def verify_artifacts(
@@ -90,7 +101,7 @@ def verify_artifacts(
             ),
         }
         for field, expected in expected_summary.items():
-            if document.get(field) != expected:
+            if _as_json(document.get(field)) != _as_json(expected):
                 errors.append(f"{source}: stale or missing {field}")
         expected_design = {
             "schema_version": 1,
@@ -150,13 +161,12 @@ def verify_artifacts(
         audited = audit_by_id.get(configuration_id, {})
         yaml_label = yaml_by_id.get(configuration_id, {})
         csv_label = csv_by_id.get(configuration_id, {})
-        value = label.get("label")
-        if not value:
-            errors.append(f"{configuration_id}: null label")
+        if not label:
             continue
-        if not LABEL_PATTERN.fullmatch(value):
+        value = label.get("label")
+        if value is not None and not LABEL_PATTERN.fullmatch(value):
             errors.append(f"{configuration_id}: malformed label {value!r}")
-        if yaml_label.get("label") != value or csv_label.get("label") != value:
+        if yaml_label.get("label") != value or csv_label.get("label") != (value or ""):
             errors.append(f"{configuration_id}: label differs across JSON/YAML/CSV")
         if label.get("nas_status") != planned.get("status"):
             errors.append(f"{configuration_id}: JSON label NAS status differs from plan")
@@ -189,7 +199,7 @@ def verify_artifacts(
         status = label.get("label_status")
         if (
             yaml_label.get("label_status") != status
-            or csv_label.get("label_status") != status
+            or csv_label.get("label_status") != (status or "")
         ):
             errors.append(
                 f"{configuration_id}: label status differs across JSON/YAML/CSV"
@@ -237,9 +247,9 @@ def verify_artifacts(
                 errors.append(
                     f"{configuration_id}: target_event_totals differs in CSV"
                 )
-        if status == "empirical_exact_trace_consensus":
+        if status in EMPIRICAL_STATUSES:
             if value is None:
-                errors.append(f"{configuration_id}: exact status lacks a label")
+                errors.append(f"{configuration_id}: status {status} lacks a label")
         elif status is None:
             if value is not None:
                 errors.append(f"{configuration_id}: unresolved condition has a label")
