@@ -1,0 +1,42 @@
+abi <abi/4.0>,
+include <tunables/global>
+
+profile corpus-sandbox flags=(attach_disconnected,mediate_deleted) {
+  deny capability,
+  deny userns,
+  deny mount,
+  deny umount,
+  deny pivot_root,
+  deny ptrace,
+  deny dbus,
+  deny network inet,
+  deny network inet6,
+  deny network netlink,
+  deny network packet,
+  deny network vsock,
+  deny network alg,
+
+  unix (create, bind, listen, accept, connect, send, receive, getattr, setattr, getopt, setopt, shutdown) type=stream,
+  signal (receive) peer=unconfined,
+  signal (send, receive) peer=corpus-sandbox,
+
+  / r,
+  /usr/** mrix,
+  /{,usr/}{bin,sbin,lib,lib64}/** mrix,
+  /etc/ld.so.cache r,
+  /etc/localtime r,
+  /dev/{null,zero,full,random,urandom} rw,
+  /dev/shm/** rwk,
+  /tmp/** rwk,
+  /var/tmp/** rwk,
+  owner @{PROC}/@{pid}/** r,
+  owner @{PROC}/@{pid}/task/@{tid}/comm rw,
+  @{PROC}/ r,
+  @{PROC}/@{pid}/net/{dev,unix} r,
+
+  @ROOTS@
+
+  deny /home/** rwklx,
+  deny /root/** rwklx,
+  deny /sys/** wklx,
+}
