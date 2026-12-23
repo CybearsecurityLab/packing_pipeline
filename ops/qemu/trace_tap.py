@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import select
 import subprocess
 import sys
 import time
@@ -65,8 +66,10 @@ class Tap:
         self.carry = b""
         self.tail = bytearray()
         self.published = 0.0
+        self.unpublished = False
 
     def feed(self, data: bytes) -> None:
+        self.unpublished = True
         self.digest.update(data)
         held = self.last_line + data
         start = held.rfind(b"\n", 0, max(len(held) - 1, 0)) + 1
@@ -94,6 +97,7 @@ class Tap:
         if not final and now - self.published < STATUS_EVERY:
             return
         self.published = now
+        self.unpublished = False
         state = {"raw_bytes": self.raw, "last_activity_raw": self.last_activity,
                  "last_write_raw": self.last_write, "sample_start": self.started,
                  "stop_marker": self.stopped, "complete": final}
@@ -118,6 +122,9 @@ def main(argv: list[str]) -> int:
                                 stdout=sink)
         with fifo.open("rb", buffering=0) as source:
             while True:
+                if tap.unpublished and not select.select([source], [], [], STATUS_EVERY)[0]:
+                    tap.publish()
+                    continue
                 data = source.read(CHUNK)
                 if not data:
                     break

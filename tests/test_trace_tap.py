@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -63,6 +64,25 @@ class TraceTapTests(unittest.TestCase):
             self.assertEqual(run_trace._tap_activity(status, 0)[:2], (1, 1))
             self.assertEqual(run_trace._tap_activity(status, len(data))[:2], (0, 0))
 
+    def test_stop_marker_is_published_while_the_writer_stays_silent(self):
+        d = Path(tempfile.mkdtemp())
+        fifo, output, status = run_trace.tap_paths(d / "trace.jsonl")
+        os.mkfifo(fifo)
+        tap = subprocess.Popen([sys.executable, str(REPO / "ops/qemu/trace_tap.py"),
+                                str(fifo), str(output), str(status)])
+        with fifo.open("wb", buffering=0) as writer:
+            writer.write(b'{"event":"sample_start"}\n')
+            writer.write(b'{"event":"marker","action":3}\n')
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                state = run_trace._tap_state(status)
+                if state.get("stop_marker"):
+                    break
+                time.sleep(0.1)
+            self.assertTrue(state.get("stop_marker"))
+            self.assertFalse(state["complete"])
+        self.assertEqual(tap.wait(timeout=60), 0)
+
     def test_marker_counted_only_when_it_ends_in_fresh_bytes(self):
         carry = b'xx"event":"exec"'
         self.assertFalse(trace_tap.fresh_marker(carry + b"zzzz", trace_tap.EXEC, len(carry)))
@@ -95,6 +115,17 @@ class SinglePassStreamTests(unittest.TestCase):
         threading.Thread(target=write, daemon=True).start()
         with self.assertRaises(RuntimeError):
             analyze_paper_jsonl(fifo, "x")
+
+    @unittest.skipUnless(paper._paper_core_binary(), "paper_core is not built")
+    def test_core_opens_a_fifo_only_once(self):
+        d = Path(tempfile.mkdtemp())
+        fifo = d / "t.fifo"
+        os.mkfifo(fifo)
+        for _ in range(200):
+            writer = subprocess.Popen(["sh", "-c", 'printf "garbage\n" > "$1"', "sh", str(fifo)])
+            subprocess.run([str(paper._paper_core_binary()), str(fifo)],
+                           capture_output=True, timeout=10)
+            self.assertEqual(writer.wait(timeout=10), 0)
 
 
 if __name__ == "__main__":
