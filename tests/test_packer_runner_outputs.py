@@ -159,6 +159,7 @@ def test_interrupt_cancels_queued_jobs(tmp_path, monkeypatch):
 
     def fake_pack(job):
         ran.append(job[0])
+        (Path(job[1]) / "_temp_build" / "i1").mkdir(parents=True, exist_ok=True)
         time.sleep(0.2)
         return True, "Packed"
 
@@ -181,6 +182,7 @@ def test_interrupt_cancels_queued_jobs(tmp_path, monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         pr.run_packing("fake", config=config, workers=1)
     assert len(ran) <= 2
+    assert not list((tmp_path / "packed").rglob("_temp_build"))
 
 
 def test_same_name_in_two_folders_gets_distinct_outputs():

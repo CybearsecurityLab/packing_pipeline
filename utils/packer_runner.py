@@ -1265,41 +1265,50 @@ def run_packing(
             skipped_count = 0
             failed_count = 0
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-                try:
-                    future_to_file = {
-                        executor.submit(pack_single_file, job): job[0] for job in jobs
-                    }
+            try:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+                    try:
+                        future_to_file = {
+                            executor.submit(pack_single_file, job): job[0] for job in jobs
+                        }
 
-                    with tqdm(
-                        total=len(jobs),
-                        unit="file",
-                        desc=f"  └─ Packing [{test_id}]",
-                        position=2,
-                        leave=False,
-                    ) as pbar:
-                        for future in concurrent.futures.as_completed(future_to_file):
-                            fname = os.path.basename(future_to_file[future])
-                            try:
-                                success, msg = future.result()
-                                if success:
-                                    success_count += 1
-                                elif msg.startswith("Skipped") or msg == "Cancelled":
-                                    skipped_count += 1
-                                    vlog(f"[~] {fname}: {msg}")
-                                else:
+                        with tqdm(
+                            total=len(jobs),
+                            unit="file",
+                            desc=f"  └─ Packing [{test_id}]",
+                            position=2,
+                            leave=False,
+                        ) as pbar:
+                            for future in concurrent.futures.as_completed(future_to_file):
+                                fname = os.path.basename(future_to_file[future])
+                                try:
+                                    success, msg = future.result()
+                                    if success:
+                                        success_count += 1
+                                    elif msg.startswith("Skipped") or msg == "Cancelled":
+                                        skipped_count += 1
+                                        vlog(f"[~] {fname}: {msg}")
+                                    else:
+                                        failed_count += 1
+                                        tqdm.write(f"[-] {fname}: {msg}")
+                                except Exception as exc:
                                     failed_count += 1
-                                    tqdm.write(f"[-] {fname}: {msg}")
-                            except Exception as exc:
-                                failed_count += 1
-                                tqdm.write(f"[x] Exception processing {fname}: {exc}")
+                                    tqdm.write(f"[x] Exception processing {fname}: {exc}")
 
-                            pbar.update(1)
-                except KeyboardInterrupt:
-                    _cancel_event.set()
-                    executor.shutdown(wait=False, cancel_futures=True)
-                    tqdm.write("\n[!] Interrupted — cancelling remaining jobs...")
-                    raise
+                                pbar.update(1)
+                    except KeyboardInterrupt:
+                        _cancel_event.set()
+                        executor.shutdown(wait=False, cancel_futures=True)
+                        tqdm.write("\n[!] Interrupted — cancelling remaining jobs...")
+                        raise
+            finally:
+                # Clean up _temp_build directory
+                temp_build_dir = os.path.join(output_dir, "_temp_build")
+                if os.path.exists(temp_build_dir):
+                    try:
+                        shutil.rmtree(temp_build_dir)
+                    except Exception as e:
+                        tqdm.write(f"    [!] Warning: Could not remove temp dir: {e}")
 
             tqdm.write(f"    Result: {success_count}/{len(targets)} packed.")
 
@@ -1314,14 +1323,6 @@ def run_packing(
                     "note": "",
                 }
             )
-
-            # Clean up _temp_build directory
-            temp_build_dir = os.path.join(output_dir, "_temp_build")
-            if os.path.exists(temp_build_dir):
-                try:
-                    shutil.rmtree(temp_build_dir)
-                except Exception as e:
-                    tqdm.write(f"    [!] Warning: Could not remove temp dir: {e}")
 
         case_bar.close()
 
