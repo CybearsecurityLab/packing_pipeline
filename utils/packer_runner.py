@@ -114,7 +114,6 @@ if os.name == "nt":
     _EnumWindows = user32.EnumWindows
     _GetClassNameW = user32.GetClassNameW
     _PostMessageW = user32.PostMessageW
-    _IsWindowVisible = user32.IsWindowVisible
     _GetWindowThreadProcessId = user32.GetWindowThreadProcessId
 
     _WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -451,6 +450,7 @@ def dialog_killer(stop_event, program):
 
     It only closes dialogs of ``program`` when this process started it, so it
     never touches other applications or a packer that runs side by side.
+    Hidden dialogs count too: without a desktop session they are never visible.
     """
     if os.name != "nt":
         return
@@ -460,9 +460,6 @@ def dialog_killer(stop_event, program):
     parents_holder = {"map": {}}
 
     def enum_callback(hwnd, _):
-        if not _IsWindowVisible(hwnd):
-            return True
-
         class_name = ctypes.create_unicode_buffer(256)
         _GetClassNameW(hwnd, class_name, 256)
 
