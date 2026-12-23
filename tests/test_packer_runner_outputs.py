@@ -368,3 +368,53 @@ def test_large_files_get_more_time_and_upack_never_runs_twice():
     assert pr.job_timeout(settings("upx_v3.95"), 100 * 1048576) == 560
     assert pr.job_timeout(settings("fsg_v1.3"), 100 * 1048576) == 30
     assert settings("upack")["max_workers"] == 1
+
+
+@pytest.mark.parametrize("packer, workers, wsl, expected", [
+    ("upx", 1, None, 1), ("upx", 4, None, 4), ("upx", 99, None, 6),
+    ("upack", 4, None, 1), ("pezor", 4, None, 1), ("pezor", 1, 3, 3), ("pezor", 1, 99, 6)])
+def test_effective_number_of_parallel_jobs(monkeypatch, packer, workers, wsl, expected):
+    monkeypatch.setattr(pr, "cpu_count", lambda: 6)
+    settings = pr.get_packer_settings(packer)
+    number, reason = pr.effective_workers(settings, workers, wsl)
+    assert number == expected
+    assert bool(reason) == (packer == "pezor" or workers != expected)
+
+
+COUNTING_PACKER = """
+import glob, os
+mark = os.path.join(os.path.dirname(__file__), f"running_{os.getpid()}")
+open(mark, "w").close()
+time.sleep(0.5)
+busy = len(glob.glob(os.path.join(os.path.dirname(__file__), "running_*")))
+open(sys.argv[2], "wb").write(open(sys.argv[1], "rb").read() + b"%d" % busy)
+time.sleep(0.2)
+os.unlink(mark)
+"""
+
+
+@pytest.mark.parametrize("workers", [1, 3])
+def test_that_many_jobs_really_run_together_and_the_log_says_so(
+        tmp_path, monkeypatch, capsys, workers):
+    monkeypatch.setattr(pr, "cpu_count", lambda: 6)
+    payloads = {f"{i}.exe": pe(bytes([65 + i]) * (50 + i)) for i in range(6)}
+    row, out = _run_all(tmp_path, monkeypatch, COUNTING_PACKER, payloads, workers=workers)
+    assert row["packed"] == 6
+    assert max(int(p.read_bytes()[-1:]) for p in out.glob("*.exe")) == workers
+    assert f"fake: {workers} parallel job(s)" in capsys.readouterr().out
+
+
+def test_large_files_start_first(tmp_path):
+    for name, size in (("a", 5), ("b", 50), ("c", 20)):
+        (tmp_path / name).write_bytes(bytes(size))
+    jobs = [(str(tmp_path / name),) for name in "abc"]
+    assert [os.path.basename(j[0]) for j in pr.largest_first(jobs)] == ["b", "c", "a"]
+
+
+@pytest.mark.parametrize("option", ["--workers", "--wsl-workers"])
+@pytest.mark.parametrize("value", ["0", "-2", "many", "1.5"])
+def test_an_invalid_number_of_workers_is_refused(monkeypatch, capsys, option, value):
+    monkeypatch.setattr(sys, "argv", ["packer_runner.py", "upx", option, value])
+    with pytest.raises(SystemExit) as e:
+        pr.main()
+    assert e.value.code == 2 and option in capsys.readouterr().err

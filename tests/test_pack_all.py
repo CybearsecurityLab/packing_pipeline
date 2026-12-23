@@ -187,3 +187,22 @@ def test_other_folders_are_passed_to_both_stages(project, tmp_path):
         assert args[args.index(option) + 1] == str(benign)
     assert (packed / "_audit" / "pack_all_summary.json").exists()
     assert not project.audit.exists()
+
+
+def test_single_runs_and_pack_all_have_the_same_defaults(monkeypatch):
+    from utils import packer_runner
+
+    seen = []
+    monkeypatch.setattr(main, "pack_all", lambda args: seen.append(args) or 0)
+    assert main.main(["pack-all"]) == 0
+    settings = packer_runner.get_packer_settings
+    for packer in ("upx", "pezor", "upack"):
+        assert packer_runner.effective_workers(
+            settings(packer), seen[0].workers, seen[0].wsl_workers
+        )[0] == packer_runner.effective_workers(
+            settings(packer), packer_runner.DEFAULT_WORKERS)[0]
+
+
+def test_the_gui_stage_gets_no_worker_option(project):
+    _code, calls = project.run({"rows": [row("upx", 1)]}, {"rows": [row("mew", 1)]})
+    assert "--workers" in calls[0][1] and "--workers" not in calls[1][1]

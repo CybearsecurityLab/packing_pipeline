@@ -16,11 +16,13 @@ import re
 
 try:
     from .binary_info import get_sha256, is_pe_file
+    from .cli_args import positive_int
     from .fileops import remove_file, replace_file, retry_locked
     from .payloads import STAGING_DIRS, job_stem, sanitize_filename
     from .sha_gate import INVALID_PE, GateError, GateResult, ShaGate, iter_samples
 except ImportError:  # direct-script launch (e.g. `python utils/packer_runner.py`)
     from binary_info import get_sha256, is_pe_file
+    from cli_args import positive_int
     from fileops import remove_file, replace_file, retry_locked
     from payloads import STAGING_DIRS, job_stem, sanitize_filename
     from sha_gate import INVALID_PE, GateError, GateResult, ShaGate, iter_samples
@@ -163,6 +165,7 @@ if os.name == "nt":
 
 # Packer-specific settings
 SECONDS_PER_MB = 5
+DEFAULT_WORKERS = 4
 
 PACKER_SETTINGS = {
     # The readme forbids packing several files at the same time: a second Upack
@@ -211,11 +214,11 @@ PACKER_SETTINGS = {
         # WSL VM and crash it (host-level Wsl/Service/E_UNEXPECTED). Gate jobs by
         # estimated RAM instead. Budget stays under the VM's ~9.3 GB usable so the
         # VM never OOMs. max_workers is just an upper ceiling on wsl.exe launches;
-        # the memory gate is the real throttle. wsl_workers is the default
-        # concurrent wsl.exe count; --workers on the CLI overrides it (capped at
-        # max_workers) and the runner logs the effective value at start-up.
+        # the memory gate is the real throttle. wsl_workers is the default for
+        # --wsl-workers. One job at a time is the fastest on a VM with 12 GB:
+        # two together took 551 s for 14 files, one after the other 342 s.
         "max_workers": 8,
-        "wsl_workers": 4,
+        "wsl_workers": 1,
         "mem_budget_mb": 7500,
         "mem_floor_mb": 250,
         "mem_per_input_mb": 60,
@@ -256,6 +259,25 @@ def job_timeout(settings, size):
     if settings.get("success_by_hash"):
         return settings["timeout"]
     return settings["timeout"] + size / 1048576 * SECONDS_PER_MB
+
+
+def effective_workers(settings, workers, wsl_workers=None):
+    """``(jobs that really run in parallel, what limits them)`` for one packer."""
+    reasons = []
+    if "wsl_workers" in settings:
+        workers = wsl_workers or settings["wsl_workers"]
+        reasons.append("--wsl-workers")
+    for limit, reason in ((settings.get("max_workers"), "limit of this packer"),
+                          (cpu_count(), "logical CPUs")):
+        if limit and workers > limit:
+            reasons.append(f"{workers} requested, {reason}: {limit}")
+            workers = limit
+    return max(workers, 1), "; ".join(reasons)
+
+
+def largest_first(jobs):
+    """A large file that starts last keeps one worker busy while the rest wait."""
+    return sorted(jobs, key=lambda job: -os.path.getsize(job[0]))
 
 
 def _silent_remove(path):
@@ -1164,31 +1186,8 @@ def run_packing(
 
     pk_settings = get_packer_settings(packer_name_input)
 
-    # Some packers (e.g. PEzor) can't tolerate the global worker count because
-    # each job spawns a heavy WSL/compile subprocess. Honor a per-packer cap.
-    # wsl_workers_override (None unless the user passed --wsl-workers) takes
-    # precedence over the packer's wsl_workers default; falls back to that
-    # default if neither the override nor --workers exceeds the floor.
-    wsl_workers_default = pk_settings.get("wsl_workers")
-    if wsl_workers is not None and wsl_workers_default is not None:
-        workers = wsl_workers
-        print(
-            f"[*] {packer_name_input} wsl_workers override: {workers} "
-            f"(packer cap={pk_settings.get('max_workers')})"
-        )
-    elif wsl_workers_default is not None:
-        print(
-            f"[*] {packer_name_input} defaulting to wsl_workers={wsl_workers_default} "
-            f"(use --wsl-workers N to override; cap={pk_settings.get('max_workers')})"
-        )
-        workers = wsl_workers_default
-    max_workers_cap = pk_settings.get("max_workers")
-    if max_workers_cap and workers > max_workers_cap:
-        print(
-            f"[*] Capping workers for '{packer_name_input}': "
-            f"{workers} -> {max_workers_cap}"
-        )
-        workers = max_workers_cap
+    workers, limit = effective_workers(pk_settings, workers, wsl_workers)
+    print(f"[*] {packer_name_input}: {workers} parallel job(s)" + (f" ({limit})" if limit else ""))
 
     # If the packer's per-job memory scales with input size, install a memory
     # gate so concurrency is throttled by estimated RAM rather than thread count.
@@ -1371,7 +1370,7 @@ def run_packing(
                 with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
                     try:
                         future_to_file = {
-                            executor.submit(pack_single_file, job): job[0] for job in jobs
+                            executor.submit(pack_single_file, job): job[0] for job in largest_first(jobs)
                         }
 
                         with tqdm(
@@ -1558,22 +1557,19 @@ def main():
     parser.add_argument(
         "--max-size-kb", type=int, default=0, help="Skip files larger than KB."
     )
-    # Use ~80% of available cores by default so packing parallelizes while
-    # leaving headroom for the OS and the dialog-killer thread.
-    default_workers = max(int(cpu_count() * 0.8), 1)
     parser.add_argument(
         "--workers",
-        type=int,
-        default=default_workers,
-        help=f"Number of parallel threads (default: {default_workers})",
+        type=positive_int,
+        default=DEFAULT_WORKERS,
+        help=f"Files packed at the same time (default: {DEFAULT_WORKERS}). Never more "
+        "than logical CPUs; some packers allow only one.",
     )
     parser.add_argument(
         "--wsl-workers",
-        type=int,
+        type=positive_int,
         default=None,
-        help="Override the per-packer WSL worker count (e.g. PEzor; default 4). "
-        "Caps at the per-packer max_workers ceiling. Has no effect on packers "
-        "that don't define a wsl_workers setting.",
+        help="The same for packers that run in WSL (PEzor; default: 1). They "
+        "ignore --workers.",
     )
     parser.add_argument(
         "--verify",
@@ -1587,7 +1583,7 @@ def main():
     )
     parser.add_argument(
         "--mem-budget-mb",
-        type=int,
+        type=positive_int,
         default=None,
         help="Limit the estimated RAM of all parallel jobs together. Also "
         "lowers the PEzor budget when smaller.",

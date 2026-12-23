@@ -162,17 +162,20 @@ Hyperion writes the payload and its settings to fixed files in its own folder, a
 uv run python utils/hyperion_check.py packed_sources/hyperion_v1.2_1.2 packed_sources/hyperion_v2.3.1_2.3.1 --csv hyperion.csv
 ```
 
-### PEzor WSL worker count:
+### Parallel jobs
 
-PEzor shells into WSL2 and compiles C++ per job. By default it runs **4 concurrent `wsl.exe` invocations**; bump it with `--wsl-workers N` (the runner caps N at the per-packer ceiling of 8 and logs the effective value at start-up):
-```powershell
-# Default 4 — fine for most boxes
-uv run utils/packer_runner.py pezor
+`--workers N` packs N files at the same time (default 4, never more than logical CPUs). Every packer prints the number it really uses at the start:
 
-# Custom worker count (capped at 8 by the runner's per-packer ceiling)
-uv run utils/packer_runner.py pezor --wsl-workers 6
-```
-The memory-budget scheduler is the real throttle for PEzor — the worker count is just an upper bound on simultaneous `wsl.exe` launches. If you raise `--wsl-workers` and the WSL VM OOMs, lower it.
+| Packers | Parallel jobs |
+|---|---|
+| Most CLI packers | `--workers` |
+| Upack | always 1: its readme forbids packing several files at the same time, and a second one leaves its file unchanged |
+| PEzor | `--wsl-workers` (default 1, at most 8), not `--workers` |
+| GUI packers | always 1 |
+
+Each packer mode starts with its largest files, so that no large file is left for the end. A memory budget can hold jobs back as well (`--mem-budget-mb`; PEzor always has one).
+
+PEzor compiles C++ in WSL2 for every job. One job at a time is the fastest setting on a VM with 12 GB RAM: two together took 551 s for 14 files, one after the other 342 s.
 
 ## Phase 2b: Run GUI Packers
 
@@ -219,7 +222,7 @@ Output goes to `packed_sources/<packer>_<version>/` (e.g. `packed_sources/mew_1.
 uv run python main.py pack-all --workers 4 --wsl-workers 1 --mem-budget-mb 6500
 ```
 
-One PEzor job at a time is the fastest setting on a VM with 12 GB RAM: two together took 551 s for 14 files that one after the other took 342 s. This runs every CLI packer with parallel workers (Upack always packs one file at a time, it does not work in parallel), then every GUI packer one file at a time. A failing file or packer does not stop the rest. Stop it with Ctrl+C and run the same command again to continue: existing samples and jobs the gate already rejected in this run are skipped, failed jobs are retried. The summary per packer is printed and written to `packed_sources/_audit/pack_all_summary.json`. It counts `Rejected` (the packer wrote a file, the SHA gate refused it) apart from `Failed` (the packer produced nothing usable). Both make the exit code 1.
+This runs every CLI packer with parallel workers, then every GUI packer one file at a time. A failing file or packer does not stop the rest. Stop it with Ctrl+C and run the same command again to continue: existing samples and jobs the gate already rejected in this run are skipped, failed jobs are retried. The summary per packer is printed and written to `packed_sources/_audit/pack_all_summary.json`. It counts `Rejected` (the packer wrote a file, the SHA gate refused it) apart from `Failed` (the packer produced nothing usable). Both make the exit code 1.
 
 To pack another set of originals into another folder or disk, add `--benign-dir` and `--packed-root`. Working files stay on the disk of `--packed-root`. The disk may be mounted in a folder instead of a drive letter; WSL cannot open such a folder, so WSL packers then work in `_temp_build/` of the project and the gate copies their output over and checks its SHA-256.
 

@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from utils import size_report
+from utils.cli_args import positive_int
 from utils.corpus_copy import CopyRefused, CorpusCopy
 from utils.sha_gate import GateError, file_lock
 
@@ -181,23 +182,16 @@ def copy_corpus(args: argparse.Namespace) -> int:
     return 0 if report["complete"] else 1
 
 
-def _positive(text: str) -> int:
-    value = int(text)
-    if value < 1:
-        raise argparse.ArgumentTypeError("must be at least 1")
-    return value
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     p = commands.add_parser(
         "pack-all",
         help="Run all CLI packers in parallel, then all GUI packers one at a time.")
-    p.add_argument("--workers", type=_positive, default=4)
-    p.add_argument("--wsl-workers", type=_positive, default=1)
+    p.add_argument("--workers", type=positive_int, default=4)
+    p.add_argument("--wsl-workers", type=positive_int, default=1)
     p.add_argument(
-        "--mem-budget-mb", type=_positive, default=6500,
+        "--mem-budget-mb", type=positive_int, default=6500,
         help="Estimated RAM all parallel CLI jobs may use together.")
     p.add_argument("--packed-root", help="Corpus folder to write (default: packed_sources).")
     p.add_argument("--benign-dir", help="Originals to pack (default: benign_sources/x86).")
@@ -206,7 +200,7 @@ def main(argv: list[str] | None = None) -> int:
         "copy-corpus", help="Copy a packed corpus, for example to the NAS, and check every copy.")
     p.add_argument("source")
     p.add_argument("target", help="An empty folder or an earlier copy of the same corpus.")
-    p.add_argument("--workers", type=_positive, default=4)
+    p.add_argument("--workers", type=positive_int, default=4)
     p.add_argument("--verify", action="store_true",
                    help="Read every file at the target again, also those copied earlier.")
     p.set_defaults(func=copy_corpus)
