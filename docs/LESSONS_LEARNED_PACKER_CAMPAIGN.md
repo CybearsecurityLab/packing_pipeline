@@ -171,7 +171,7 @@ Living document, updated as the campaign closes. Last update: 2026-11-29 (all ty
 3. `.env` points at `snap_quiet`. `ember_gated.sh` uses `snap_vmarm_quiet` and `MALWARE_TRACE_TAP=1`.
 4. Crash-terminated EMBER runs are reported as `crashed`, not typed (done, see §4).
 5. Verdicts carry `guest_image`, the termination reason, payload-lifetime evidence and the evasion detector output.
-6. Budget-bound EMBER samples go to a higher tier before the VM arm.
+6. Budget-bound EMBER samples go to a higher tier before the VM arm (done: `budget_tier.py`, called by `ember_gated.sh`; 5B sample and 1e12 guest instructions by default).
 
 ## 10. VM-arm comparison on EMBER
 
@@ -226,3 +226,13 @@ Living document, updated as the campaign closes. Last update: 2026-11-29 (all ty
 - EMBER trace loss: 22 of 1,229 samples (1.8%), and 6 of the last 150. 13 are the `mapped_files` channel, nearly all NSIS or Enigma runs that hit the 1B budget with 200M+ exec events. The rest are `file_io`, `unmap_and_free`, a missing stop marker, or a launch failure. In `paper_trace.c`, `mapped_file_location()` returns ERROR when the VAD lookup or a read of the subsection, control-area or file-object chain fails, or when no subsection covers the prototype PTE. The result is cached per page, so one bad page counts once per executed block (36k–90k failures can come from a few pages). The runs are deterministic, so `--rerun-failed` will reproduce them. To fix it, build a separate debug plugin that logs the failing VA and the step that failed, and replay one sample (`3a03ef1bf1…`). The certified plugin must not change mid-campaign.
 - EMBER at 429 samples: 110 of 112 `nsis` samples got `/S /NCRC`. The other two contain no NSIS data block (`\xef\xbe\xad\xdeNullsoftInst`), only stub strings, so no arguments is correct. Both idled with no unpacking. The packer label says NSIS, but the file is not a working installer.
 - Fix the line endings of Themida's `custom_vms/*.vm` in the packers repo (`-text` gitattribute).
+
+## 12. Move to a small VM (2026-12-23)
+
+- **Classifier memory.** Per-byte hash tables became 4 KB pages of run-length records. Output was byte-identical on 132,000 generated traces. Synthetic peaks of three runs each: sequential writes 1,276 MB to 12 MB, stack-like 192 MB to 50 MB, scattered 4-byte writes 703 MB to 260 MB. Scattered writes gain least. The four samples that needed 192–300 GB have not been re-run yet.
+- **Xen never contained QEMU.** QEMU ran in dom0. See `ISOLATION.md`.
+- **bubblewrap fails on Ubuntu 24.04** for ordinary accounts, because AppArmor restricts unprivileged user namespaces. The old `--confine` path would have failed every run.
+- **`TemporaryFileSystem=/` in systemd is silently ignored.** The real root stayed visible. `RootDirectory=` on an empty directory works. Test a sandbox by trying to escape it.
+- **systemd's `@system-service` list allows `io_uring`.** It must be removed separately.
+- **AppArmor needs the `k` permission on read-only disk images.** QEMU locks them; without it every run fails at resume.
+- **Ending a run by signal could orphan QEMU** when it belonged to another account: `terminate()` raised `PermissionError` before any metadata was written. Ctrl-C also let every queued sample run on.

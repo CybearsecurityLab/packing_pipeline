@@ -1,5 +1,9 @@
 # Handoff and restore guide: corpus analysis host ("debian", 10.100.99.69)
 
+> **Update, 2026-12-23.** Moved to Ubuntu 24.04 without Xen. Malware runs now need the sandbox in
+> [ISOLATION.md](ISOLATION.md). The classifier no longer needs hundreds of GB, stable Rust is enough,
+> and all tests pass. Where this file differs from ISOLATION.md or `.env.example`, those are right.
+
 Written 2026-12-09 when the vCenter cluster was decommissioned and work moved to Proxmox.
 Audience: a new agent (Claude Code or human) rebuilding this machine from scratch.
 Everything needed is in GitHub and in Box at `Box:vcenter_migration_2026-12-09/debian_corpus_host/`.
@@ -38,7 +42,7 @@ Never commit it, or any of the secrets, to git.
 | Main repo | `/home/resbears/projects/corpus` -> https://github.com/CybearsecurityLab/packing_pipeline (private) |
 | Submodule | `packers/` -> https://github.com/CybearsecurityLab/packers (private, Git LFS) |
 | GitHub account | `AKOrojo`. The gh CLI token is in `~/.config/gh/hosts.yml`, scopes gist, read:org, repo. |
-| NAS | SMB `//10.100.99.29/samples`, user `resbears`, password `<see Box handoff>`. **Not part of this VM.** It holds the malware sample sets (section 11). |
+| NAS | SMB `//<NAS address, PACKER_NAS_SERVER in .env>/samples`, user `resbears`, password `<see Box handoff>`. **Not part of this VM.** It holds the malware sample sets (section 11). |
 
 ### Why Xen was there, and whether you need it
 
@@ -71,7 +75,7 @@ They are not in git. Every credential is written out verbatim in the Box copy of
 | RAM | 352 GB or more (384 GB ideal) | 11 guest slots × 4 GB, plus up to 21 classifiers capped at 48 GB each (RLIMIT_AS). The largest classifier jobs needed 192–300 GB alone. |
 | Disk 1 | 250 GB, Debian root | Same as before. |
 | Disk 2 | **2 TB or more**, mounted at `/data` (ext4, noatime) | Paths are absolute everywhere (qcow2 backing chains, `.env`, stamps). The data **must** live at `/data`. Campaigns generate up to about 1 TB of traces. |
-| NIC | one, with access to the NAS 10.100.99.29 (or its replacement), GitHub and Box | |
+| NIC | one, with access to the NAS <NAS address, PACKER_NAS_SERVER in .env> (or its replacement), GitHub and Box | |
 | Nested virtualization | not needed | TCG only. |
 | Swap | 32 GB or more | Before, there was a swap partition plus a 34 GB `/data/swapfile`. |
 
@@ -183,7 +187,7 @@ The extracted copy is preferred, because `empirical_results/` and `.superpowers/
 cd /home/resbears/projects/corpus
 uv sync                                   # creates .venv from pyproject.toml + uv.lock
 (cd classifier_rs && cargo build --release)   # produces classifier_rs/target/release/paper_core (used by packer-types classify-paper-trace)
-uv run python -m pytest -q tests          # expect 3 pre-existing failures in tests/test_finalize.py (finalize consensus); everything else passes
+uv run python -m pytest -q tests          # everything passes; two tests skip without a built classifier
 ```
 
 ---
@@ -277,7 +281,7 @@ The verdict for `5869f52973…` should be `dynamic TYPE_VI-F`, matching `/data/e
 ### Malware campaign: NOT STARTED, waiting for the owner's go-ahead
 
 - Worklist: `empirical_results/malware/worklist.jsonl` (25,820 rows, all Win32 x86 packed). Sources are NAS `flat_zip_malware` (18,506) and `dike_dataset` (7,314).
-- Copies for the loop-profiler agent are on the NAS at `//10.100.99.29/samples/loop_profiler_runs/malware_worklist.{next,arch,added_since_19144}.jsonl`.
+- Copies for the loop-profiler agent are on the NAS at `//<NAS address, PACKER_NAS_SERVER in .env>/samples/loop_profiler_runs/malware_worklist.{next,arch,added_since_19144}.jsonl`.
 - Run it the same way as EMBER: `label_malware_types.py run` with the `.env` settings. Use `ember_gated.sh` as the template for the certified lane, then a `--rerun-failed` pass (it only re-queues failures **at startup**), then the VM arm with `--from-untyped`. **Chain every follow-up step in one driver script.** EMBER sat idle for 41 h because nothing was chained after it.
 - `.env` throughput settings: MALWARE_JOBS=32, GUEST_SLOTS=11, BOOT_SLOTS=11, CLASSIFY_SLOTS=21, CLASSIFY_MEM_GB=48, CLASSIFY_TIMEOUT=14400, REPS=1. That gives about 38–39 samples/h. CPU was about 75% used and RAM about 30%. About 14 guest slots would be about 25% faster, but the owner never approved it.
 
@@ -286,14 +290,11 @@ The verdict for `5869f52973…` should be `dynamic TYPE_VI-F`, matching `/data/e
 1. Relabel VM-arm `evasion_confirmed` without any evasion signal as `environment_divergence`. These 57 are mostly NSIS and launch-context differences (`compare_arms.py`). It's computed from stored data, with no re-tracing.
 2. Build a separate *debug* plugin to diagnose `mapped_file_failures` trace loss (about 2% of runs). The first replay sample is `3a03ef1bf1…`. Never change the certified plugin mid-campaign.
 3. Start the malware campaign.
-4. Replace the classifier_rs hashbrown page table with a compact structure. A larger memory cap only buys one more doubling.
 
 ### Other open items
 
-- `ember_gated.sh` sends budget-bound untyped samples straight to the VM arm. §9 item 6 says try a higher tier first.
 - Record per-sample Type distributions for the boundary packers (WinUpack, Amber).
 - Fix the line endings of Themida's `custom_vms/*.vm` in the packers repo (`-text` gitattribute).
-- 3 pre-existing failures in `tests/test_finalize.py`.
 
 ### Code changes from the last stretch, all on main
 
@@ -303,14 +304,14 @@ The verdict for `5869f52973…` should be `dynamic TYPE_VI-F`, matching `/data/e
 
 ## 11. Malware samples and the NAS
 
-- NAS `//10.100.99.29/samples` (SMB, credentials in section 2) holds:
+- NAS `//<NAS address, PACKER_NAS_SERVER in .env>/samples` (SMB, credentials in section 2) holds:
   - `flat_zip_malware/` (46,725 zips), mirrored locally in `/data/malware_zips`;
   - `ember2024_testset/binaries` (the 5,141 EMBER test zips, uploaded by `ops/qemu/mb_upload_nas.py`; see `/data/ember2024/uploaded.jsonl`);
   - `dike_dataset`;
   - `loop_profiler_runs/`.
 - These were **not** copied to Box. If the NAS is also being decommissioned, copy them first (ask the owner).
-- To recreate the local mirrors after restore, use `ops/qemu/mirror_malware_local.py` (to `/data/malware_zips`). For EMBER, copy `//10.100.99.29/samples/ember2024_testset/binaries` to `/data/ember2024/binaries`.
-- Python SMB access uses `smbprotocol` / `smbclient` (`smbclient.register_session("10.100.99.29", username=..., password=...)`); see `empirical_types/nas.py`. Load creds with `set -a && source .env && set +a`.
+- To recreate the local mirrors after restore, use `ops/qemu/mirror_malware_local.py` (to `/data/malware_zips`). For EMBER, copy `//<NAS address, PACKER_NAS_SERVER in .env>/samples/ember2024_testset/binaries` to `/data/ember2024/binaries`.
+- Python SMB access uses `smbprotocol` / `smbclient` (`smbclient.register_session("<NAS address, PACKER_NAS_SERVER in .env>", username=..., password=...)`); see `empirical_types/nas.py`. Load creds with `set -a && source .env && set +a`.
 
 ---
 
