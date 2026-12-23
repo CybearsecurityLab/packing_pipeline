@@ -11,7 +11,6 @@ Themida is GUI-only with no CLI interface. This wrapper:
   7. Closes the application
 """
 
-import sys
 import time
 import traceback
 import pyautogui
@@ -356,30 +355,3 @@ class ThemidaGUI(BaseGUI):
             else:
                 self.close_application()
             return False
-
-
-def main():
-    import argparse
-
-    parser = argparse.ArgumentParser(
-        description="Themida GUI Wrapper - launch, fill fields, protect, watch output, close"
-    )
-    parser.add_argument("--file", required=True, help="Input executable path")
-    parser.add_argument("--output-dir", help="Output directory for protected file")
-    args = parser.parse_args()
-
-    script_dir = Path(__file__).parent
-    main_dir = script_dir.parent
-    yaml_path = main_dir / "manifest" / "packer_corpus.yaml"
-
-    if not yaml_path.exists():
-        print(f"[ERROR] YAML not found: {yaml_path}")
-        return 1
-
-    wrapper = ThemidaGUI(str(yaml_path), str(main_dir))
-    success = wrapper.run(file_path=args.file, output_dir=args.output_dir)
-    return 0 if success else 1
-
-
-if __name__ == "__main__":
-    sys.exit(main())

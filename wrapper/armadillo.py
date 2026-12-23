@@ -7,7 +7,6 @@ this wrapper clicks "Basic" to dismiss each, then holds the main window
 open for 60 seconds before terminating.
 """
 
-import sys
 import time
 from pathlib import Path
 import pyautogui
@@ -425,28 +424,3 @@ class Armadillo(BaseGUI):
             else:
                 self.close_application()
             return False
-
-
-def main():
-    import argparse
-
-    parser = argparse.ArgumentParser(
-        description="Armadillo GUI Wrapper - launch, wait 60s, close"
-    )
-    args = parser.parse_args()
-
-    script_dir = Path(__file__).parent
-    main_dir = script_dir.parent
-    yaml_path = main_dir / "manifest" / "packer_corpus.yaml"
-
-    if not yaml_path.exists():
-        print(f"[ERROR] YAML not found: {yaml_path}")
-        return 1
-
-    wrapper = Armadillo(str(yaml_path), str(main_dir))
-    success = wrapper.run()
-    return 0 if success else 1
-
-
-if __name__ == "__main__":
-    sys.exit(main())

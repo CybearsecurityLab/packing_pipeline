@@ -2,7 +2,6 @@
 PE Diminisher (PED) GUI Automation Wrapper - Using Base GUI Wrapper
 """
 
-import sys
 import time
 from pathlib import Path
 from base_gui import BaseGUI
@@ -353,47 +352,3 @@ class PEDiminisher(BaseGUI):
             else:
                 self.close_ped()
             return False
-
-
-def main():
-    """Entry point"""
-    import argparse
-
-    parser = argparse.ArgumentParser(
-        description="PE Diminisher (PED) GUI Automation Wrapper",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-    )
-
-    parser.add_argument(
-        "--file-path", type=str, default=None, help="Full path to the file to process"
-    )
-    parser.add_argument(
-        "--output-dir",
-        type=str,
-        default=None,
-        help="Directory to copy the protected file to",
-    )
-
-    args = parser.parse_args()
-
-    # Determine paths
-    script_dir = Path(__file__).parent
-    main_dir = script_dir.parent
-    yaml_path = main_dir / "manifest" / "packer_corpus.yaml"
-
-    print(f"Script directory: {script_dir}")
-    print(f"Main directory: {main_dir}")
-    print(f"YAML path: {yaml_path}")
-
-    if not yaml_path.exists():
-        print(f"\n[ERROR] YAML file not found at: {yaml_path}")
-        return 1
-
-    wrapper = PEDiminisher(yaml_path, main_dir)
-    success = wrapper.run(file_path=args.file_path, output_dir=args.output_dir)
-
-    return 0 if success else 1
-
-
-if __name__ == "__main__":
-    sys.exit(main())

@@ -2,7 +2,6 @@
 nPack GUI Automation Wrapper
 """
 
-import sys
 import time
 import traceback
 from pathlib import Path
@@ -195,39 +194,3 @@ class NPack(BaseGUI):
             else:
                 self.close_application()
             return False
-
-
-def main():
-    import argparse
-
-    parser = argparse.ArgumentParser(description="nPack GUI Automation Wrapper")
-    parser.add_argument(
-        "--file-path", type=str, default=None, help="Full path to the file to process"
-    )
-    parser.add_argument(
-        "--output-dir",
-        type=str,
-        default=None,
-        help="Directory to copy the packed file to",
-    )
-    args = parser.parse_args()
-
-    script_dir = Path(__file__).parent
-    main_dir = script_dir.parent
-    yaml_path = main_dir / "manifest" / "packer_corpus.yaml"
-
-    print(f"Script directory: {script_dir}")
-    print(f"Main directory: {main_dir}")
-    print(f"YAML path: {yaml_path}")
-
-    if not yaml_path.exists():
-        print(f"\n[ERROR] YAML file not found at: {yaml_path}")
-        return 1
-
-    wrapper = NPack(yaml_path, main_dir)
-    success = wrapper.run(file_path=args.file_path, output_dir=args.output_dir)
-    return 0 if success else 1
-
-
-if __name__ == "__main__":
-    sys.exit(main())

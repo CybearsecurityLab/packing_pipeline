@@ -14,7 +14,6 @@ This wrapper:
   9. Closes the application
 """
 
-import sys
 import time
 import traceback
 import pyautogui
@@ -153,28 +152,3 @@ class ZProtectGUI(BaseGUI):
             traceback.print_exc()
             self.close_application()
             return False
-
-
-def main():
-    import argparse
-
-    parser = argparse.ArgumentParser(description="ZProtect v1.4.2.0 GUI Wrapper")
-    parser.add_argument("--file", required=True, help="Input executable path")
-    parser.add_argument("--output-dir", help="Output directory for packed file")
-    args = parser.parse_args()
-
-    script_dir = Path(__file__).parent
-    main_dir = script_dir.parent
-    yaml_path = main_dir / "manifest" / "packer_corpus.yaml"
-
-    if not yaml_path.exists():
-        print(f"[ERROR] YAML not found: {yaml_path}")
-        return 1
-
-    wrapper = ZProtectGUI(str(yaml_path), str(main_dir))
-    success = wrapper.run(file_path=args.file, output_dir=args.output_dir)
-    return 0 if success else 1
-
-
-if __name__ == "__main__":
-    sys.exit(main())
