@@ -112,13 +112,14 @@ else
 fi
 
 # Background jobs that want the internet: useless behind the firewall, and noise in its log.
+before=$changes
 for unit in systemd-timesyncd.service unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer \
         fwupd-refresh.timer motd-news.timer update-notifier-download.timer ua-timer.timer; do
     case $(systemctl is-enabled "$unit" 2>/dev/null) in
         enabled) if need "turn off $unit"; then systemctl -q disable --now "$unit"; fi ;;
     esac
 done
-ok "no background jobs that want the internet"
+[ "$changes" != "$before" ] || ok "no background jobs that want the internet"
 
 network=("$here/network.sh" --address "$ADDRESS" --gateway "$GATEWAY" --mtu "$MTU")
 [ -z "$RESOLVER" ] || network+=(--dns "$RESOLVER")
@@ -154,5 +155,6 @@ if [ "$check" = 0 ]; then
         --plugin /data/determinism/paper_trace.final1.so | tail -1) || stop "self-test: $result"
     ok "self-test: $result"
 fi
-echo "$changes changed"
-[ "$check" = 0 ] || [ "$changes" = 0 ]
+if [ "$check" = 0 ]; then echo "$changes changed"; exit 0; fi
+echo "$changes to change"
+[ "$changes" = 0 ]
