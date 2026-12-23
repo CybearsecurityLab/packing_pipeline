@@ -187,6 +187,14 @@ Output goes to `packed_sources/<packer>_<version>/` (e.g. `packed_sources/mew_1.
 | `--list-packers` | List all GUI packers and their supported file types |
 | `--packer-info <name>` | Show a packer's configurable options |
 
+## Phase 2c: Run everything
+
+```powershell
+uv run python main.py pack-all --workers 4 --wsl-workers 2 --mem-budget-mb 6500
+```
+
+This runs every CLI packer with parallel workers, then every GUI packer one file at a time. A failing file or packer does not stop the rest. Stop it with Ctrl+C and run the same command again to continue: existing samples and jobs the gate already rejected in this run are skipped, failed jobs are retried. The summary per packer is printed and written to `packed_sources/_audit/pack_all_summary.json`.
+
 ## Phase 4: Empirical Type I–VI collection
 
 Type I–VI labels are assigned empirically from real dynamic traces. A label is
@@ -280,59 +288,59 @@ certified label. `docs/EMPIRICAL_TYPE_LABELS.md` lists them in a separate VM-arm
 
 # 🔒 SHA Quality Gate
 
-Every produced sample is verified against a **SHA-256 gate** before it lands in `packed_sources/`. The gate prevents two recurring contamination classes from ever being published:
+Nothing enters `packed_sources/` except through `ShaGate.publish` in `utils/sha_gate.py`. The gate is always on and has no off switch. If it cannot open, take its lock or write its logs, nothing is published. GUI wrappers have no entry point of their own; run them through `wrapper/gui_runner.py`.
 
-1. **Pass-throughs** — the packer returned the input bytes unchanged (`sha_out == sha_in`).
-2. **Cross-packer duplicates** — the same SHA-256 already exists under a *different* `<packer>_<version>` directory (proves an unpacked original leaked in, or two packers produced identical bytes).
+A finished file is rejected and deleted when:
 
-Both runners wire the same `utils/sha_gate.ShaGate` instance into their `pack_single_file` / `run_packer` paths, so a single rejected output is removed before any further accounting and surfaces in the final report as `PACK_FAILED_PASSTHROUGH`, `PACK_OUTPUT_MATCHES_OTHER_INPUT`, or `PACK_DUP_ACROSS_PACKERS`.
-
-### Enable / disable
-
-| Runner | Flag |
+| Code | Meaning |
 |---|---|
-| `utils/packer_runner.py` | `--sha-gate` (default) / `--no-sha-gate` |
-| `wrapper/gui_runner.py`  | `--sha-gate` (default) / `--no-sha-gate` |
+| `PACK_INVALID_PE` | Not a valid PE file. |
+| `PACK_FAILED_PASSTHROUGH` | Same bytes as the payload, or as the file the packer was given. |
+| `PACK_OUTPUT_MATCHES_OTHER_INPUT` | Same bytes as any known unpacked payload. |
+| `PACK_DUPLICATE_OUTPUT` | Same bytes as a published file, whatever its packer or test case. The first file stays. |
+| `PACK_SAME_OUTPUT_DIFFERENT_PAYLOADS` | Same bytes as a file made from a different payload. Both are invalid: the published one is logged as `flagged_for_removal`. |
+| `PACK_SHA_GATE_ERROR` | The gate could not decide. |
 
-`--no-sha-gate` is an escape hatch for diagnostic re-runs. The default is on; ship a PR that requires disabling it and reviewers will ask why.
+`PACK_UNGATED_FILE` marks a file that a packer dropped into its output folder by itself; it is moved to `_quarantine/ungated/`. Re-running a job may replace its own file.
 
 ### State files (under `packed_sources/_audit/`)
 
 | File | Purpose |
 |---|---|
-| `published_shas.jsonl` | Authoritative cross-packer state. Reconciled with the on-disk tree (`size` + `mtime_ns`) at every launch so the 30 k+ file corpus does not require a full rehash. |
-| `manifest.jsonl` | Append-only provenance log. One row per `verify_pack` call (accepted or rejected). |
+| `published_shas.jsonl` | Index of the files on disk, reconciled by `size` + `mtime_ns` at every launch and re-read under `gate.lock` before every decision, so parallel processes see each other's files. |
+| `manifest.jsonl` | Append-only log, one row per decision. |
+| `benign_shas.json` | SHA-256 of every known unpacked payload. |
 
-Both runners share the audit dir; the gate reconciles state on startup and re-reads it under a file lock (`gate.lock`) before every decision, so processes running at the same time see each other's published outputs.
-
-`manifest.jsonl` rows hold `timestamp`, `pipeline` (`cli`/`gui`), `status` (`published`/`rejected`), `reason`, `code`, `packer_dir`, `app` (output filename), `input_sha256` (the original payload), `output_sha256` (the packed file) and `output_path`. Samples packed before the gate existed, or with `--no-sha-gate`, have no row.
-
-Identical outputs from different test cases of the *same* packer are published on purpose: several configurations can yield the same bytes for a given payload. Deduplicate on `output_sha256` before treating configurations as separate classes.
+`manifest.jsonl` rows hold `timestamp`, `pipeline` (`cli`/`gui`), `status` (`published`/`rejected`/`flagged_for_removal`), `reason`, `code`, `packer_dir`, `test_case`, `app` (output filename), `input_sha256` (the original payload), `output_sha256` (the packed file), `output_path` and `duplicate_of`. Samples packed before the gate existed have no row. Rows from before `test_case` and `duplicate_of` were added lack those two fields.
 
 ---
 
-# 🧹 Cleanup pass (`utils/nas_cleanup.py`)
+# 🧹 Corpus audit (`utils/nas_cleanup.py`)
 
-Once a SHA gate is in place it stops new contamination, but the existing corpus may already contain unpacked originals and pass-throughs. The cleanup pass walks `packed_sources/`, finds them, and moves them to `packed_sources/_quarantine/` (never deletes in place).
+`audit` applies the same rules to files that are already in the corpus. It reads the inventory, `benign_shas.json` and `manifest.jsonl`:
 
 ```powershell
-# 1) Walk every .exe and write _audit/nas_inventory.jsonl (~30 k rows, minutes)
+# 1) Hash every .exe into _audit/nas_inventory.jsonl
 uv run python utils/nas_cleanup.py inventory
 
-# 2) Diff the inventory against benign_sources/x86 and emit flagged rows
-#    + a human-readable Markdown report.
-uv run python utils/nas_cleanup.py report
+# 2) Dry run: write _audit/audit_plan.csv (path, sha256, category, kept_path)
+uv run python utils/nas_cleanup.py audit
 
-# 3) Review packed_sources/_audit/nas_cleanup_report.md, then move
-#    flagged files into packed_sources/_quarantine/. Idempotent;
-#    refuses stale data; blocks packer_dirs that would drop below 2
-#    genuine samples (those surface as "needs re-packing").
-uv run python utils/nas_cleanup.py quarantine
+# 3) Delete exactly what the reviewed CSV lists
+uv run python utils/nas_cleanup.py audit --delete
 ```
 
-Pass `--packed-root <dir>` / `--benign-dir <dir>` to point the script at a copy of the corpus (e.g. a snapshot on a different drive) — defaults are the live repo paths.
+| Category | Removed |
+|---|---|
+| `unpacked_payload` | Every copy. |
+| `staging_file` | Files in `temp`, `temp_upx` or `_temp_build`, or named `tmp_input_*` or `stage_*`. |
+| `invalid_pe` | Every copy. |
+| `same_bytes_different_payloads` | Every copy. |
+| `same_bytes_same_payload` | All but `kept_path`: the file with a published manifest row, then the first path. |
 
-Outputs land under `<packed_root>/_audit/` and `<packed_root>/_quarantine/`.
+`--delete` stops if the CSV no longer matches the inventory. It re-hashes each file immediately before removing it and first records it in `_audit/audit_deletions.jsonl`. Do not run it while packing. `--packed-root <dir>` selects another copy of the corpus.
+
+The older `report`, `quarantine` and `delete-passthroughs` commands still move cross-packer duplicates and pass-throughs to `_quarantine/`.
 
 ---
 
