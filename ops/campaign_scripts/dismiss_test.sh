@@ -11,26 +11,24 @@ begin dismiss-test
 echo 1 > "$OUT/DISMISS.TXT"
 stage DISMISS.TXT "$OUT/DISMISS.TXT"
 trace
-# dismiss.log is written only by the debug launcher
-for name in dismiss.log msgbox_done.txt; do
-  python3 - "$RUN" "$OUT" "$name" <<'PY'
-import subprocess, sys
-from pathlib import Path
-sys.path[:0] = ["ops/isolation", "ops/qemu"]
-import run_trace, sandbox
-run, out, name = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
-box = run / "box"
-subprocess.run(sandbox.tool("windows", [box], [box / "work.qcow2", f"Panda/{name}", box / name],
-                            reads=run_trace._backing_chain(out / "staged.qcow2"), seconds=1800),
-               stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-try:
-    with sandbox.open_untrusted(box / name, 1 << 20) as source:
-        (out / name).write_bytes(source.read())
-    print(f"== {name}\n{(out / name).read_text(errors='replace')[:2000]}")
-except OSError:
-    print(f"== {name}: not present")
-PY
-done
+closed=0
+zstd -dcq "$RUN/trace.jsonl.zst" | python3 -c '
+import json, struct, sys
+data = open(sys.argv[1], "rb").read()
+pe = struct.unpack_from("<I", data, 60)[0]
+count, optional = struct.unpack_from("<H", data, pe + 6)[0], struct.unpack_from("<H", data, pe + 20)[0]
+base = json.load(open(sys.argv[2]))["summary"]["root_image_base"]
+for at in range(pe + 24 + optional, pe + 24 + optional + 40 * count, 40):
+    if data[at:at + 8].rstrip(b"\0") == b".closed":
+        size, start = struct.unpack_from("<II", data, at + 8)
+        break
+else:
+    sys.exit("the probe has no .closed section")
+hit = False
+for line in sys.stdin:
+    if not hit and "\"event\":\"exec\"" in line:
+        hit = base + start <= json.loads(line)["address"] < base + start + size
+sys.exit(0 if hit else 1)' "$FIXTURE" "$OUT/meta.json" || closed=$?
 finish
-grep -q closed "$OUT/msgbox_done.txt" 2>/dev/null || die "the message box was not closed"
+[ "$closed" = 0 ] || die "the message box was not closed"
 echo "[recert] the launcher closed the message box"
