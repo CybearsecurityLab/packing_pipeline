@@ -36,12 +36,12 @@ The first process in every sandbox is `guard.py`. It checks user, capabilities, 
 ## Install
 
 ```bash
-sudo apt install apparmor zstd p7zip-full ntfs-3g qemu-utils xorriso
+sudo apt install apparmor zstd p7zip-full ntfs-3g qemu-utils xorriso python3-hivex
 uv python install 3.13
 (cd classifier_rs && cargo build --release)
 sudo ops/isolation/install.sh --operator resbears
 # log out and in once
-python3 ops/isolation/selftest.py --qemu /data/determinism/qemu-det-fix/qemu-system-x86_64 \
+python3 ops/isolation/selftest.py --qemu /data/qemu-runtime/det-fix/qemu-system-x86_64 \
     --plugin /data/determinism/paper_trace.final1.so
 ```
 
@@ -49,7 +49,13 @@ Run the installer again after changing the classifier or anything in `ops/isolat
 
 The runner also needs `MALWARE_TRACE_TAP=1`, `MALWARE_INCOMING` and `MALWARE_BOOTED_BASE`. Without a RAM snapshot, staging mounts guest disks on the host as root, so that path is refused.
 
-`run_trace.py` for a benign certification fixture runs without `--confine` and `--runas`, as the `recertify_*` scripts do. `recert_det.sh`, `recert_vmarm.sh` and `dismiss_test.sh` pass both options, so they need `CORPUS_SANDBOX=0` and a `malwarerun` account.
+Restored QEMU builds have lost their firmware links, because the archive stored each link as a small text file. Make a repaired runtime copy once and use it everywhere; the binary is identical, so its certified identity is too:
+
+```bash
+python3 ops/qemu/copy_qemu_runtime.py /data/determinism/qemu-det-fix /data/qemu-runtime/det-fix
+```
+
+To re-certify, install `python3-hivex` and run `ops/campaign_scripts/recert_det.sh` or `recert_vmarm.sh`. Both trace the fixture in the sandbox, write only to a new directory under `/data/recert`, and never change a stamp.
 
 ## Firewall inside the VM
 
