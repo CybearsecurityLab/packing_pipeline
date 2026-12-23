@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from pe_helper import pe
+
 # packer_runner.py lives in utils/ and imports sibling modules by bare name.
 _UTILS = Path(__file__).resolve().parent.parent / "utils"
 if str(_UTILS) not in sys.path:
@@ -52,7 +54,17 @@ def test_run_packing_needs_a_gate():
 def test_intermediate_output_only_goes_to_staging_folders(tmp_path: Path):
     source = tmp_path / "x.exe"
     source.write_bytes(b"x")
-    for folder in ("", "upx_1/CASE", "temperature"):
+    for folder in ("", "upx_1/CASE", "temperature", "Temp/upx_1/CASE", "temp_upx/CASE"):
         with pytest.raises(pr.GateError):
             pr._keep_staged(source=source, destination=tmp_path / folder / "y.exe")
     assert source.exists()
+
+
+@pytest.mark.parametrize("folder", ["temp", "Temp_UPX", "_temp_build"])
+def test_intermediate_output_is_kept_in_a_staging_folder(tmp_path: Path, folder):
+    source = tmp_path / "x.exe"
+    source.write_bytes(pe(b"x"))
+    destination = tmp_path / "upx_1" / folder / "y.exe"
+    destination.parent.mkdir(parents=True)
+    assert pr._keep_staged(source=source, destination=destination).accepted
+    assert destination.exists() and not source.exists()

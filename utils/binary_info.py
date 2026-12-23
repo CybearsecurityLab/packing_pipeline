@@ -67,14 +67,19 @@ def get_pe_architecture(filepath):
 def get_pe_machine(filepath):
     """COFF machine type of a PE file, or None if it is not one."""
     try:
-        with open(filepath, "rb") as f:
-            header = f.read(0x40)
-            if len(header) < 0x40 or header[:2] != b"MZ":
-                return None
-            f.seek(struct.unpack_from("<I", header, 0x3C)[0])
-            pe = f.read(6)
+        return read_pe_machine(filepath)
     except OSError:
         return None
+
+
+def read_pe_machine(filepath):
+    """Like get_pe_machine(), but an unreadable file raises OSError."""
+    with open(filepath, "rb") as f:
+        header = f.read(0x40)
+        if len(header) < 0x40 or header[:2] != b"MZ":
+            return None
+        f.seek(struct.unpack_from("<I", header, 0x3C)[0])
+        pe = f.read(6)
     if len(pe) < 6 or pe[:4] != b"PE\0\0":
         return None
     return struct.unpack_from("<H", pe, 4)[0]

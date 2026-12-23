@@ -16,10 +16,12 @@ import re
 
 try:
     from .binary_info import get_sha256, is_pe_file
+    from .fileops import remove_file, replace_file, retry_locked
     from .payloads import STAGING_DIRS, job_stem, sanitize_filename
     from .sha_gate import INVALID_PE, GateError, GateResult, ShaGate, iter_samples
 except ImportError:  # direct-script launch (e.g. `python utils/packer_runner.py`)
     from binary_info import get_sha256, is_pe_file
+    from fileops import remove_file, replace_file, retry_locked
     from payloads import STAGING_DIRS, job_stem, sanitize_filename
     from sha_gate import INVALID_PE, GateError, GateResult, ShaGate, iter_samples
 
@@ -237,8 +239,7 @@ def _silent_remove(path):
     if not path:
         return
     try:
-        if os.path.exists(path):
-            os.remove(path)
+        remove_file(path)
     except OSError:
         pass
 
@@ -326,15 +327,16 @@ def _run_command(command, *, timeout, input=None, **popen_kwargs):
 def _keep_staged(*, source, destination, **_job):
     """Stand-in for ShaGate.publish for files that are not samples.
 
-    Only accepts destinations inside a staging folder, which no part of the
-    pipeline treats as corpus content.
+    Only accepts destinations directly in a staging folder, which no part of
+    the pipeline treats as corpus content. Folders further up do not count:
+    the whole project may live below a folder called Temp.
     """
-    folders = os.path.dirname(os.path.abspath(destination)).lower().split(os.sep)
-    if not STAGING_DIRS.intersection(folders):
+    folder = os.path.basename(os.path.dirname(os.path.abspath(destination)))
+    if folder.lower() not in STAGING_DIRS:
         raise GateError(f"not a staging folder: {destination}")
     if not is_pe_file(source):
         return GateResult(False, INVALID_PE, INVALID_PE, None, None)
-    shutil.move(source, destination)
+    replace_file(source, destination)
     return GateResult(True, "", "", None, None)
 
 
@@ -624,7 +626,10 @@ def _pack(args, names, publish, sha_gate):
     # "Rocks'n'Diamonds" has its quotes eaten by bash -> "RocksnDiamonds", a path
     # that doesn't exist -> broken symlink / donut "File not found".
     local_temp = os.path.join(output_dir, "_temp_build", stem)
-    shutil.rmtree(local_temp, ignore_errors=True)
+    try:
+        retry_locked(shutil.rmtree, local_temp)
+    except OSError:
+        pass
     if os.path.exists(local_temp):
         return False, f"Failed to clear stale temp dir: {local_temp}"
     os.makedirs(local_temp)
@@ -764,6 +769,8 @@ def _pack(args, names, publish, sha_gate):
         os.path.dirname(packer_bin), f"{stem}.packed.exe"
     )
     _silent_remove(cwd_suffix_output)
+    if os.path.exists(cwd_suffix_output):
+        return False, f"Failed to remove stale output: {cwd_suffix_output}"
 
     pack_env = os.environ.copy()
     pack_env["TEMP"] = os.path.abspath(local_temp)
@@ -1242,11 +1249,11 @@ def run_packing(
                 temp_build_dir = os.path.join(output_dir, "_temp_build")
                 if os.path.exists(temp_build_dir):
                     try:
-                        shutil.rmtree(temp_build_dir)
+                        retry_locked(shutil.rmtree, temp_build_dir)
                     except Exception as e:
                         tqdm.write(f"    [!] Warning: Could not remove temp dir: {e}")
                 for path in sha_gate.quarantine_ungated(output_dir, samples_before):
-                    tqdm.write(f"    [!] Quarantined file that bypassed the gate: {path}")
+                    tqdm.write(f"    [!] File bypassed the gate, quarantined or flagged: {path}")
 
             tqdm.write(f"    Result: {success_count}/{len(targets)} packed.")
 
@@ -1281,7 +1288,7 @@ def write_json_report(path, rows, complete):
     tmp = f"{path}.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump({"complete": complete, "rows": rows}, f, ensure_ascii=False, indent=1)
-    os.replace(tmp, path)
+    replace_file(tmp, path)
 
 
 def print_final_report(rows):

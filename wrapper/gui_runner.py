@@ -1512,7 +1512,7 @@ class GUIWrapperRunner:
                 )
         finally:
             for path in self.sha_gate.quarantine_ungated(output_dir, samples_before):
-                print(f"[WARNING] Quarantined file that bypassed the gate: {path}")
+                print(f"[WARNING] File bypassed the gate, quarantined or flagged: {path}")
 
         return job.result is not None and job.result.accepted
 

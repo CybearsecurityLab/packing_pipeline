@@ -39,23 +39,21 @@ from pathlib import Path
 from typing import Iterable, NamedTuple
 
 try:
-    from .binary_info import get_sha256, is_pe_file
+    from .binary_info import get_sha256, read_pe_machine
+    from .fileops import remove_file, replace_file, retry_locked
     from .payloads import STAGING_DIRS, PayloadIndex, corpus_relpath
+    from .progress import tqdm
 except ImportError:
-    from binary_info import get_sha256, is_pe_file
+    from binary_info import get_sha256, read_pe_machine
+    from fileops import remove_file, replace_file, retry_locked
     from payloads import STAGING_DIRS, PayloadIndex, corpus_relpath
+    from progress import tqdm
 
 try:
     import msvcrt
 except ImportError:
     msvcrt = None
     import fcntl
-
-try:
-    from tqdm import tqdm
-except ImportError:
-    def tqdm(iterable=None, **_kw):
-        return iterable if iterable is not None else iter([])
 
 
 _log = logging.getLogger("sha_gate")
@@ -103,7 +101,7 @@ class GateResult:
 def file_lock(path: Path, timeout: float):
     """Exclusive lock shared by every process that opens ``path``."""
     try:
-        f = path.open("a+b")
+        f = retry_locked(path.open, "a+b")
     except OSError as e:
         raise GateError(f"cannot open lock file {path}: {e}") from e
     with f:
@@ -140,13 +138,13 @@ def iter_samples(root: str | Path):
 
 
 def _append_line(path: Path, row: dict) -> None:
-    with path.open("a", encoding="utf-8") as f:
+    with retry_locked(path.open, "a", encoding="utf-8") as f:
         f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
 def _read_rows(path: Path):
     try:
-        f = path.open("r", encoding="utf-8")
+        f = retry_locked(path.open, "r", encoding="utf-8")
     except FileNotFoundError:
         return
     with f:
@@ -233,36 +231,43 @@ class ShaGate:
         Rows of payloads that are no longer on disk stay: their bytes are
         still an unpacked program.
         """
-        try:
-            known = json.loads(self._benign_path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            known = {}
-        before = dict(known)
+        with file_lock(self._lock_path, _LOCK_TIMEOUT):
+            before = self._read_payloads()
+        fresh = {}
         if self._benign_dir.is_dir():
             for entry in sorted(self._benign_dir.iterdir()):
                 if not (entry.is_file() and entry.name.lower().endswith(".exe")):
                     continue
                 try:
                     st = entry.stat()
-                    row = known.get(entry.name)
+                    row = before.get(entry.name)
                     if row and (row["size"], row["mtime_ns"]) == (st.st_size, st.st_mtime_ns):
                         sha = row["sha256"]
                     else:
-                        sha = get_sha256(entry)
+                        sha = retry_locked(get_sha256, entry)
                 except OSError as e:
                     _log.warning("payload hash failed  path=%s  error=%s", entry, e)
                     continue
-                known[entry.name] = {
+                fresh[entry.name] = {
                     "sha256": sha, "size": st.st_size, "mtime_ns": st.st_mtime_ns,
                 }
                 self._input_cache[(str(entry), st.st_size, st.st_mtime_ns)] = sha
-        if known != before:
-            tmp = self._benign_path.with_name(f"benign_shas.{os.getpid()}.tmp")
-            tmp.write_text(json.dumps(known, ensure_ascii=False), encoding="utf-8")
-            os.replace(tmp, self._benign_path)
-        for row in (*before.values(), *known.values()):
+        with file_lock(self._lock_path, _LOCK_TIMEOUT):
+            current = self._read_payloads()
+            known = {**current, **fresh}
+            if known != current:
+                tmp = self._benign_path.with_name("benign_shas.tmp")
+                tmp.write_text(json.dumps(known, ensure_ascii=False), encoding="utf-8")
+                replace_file(tmp, self._benign_path)
+        for row in (*before.values(), *current.values(), *known.values()):
             self._input_shas.add(row["sha256"])
         return {name: row["sha256"] for name, row in known.items()}
+
+    def _read_payloads(self) -> dict[str, dict]:
+        try:
+            return json.loads(retry_locked(self._benign_path.read_text, encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
 
     def add_input(self, path: str | Path) -> str:
         """Register one unpacked payload. Returns its SHA-256."""
@@ -271,7 +276,7 @@ class ShaGate:
         with self._lock:
             sha = self._input_cache.get(key)
         if sha is None:
-            sha = get_sha256(path)
+            sha = retry_locked(get_sha256, path)
         with self._lock:
             self._input_cache[key] = sha
             self._input_shas.add(sha)
@@ -317,10 +322,10 @@ class ShaGate:
             if not input_sha256:
                 raise GateError("no payload hash")
             st = source.stat()
-            sha = get_sha256(source)
+            sha = retry_locked(get_sha256, source)
             job["output_sha256"] = sha
             with self._lock, file_lock(self._lock_path, _LOCK_TIMEOUT):
-                if not is_pe_file(source):
+                if retry_locked(read_pe_machine, source) is None:
                     return self._reject(source, job, INVALID_PE, "not a valid PE file")
                 self._read_new_cache_rows()
                 refusal = self._refusal(
@@ -383,7 +388,7 @@ class ShaGate:
                 self._forget(path)
                 continue
             if (st.st_size, st.st_mtime_ns) != (row.size, row.mtime_ns):
-                current = get_sha256(path)
+                current = retry_locked(get_sha256, path)
                 self._remember(path, _Row(current, st.st_size, st.st_mtime_ns, None))
                 if current != sha:
                     continue
@@ -421,35 +426,42 @@ class ShaGate:
 
     def _accept(self, source: Path, destination: Path, sha: str, job: dict) -> None:
         for log in (self._cache_path, self._manifest_path):
-            with log.open("a", encoding="utf-8"):
+            with retry_locked(log.open, "a", encoding="utf-8"):
                 pass
         destination.parent.mkdir(parents=True, exist_ok=True)
         try:
-            os.replace(source, destination)
+            replace_file(source, destination)
         except OSError:
             partial = destination.with_name(destination.name + ".partial")
-            shutil.copyfile(source, partial)
-            if get_sha256(partial) != sha:
-                partial.unlink()
-                raise GateError("copy into the corpus is corrupt")
-            os.replace(partial, destination)
-            source.unlink()
+            try:
+                shutil.copyfile(source, partial)
+                if retry_locked(get_sha256, partial) != sha:
+                    raise GateError("copy into the corpus is corrupt")
+                replace_file(partial, destination)
+            except BaseException:
+                remove_file(partial)
+                raise
         try:
             st = destination.stat()
             row = _Row(sha, st.st_size, st.st_mtime_ns, job["input_sha256"])
             _append_line(self._cache_path, self._cache_row(str(destination), row))
             _append_line(self._manifest_path, self._manifest_row("published", job))
         except BaseException:
-            destination.unlink(missing_ok=True)
             self._forget(str(destination))
+            remove_file(destination)
             raise
         self._remember(str(destination), row)
+        self._discard(source)
+
+    @staticmethod
+    def _discard(path: Path) -> None:
+        try:
+            remove_file(path)
+        except OSError as e:
+            _log.warning("could not remove staged file %s: %s", path, e)
 
     def _reject(self, source, job, code, reason, duplicate_of=None) -> GateResult:
-        try:
-            source.unlink(missing_ok=True)
-        except OSError as e:
-            _log.warning("could not remove rejected file %s: %s", source, e)
+        self._discard(source)
         message = (
             f"{code} packer={job['packer_dir']} "
             f"app={json.dumps(job['app'], ensure_ascii=False)} "
@@ -474,7 +486,9 @@ class ShaGate:
         """Move new samples that did not come through ``publish`` out of the corpus.
 
         Packers, and programs they start, can write next to their input. Only
-        files that are absent from ``known_before`` and from the index move.
+        files that are absent from ``known_before`` and from the index move. A
+        file that cannot be moved, such as a running program, is flagged for
+        removal instead.
         """
         output_dir = Path(output_dir).resolve()
         known = {os.path.normcase(p) for p in known_before}
@@ -494,10 +508,20 @@ class ShaGate:
                     n += 1
                     target = target.with_name(f"{Path(rel).stem}_{n}{Path(rel).suffix}")
                 target.parent.mkdir(parents=True, exist_ok=True)
-                sha = get_sha256(path)
-                shutil.move(path, target)
+                try:
+                    sha = retry_locked(get_sha256, path)
+                except FileNotFoundError:
+                    continue
+                status, reason = "rejected", f"moved to {target}"
+                try:
+                    replace_file(path, target)
+                except FileNotFoundError:
+                    continue
+                except OSError as e:
+                    status, reason = FLAGGED, f"could not be moved: {e}"
+                    self._flagged[sha] = path
                 _append_line(self._manifest_path, self._manifest_row(
-                    "rejected",
+                    status,
                     {
                         "packer_dir": self._rel(path).split("/", 1)[0],
                         "app": os.path.basename(path),
@@ -505,7 +529,7 @@ class ShaGate:
                         "output_sha256": sha,
                         "output_path": path,
                     },
-                    UNGATED, f"moved to {target}",
+                    UNGATED, reason,
                 ))
                 moved.append(path)
         return moved
@@ -615,10 +639,11 @@ class ShaGate:
     def _reconcile_cache(self) -> None:
         """Index the files on disk, hashing only new or changed ones."""
         cached: dict[str, _Row] = {}
-        for row in _read_rows(self._cache_path):
-            parsed = self._parse_cache_row(row)
-            if parsed:
-                cached[parsed[0]] = parsed[1]
+        with file_lock(self._lock_path, _LOCK_TIMEOUT):
+            for row in _read_rows(self._cache_path):
+                parsed = self._parse_cache_row(row)
+                if parsed:
+                    cached[parsed[0]] = parsed[1]
 
         try:
             state = json.loads(
@@ -647,7 +672,7 @@ class ShaGate:
         _log.info("gate reconcile  cache_hits=%d  to_hash=%d", len(live), len(to_hash))
 
         with ThreadPoolExecutor(max_workers=self._hash_workers) as pool:
-            futures = {pool.submit(get_sha256, item[0]): item for item in to_hash}
+            futures = {pool.submit(retry_locked, get_sha256, item[0]): item for item in to_hash}
             for future in tqdm(
                 as_completed(futures), total=len(futures),
                 desc="gate-reconcile", unit="file", leave=False,
@@ -678,6 +703,6 @@ class ShaGate:
             with tmp.open("w", encoding="utf-8") as f:
                 for path, row in self._index.items():
                     f.write(json.dumps(self._cache_row(path, row), ensure_ascii=False) + "\n")
-            os.replace(tmp, self._cache_path)
+            replace_file(tmp, self._cache_path)
             st = os.stat(self._cache_path)
             self._cache_pos = (st.st_ino, st.st_size)

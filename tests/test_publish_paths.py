@@ -23,15 +23,15 @@ WRITERS = {"move", "copy", "copy2", "copyfile", "copyfileobj", "copytree", "repl
            "rename", "link", "symlink", "write_bytes", "hardlink_to", "symlink_to"}
 
 ALLOWED = {
-    ("utils/packer_runner.py", "_keep_staged", "shutil.move"),
+    ("utils/packer_runner.py", "_keep_staged", "replace_file"),
     ("utils/packer_runner.py", "_pack", "shutil.copy2"),
     ("utils/packer_runner.py", "_pack", "shutil.copyfile"),
-    ("utils/packer_runner.py", "write_json_report", "os.replace"),
-    ("utils/sha_gate.py", "_load_payloads", "os.replace"),
-    ("utils/sha_gate.py", "_accept", "os.replace"),
+    ("utils/packer_runner.py", "write_json_report", "replace_file"),
+    ("utils/sha_gate.py", "_load_payloads", "replace_file"),
+    ("utils/sha_gate.py", "_accept", "replace_file"),
     ("utils/sha_gate.py", "_accept", "shutil.copyfile"),
-    ("utils/sha_gate.py", "_reconcile_cache", "os.replace"),
-    ("utils/sha_gate.py", "quarantine_ungated", "shutil.move"),
+    ("utils/sha_gate.py", "_reconcile_cache", "replace_file"),
+    ("utils/sha_gate.py", "quarantine_ungated", "replace_file"),
     ("wrapper/gui_runner.py", "copy_to_temp", "shutil.copy2"),
     ("wrapper/gui_runner.py", "copy_to_temp", "shutil.copyfileobj"),
 }
@@ -47,9 +47,11 @@ def _file_writes(path):
         if not isinstance(func, ast.FunctionDef):
             continue
         for node in ast.walk(func):
-            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+            if isinstance(node, ast.Name) and node.id == "replace_file":
+                yield func.name, node.id
+            if not isinstance(node, ast.Attribute):
                 continue
-            owner, name = ast.unparse(node.func.value), node.func.attr
+            owner, name = ast.unparse(node.value), node.attr
             if name in WRITERS and (
                 owner in ("os", "shutil") or name not in ("replace", "copy")
             ):
