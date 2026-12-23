@@ -3,11 +3,12 @@ set -euo pipefail
 
 usage() {
     cat <<'USAGE'
-Usage: sudo ops/isolation/firewall.sh --admin NET [--dns IP] [--nas IP] [--web] [--print|--keep]
+Usage: sudo ops/isolation/firewall.sh --admin NET [--dns IP] [--ntp IP] [--nas IP] [--web] [--print|--keep]
        sudo ops/isolation/firewall.sh --remove
 
   --admin NET  network allowed to reach SSH, for example 192.0.2.0/24
   --dns IP     resolver this VM may use
+  --ntp IP     time server this VM may use
   --nas IP     SMB server this VM may use; leave out while samples run
   --web        allow outgoing HTTP and HTTPS; for installs and updates only
   --print      show the rules and stop
@@ -17,11 +18,12 @@ Apply once without --keep, open a second SSH session to prove you still get in, 
 USAGE
 }
 
-admin="" dns="" nas="" web=0 mode=trial
+admin="" dns="" ntp="" nas="" web=0 mode=trial
 while [ $# -gt 0 ]; do
     case "$1" in
         --admin) admin=$2; shift 2 ;;
         --dns) dns=$2; shift 2 ;;
+        --ntp) ntp=$2; shift 2 ;;
         --nas) nas=$2; shift 2 ;;
         --web) web=1; shift ;;
         --print) mode=print; shift ;;
@@ -39,7 +41,7 @@ if [ "$mode" = remove ]; then
     systemctl daemon-reload
     exit 0
 fi
-for value in "$admin" "$dns" "$nas"; do
+for value in "$admin" "$dns" "$ntp" "$nas"; do
     [[ $value =~ ^[0-9./]*$ ]] || { echo "not an IPv4 address or network: $value" >&2; exit 2; }
 done
 [ -n "$admin" ] || { usage >&2; exit 2; }
@@ -70,6 +72,7 @@ table inet corpus {
         udp sport 68 udp dport 67 accept
         ip daddr $admin tcp sport 22 accept
 $([ -z "$dns" ] || echo "        ip daddr $dns meta l4proto { tcp, udp } th dport 53 accept")
+$([ -z "$ntp" ] || echo "        ip daddr $ntp udp dport 123 accept")
 $([ -z "$nas" ] || echo "        ip daddr $nas tcp dport 445 accept")
 $([ "$web" = 0 ] || echo "        tcp dport { 80, 443 } accept")
         counter reject with icmpx admin-prohibited
