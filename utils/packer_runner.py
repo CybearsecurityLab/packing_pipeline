@@ -175,6 +175,10 @@ PACKER_SETTINGS = {
         "use_dialog_killer": False,
         "timeout": 60,
     },
+    "amber_v2.0": {
+        "use_dialog_killer": False,
+        "timeout": 600,
+    },
     "fsg_v1.3": {
         "use_dialog_killer": False,
         # FSG v1.33 packs on the CLI (`FSG.EXE <input>`) but pops a

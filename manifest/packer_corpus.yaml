@@ -94,6 +94,9 @@ definitions:
     known_issues:
       - "Heuristics: High detection rate by AV due to reflective loading techniques."
       - "Legacy: Older version with fewer features compared to v3.x."
+      - "Not used: -r writes raw shellcode to <input>.stage and leaves the EXE unpacked; -s builds an EXE without the payload."
+      - "The -iat stub crashes at start (0xC0000409), whatever the payload or Go version."
+      - "Payloads without relocations are copied over the running Go stub at 0x400000 and often crash."
 
   - &amber_v30
     packer_family: "amber"
@@ -2674,13 +2677,6 @@ test_cases:
     validation:
       allow_x64_switch: false
 
-  - id: "AMBER_V2_002_REFLECTIVE"
-    <<: *amber_v20
-    command_label: "Reflective Payload Build"
-    cli_template: "{bin} -r {in}"
-    validation:
-      allow_x64_switch: false
-
   - id: "AMBER_V2_003_IAT_RESOLVER"
     <<: *amber_v20
     command_label: "Build with IAT API Resolver"
@@ -2692,13 +2688,6 @@ test_cases:
     <<: *amber_v20
     command_label: "Build with Anti-Analysis"
     cli_template: "{bin} -a {in}"
-    validation:
-      allow_x64_switch: false
-
-  - id: "AMBER_V2_005_SCRAPE_HEADER"
-    <<: *amber_v20
-    command_label: "Build with Header Scraping"
-    cli_template: "{bin} -s {in}"
     validation:
       allow_x64_switch: false
 

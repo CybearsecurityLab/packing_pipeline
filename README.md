@@ -45,14 +45,23 @@ We use `uv` for extremely fast dependency management and script execution. Run t
 powershell -c "irm https://astral.sh/uv/install.ps1 | iex"
 ```
 
-## 3. Install Go (required for amber v2.0)
+## 3. Install Go and NASM (required for amber v2.0)
 
-amber v2.0 shells out to `go build` to compile its runtime stub. The prebuilt amber.exe predates Go modules (no `go.mod` in its tree), so Go 1.21+ must be told to use the legacy GOPATH build mode.
+amber v2.0 shells out to NASM and to `go build` to compile its runtime stub. It needs no C compiler. The prebuilt amber.exe predates Go modules (no `go.mod` in its tree), so Go 1.21+ must be told to use the legacy GOPATH build mode.
 
 - **Recommended:** Install Go via Scoop (`scoop install go`) — the runner auto-detects `C:\Users\<you>\scoop\shims\go.exe`.
 - **Manual:** Install Go from <https://go.dev/dl/> and ensure `go.exe` is on `PATH`.
 
 The runner also sets `GO111MODULE=off` automatically for `amber_v2.0`, so you don't need to change your global Go config.
+
+amber v2.0 ignores `PATH` for NASM and only looks at `%LOCALAPPDATA%\bin\NASM\nasm.exe`. Without it every job fails with "NASM location could not be detected". Install NASM with Scoop and link that folder to it:
+```powershell
+scoop install nasm
+New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\bin" | Out-Null
+New-Item -ItemType Junction "$env:LOCALAPPDATA\bin\NASM" -Target (scoop prefix nasm)
+```
+
+Windows Defender deletes amber's build output, and also parts of other packers such as Hyperion's `aes10.dll`. The repository folder needs a Defender exclusion.
 
 ## 4. Clone the Repository
 
