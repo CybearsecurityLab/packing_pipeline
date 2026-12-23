@@ -125,12 +125,30 @@ def _activate_after_restore(window):
     window.activate()
 
 
+SHELL_OVERLAYS = ("searchhost.exe", "searchapp.exe", "startmenuexperiencehost.exe",
+                  "shellexperiencehost.exe")
+
+
+def _activate_after_closing_overlay(window):
+    """An open Search or Start panel keeps the focus until its process ends.
+
+    Windows starts these processes again by itself, with the panel closed.
+    """
+    pid = _foreground_pid()
+    if os.path.basename(_process_image(pid) or "").lower() in SHELL_OVERLAYS:
+        print("[INFO] Closing the Windows Search or Start panel")
+        subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
+        time.sleep(1)
+    window.activate()
+
+
 def activate_window(window):
     """Bring a window to the foreground, or raise RuntimeError.
 
     Windows refuses SetForegroundWindow (error code 0) while another window,
     such as the taskbar, holds the foreground lock. A held ALT key lifts the
-    lock; minimizing and restoring the window is the fallback.
+    lock; minimizing and restoring the window is the next fallback, closing an
+    open Search or Start panel the last one.
     """
     target_pid = win32process.GetWindowThreadProcessId(window._hWnd)[1]
     error = None
@@ -138,6 +156,7 @@ def activate_window(window):
         lambda w: w.activate(),
         _activate_holding_alt,
         _activate_after_restore,
+        _activate_after_closing_overlay,
     ):
         try:
             activate(window)
@@ -819,15 +838,25 @@ class BaseGUI(ABC):
 
         Returns:
             bool: True if click successful
+
+        Raises RuntimeError when the window is open but cannot get the focus:
+        the keys that follow would go to another window.
         """
         if not self.window:
             print("[ERROR] No window found")
             return False
 
         try:
+            activate_window(self.window)
+        except RuntimeError:
+            if win32gui.IsWindow(self.window._hWnd):
+                raise
+            print("[ERROR] Click failed: the window is closed")
+            return False
+
+        try:
             import pyautogui
 
-            activate_window(self.window)
             time.sleep(0.2)
 
             client_info = self._get_client_area_info(self.window.title)

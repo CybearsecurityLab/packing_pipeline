@@ -26,7 +26,7 @@ class Desktop:
 
     def __init__(self, base, monkeypatch, accepts):
         self.accepts, self.alt, self.restored, self.foreground = accepts, False, False, 1
-        self.keys = []
+        self.keys, self.killed = [], False
         monkeypatch.setattr(base, "win32con", SimpleNamespace(
             VK_MENU=18, KEYEVENTF_KEYUP=2, SW_MINIMIZE=6, SW_RESTORE=9))
         monkeypatch.setattr(base, "win32process", SimpleNamespace(
@@ -34,7 +34,11 @@ class Desktop:
         monkeypatch.setattr(base, "win32gui", SimpleNamespace(
             GetForegroundWindow=lambda: self.foreground,
             GetWindowText=lambda _h: "taskbar",
+            IsWindow=lambda _h: self.open,
             ShowWindow=self.show))
+        self.open, self.holder = True, "explorer.exe"
+        monkeypatch.setattr(base, "_process_image", lambda _pid: self.holder)
+        monkeypatch.setattr(base, "subprocess", SimpleNamespace(run=self.kill))
         monkeypatch.setattr(base, "ctypes", SimpleNamespace(
             windll=SimpleNamespace(user32=SimpleNamespace(keybd_event=self.key))))
         self.window = SimpleNamespace(_hWnd=7, title="packer", activate=self.activate)
@@ -43,11 +47,15 @@ class Desktop:
         self.alt = flags == 0
         self.keys.append(self.alt)
 
+    def kill(self, command, **_kwargs):
+        assert command == ["taskkill", "/F", "/PID", "10"]
+        self.killed = True
+
     def show(self, _hwnd, command):
         self.restored = command == 9
 
     def activate(self):
-        way = "alt" if self.alt else "restored" if self.restored else "plain"
+        way = "killed" if self.killed else "alt" if self.alt else "restored" if self.restored else "plain"
         if way not in self.accepts:
             raise OSError("Error code from Windows: 0")
         self.foreground = 7
@@ -66,6 +74,26 @@ def test_no_click_happens_when_the_focus_stays_elsewhere(base, monkeypatch):
     with pytest.raises(RuntimeError, match="'packer', foreground is 'taskbar'"):
         base.activate_window(desktop.window)
     assert desktop.alt is False
+
+
+def test_an_open_search_panel_is_closed_but_no_other_program(base, monkeypatch):
+    desktop = Desktop(base, monkeypatch, {"killed"})
+    with pytest.raises(RuntimeError):
+        base.activate_window(desktop.window)
+    assert not desktop.killed
+    desktop.holder = r"C:\Windows\SystemApps\x\SearchHost.exe".replace("\\", base.os.sep)
+    base.activate_window(desktop.window)
+    assert desktop.killed and desktop.foreground == 7
+
+
+def test_a_click_without_focus_stops_the_job(gui, base, monkeypatch, tmp_path):
+    desktop = Desktop(base, monkeypatch, set())
+    wrapper = gui.Mew(str(tmp_path / "m.yaml"), str(tmp_path))
+    wrapper.window = desktop.window
+    with pytest.raises(RuntimeError, match="Could not focus"):
+        wrapper.click_at_percent(0.5, 0.5, "Open")
+    desktop.open = False
+    assert wrapper.click_at_percent(0.5, 0.5, "Open") is False
 
 
 def test_wrappers_never_activate_a_window_directly():
