@@ -111,22 +111,16 @@ Samples go NAS → controller → dev station (pipe only) → typer. They stay i
    sudo mount -t cifs //NAS/samples /mnt/qnap_utf8 -o ro,vers=3.0,iocharset=utf8,credentials=FILE
    ```
 
-2. **Match by exact name** against `zip_file` in the worklist. Never match by `?` patterns: several files share the same pattern.
-3. **Stream** the listed files, with the names separated by zero bytes:
+2. **Deliver and check** from the dev station. The script matches by exact name, streams what is missing or different, and compares SHA-256 file by file on both sides:
 
    ```bash
-   ssh -n CONTROLLER 'cd /mnt/qnap_utf8/flat_zip_malware && tar --null --no-unquote -T LIST -cf -' \
-       | ssh malware-typer 'tar -C /data/malware_zips -xf -'
+   ops/campaign_scripts/deliver_samples.sh CONTROLLER /mnt/qnap_utf8/loop_profiler_runs/malware_worklist.jsonl
+   CHECK=1 REFERENCE=hashes.jsonl ops/campaign_scripts/deliver_samples.sh CONTROLLER WORKLIST   # compare only
    ```
 
-4. **Compare SHA-256 per file** on both sides. Compare sorted lists, not one hash over the output of parallel jobs: the order of that output is random. Use the same order on both machines:
+   `REFERENCE` is a list of known hashes, one JSON `[zip_file, sha256]` per line; without it the controller reads every zip again. The worklist is copied last and only if every file is equal, so its presence means the delivery is complete.
 
-   ```bash
-   find . -maxdepth 1 -name '*.zip' -printf '%f\0' | xargs -0 -P 16 -n 200 sha256sum -- > unsorted
-   LC_ALL=C sort -k2 unsorted > zips.sha256
-   ```
-
-5. **Copy the worklist last**, to `/data/malware_worklist.jsonl`. Its presence means the delivery is complete.
+Never match by `?` patterns, because several files share the same pattern. Never compare one checksum over the output of parallel jobs: its order is random, and equal files then look different.
 
 `ops/qemu/mirror_malware_local.py` still copies straight from the NAS, but not from this VM.
 

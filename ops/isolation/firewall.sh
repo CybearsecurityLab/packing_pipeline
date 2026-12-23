@@ -99,8 +99,10 @@ trap 'rm -f "$staged" "$staged_unit"' EXIT
 cat > "$staged_unit" <<UNIT
 [Unit]
 Description=Corpus VM firewall
+DefaultDependencies=no
 Wants=network-pre.target
-Before=network-pre.target
+Before=network-pre.target shutdown.target
+Conflicts=shutdown.target
 
 [Service]
 Type=oneshot
@@ -109,7 +111,7 @@ ExecStart=/usr/sbin/nft -f $rules
 ExecStop=/usr/sbin/nft delete table inet corpus
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=sysinit.target
 UNIT
 if cmp -s "$staged" "$rules" && cmp -s "$staged_unit" "$unit" && systemctl -q is-enabled corpus-firewall.service \
         && systemctl -q is-active corpus-firewall.service && nft list table inet corpus >/dev/null 2>&1; then
@@ -119,6 +121,6 @@ fi
 install -m 0644 "$staged" "$rules"
 install -m 0644 "$staged_unit" "$unit"
 systemctl daemon-reload
-systemctl enable corpus-firewall.service >/dev/null 2>&1
+systemctl reenable corpus-firewall.service >/dev/null 2>&1
 systemctl restart corpus-firewall.service
 echo "active and kept across reboots"
