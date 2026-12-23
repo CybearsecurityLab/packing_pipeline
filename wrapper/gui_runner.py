@@ -1513,6 +1513,7 @@ class GUIWrapperRunner:
                     output_dir=output_dir,
                 )
         finally:
+            close_all_windows()
             for path in self.sha_gate.quarantine_ungated(output_dir, samples_before):
                 print(f"[WARNING] File bypassed the gate, quarantined or flagged: {path}")
 

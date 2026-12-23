@@ -4,7 +4,7 @@ ACProtect GUI Automation Wrapper - Using Base GUI Wrapper
 
 import time
 from pathlib import Path
-from base_gui import BaseGUI
+from base_gui import BaseGUI, activate_window
 import pyautogui
 import pyperclip
 import pygetwindow as gw
@@ -240,7 +240,7 @@ class ACProtect(BaseGUI):
                 for win in windows:
                     try:
                         print(f"[DEBUG] Closing window: '{win.title}'")
-                        win.activate()
+                        activate_window(win)
                         time.sleep(0.2)
                     except Exception:
                         pass

@@ -16,7 +16,7 @@ import traceback
 import pyautogui
 import pyperclip
 from pathlib import Path
-from base_gui import BaseGUI
+from base_gui import BaseGUI, activate_window
 
 # Window title fragment to locate the main Themida window
 WINDOW_TITLE = "Themida x86"
@@ -74,7 +74,7 @@ class ThemidaGUI(BaseGUI):
             return False
 
         try:
-            self.window.activate()
+            activate_window(self.window)
             time.sleep(0.4)
 
             # --- Tab×2 to Input Filename (no focus → Application → Input) ---
@@ -151,7 +151,7 @@ class ThemidaGUI(BaseGUI):
             print("[ERROR] No window to click Protect on")
             return False
         try:
-            self.window.activate()
+            activate_window(self.window)
             time.sleep(0.3)
             self.click_at_percent(
                 PROTECT_BTN_X,
@@ -187,7 +187,7 @@ class ThemidaGUI(BaseGUI):
                 if matches:
                     dialog = matches[0]
                     print(f"[SUCCESS] Found Warning dialog: '{dialog.title}'")
-                    dialog.activate()
+                    activate_window(dialog)
                     time.sleep(0.3)
                     pyautogui.press("enter")
                     time.sleep(0.3)

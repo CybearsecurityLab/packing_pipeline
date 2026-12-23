@@ -4,7 +4,7 @@ PE Diminisher (PED) GUI Automation Wrapper - Using Base GUI Wrapper
 
 import time
 from pathlib import Path
-from base_gui import BaseGUI
+from base_gui import BaseGUI, activate_window
 import pyautogui
 import pyperclip
 import pygetwindow as gw
@@ -61,7 +61,7 @@ class PEDiminisher(BaseGUI):
             return False
 
         try:
-            self.window.activate()
+            activate_window(self.window)
             time.sleep(0.2)
 
             client_info = self._get_client_area_info(self.window.title)
@@ -111,7 +111,7 @@ class PEDiminisher(BaseGUI):
             try:
                 for win in windows:
                     try:
-                        win.activate()
+                        activate_window(win)
                         time.sleep(0.2)
                     except Exception:
                         pass
@@ -280,7 +280,7 @@ class PEDiminisher(BaseGUI):
                     print("[ERROR] File picker window did not appear")
                     return False
 
-                picker_window.activate()
+                activate_window(picker_window)
                 time.sleep(0.3)
 
                 # Ctrl+L to focus address bar, type directory path

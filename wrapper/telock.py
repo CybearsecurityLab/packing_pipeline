@@ -4,7 +4,7 @@ tElock GUI Automation Wrapper - Using Base GUI Wrapper
 
 import time
 from pathlib import Path
-from base_gui import BaseGUI
+from base_gui import BaseGUI, activate_window
 import pyautogui
 import pyperclip
 import pygetwindow as gw
@@ -91,7 +91,7 @@ class Telock(BaseGUI):
                 if win.title.strip() == "Error" and win.visible:
                     print(f"[WARNING] Error dialog detected: '{win.title}'")
                     try:
-                        win.activate()
+                        activate_window(win)
                         time.sleep(0.2)
                         pyautogui.press("enter")
                         time.sleep(0.2)

@@ -4,7 +4,7 @@ Yoda's Protector GUI Automation Wrapper
 
 import time
 from pathlib import Path
-from base_gui import BaseGUI
+from base_gui import BaseGUI, activate_window
 import pyautogui
 import traceback
 
@@ -195,7 +195,7 @@ class YodaProtector(BaseGUI):
                 elapsed = int(time.time() - (deadline - self.EXTRA_LONG_TIMEOUT))
                 if self.find_window(window_title=":)", timeout=2) and self.window:
                     print(f"\n[SUCCESS] Completion dialog found! ({elapsed}s)")
-                    self.window.activate()
+                    activate_window(self.window)
                     time.sleep(0.3)
                     pyautogui.press("enter")
                     time.sleep(0.5)

@@ -4,7 +4,7 @@ RLPack GUI Automation Wrapper - Using Base GUI Wrapper
 
 import time
 from pathlib import Path
-from base_gui import BaseGUI
+from base_gui import BaseGUI, activate_window
 import pyautogui
 import pyperclip
 import traceback
@@ -150,7 +150,7 @@ class RLPack(BaseGUI):
 
             # Step 6: Focus window and move cursor off any screen corner via
             # win32api (bypasses pyautogui's fail-safe) before keyboard nav.
-            self.window.activate()
+            activate_window(self.window)
             time.sleep(0.3)
             win32api.SetCursorPos(
                 (

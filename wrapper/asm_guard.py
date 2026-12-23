@@ -4,7 +4,7 @@ ASM Guard GUI Automation Wrapper - Using Base GUI Wrapper
 
 import time
 from pathlib import Path
-from base_gui import BaseGUI
+from base_gui import BaseGUI, activate_window
 
 
 class AsmGuard(BaseGUI):
@@ -113,7 +113,7 @@ class AsmGuard(BaseGUI):
         try:
             import pyautogui
 
-            self.window.activate()
+            activate_window(self.window)
             time.sleep(0.2)
 
             client_info = self._get_client_area_info(self.window.title)

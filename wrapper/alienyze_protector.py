@@ -4,7 +4,7 @@ Alienyze GUI Automation Wrapper - Using Base GUI Wrapper
 
 import time
 from pathlib import Path
-from base_gui import BaseGUI
+from base_gui import BaseGUI, activate_window
 import pyautogui
 import pyperclip
 import subprocess
@@ -328,7 +328,7 @@ class AlienyzeProtector(BaseGUI):
                 for win in windows:
                     try:
                         print(f"[DEBUG] Closing window: '{win.title}'")
-                        win.activate()
+                        activate_window(win)
                         time.sleep(0.2)
                     except Exception:
                         pass
@@ -452,7 +452,7 @@ class AlienyzeProtector(BaseGUI):
             # Ensure window is active before clicking
             if self.window:
                 try:
-                    self.window.activate()
+                    activate_window(self.window)
                     time.sleep(0.2)
                     print(f"[DEBUG] Window activated: {self.window.title}")
                 except Exception as e:
@@ -482,7 +482,7 @@ class AlienyzeProtector(BaseGUI):
             # Ensure window is active before clicking
             if self.window:
                 try:
-                    self.window.activate()
+                    activate_window(self.window)
                     time.sleep(0.2)
                     print(f"[DEBUG] Window activated: {self.window.title}")
                 except Exception as e:

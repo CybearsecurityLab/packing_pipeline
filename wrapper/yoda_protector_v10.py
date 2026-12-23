@@ -7,7 +7,7 @@ v1.0 has a different UI from v1.01.x/v1.02 and v1.03.x lines.
 import subprocess
 import time
 from pathlib import Path
-from base_gui import BaseGUI
+from base_gui import BaseGUI, activate_window
 import pyautogui
 import traceback
 
@@ -172,7 +172,7 @@ class YodaProtectorV10(BaseGUI):
                 elapsed = int(time.time() - (deadline - self.EXTRA_LONG_TIMEOUT))
                 if self.find_window(window_title=":)", timeout=2) and self.window:
                     print(f"\n[SUCCESS] Completion dialog found! ({elapsed}s)")
-                    self.window.activate()
+                    activate_window(self.window)
                     time.sleep(0.3)
                     pyautogui.press("enter")
                     time.sleep(0.5)

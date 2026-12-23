@@ -4,7 +4,7 @@ MEW GUI Automation Wrapper - Using Base GUI Wrapper
 
 import time
 from pathlib import Path
-from base_gui import BaseGUI
+from base_gui import BaseGUI, activate_window
 import pyautogui
 import pyperclip
 import traceback
@@ -144,7 +144,7 @@ class Mew(BaseGUI):
             if file_path:
                 input_file = Path(file_path).resolve()
                 print(f"\n[INFO] Pasting file path: {input_file}")
-                self.window.activate()
+                activate_window(self.window)
                 time.sleep(0.3)
                 pyperclip.copy(str(input_file))
                 pyautogui.hotkey("ctrl", "v")

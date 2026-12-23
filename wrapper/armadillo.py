@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 import pyautogui
 import pygetwindow as gw
-from base_gui import BaseGUI
+from base_gui import BaseGUI, activate_window
 
 TRIAL_DIALOG_TITLE = "The Armadillo Software Protection System, Trial Edition"
 
@@ -38,7 +38,7 @@ class Armadillo(BaseGUI):
     def _click_basic_on_dialog(self, dialog_window) -> bool:
         """Activate a dialog window and click its Basic button."""
         try:
-            dialog_window.activate()
+            activate_window(dialog_window)
             time.sleep(0.3)
 
             client_info = self._get_client_area_info(dialog_window.title)
@@ -136,7 +136,7 @@ class Armadillo(BaseGUI):
             return False
 
         print("[SUCCESS] Found Edit Project dialog")
-        dialog.activate()
+        activate_window(dialog)
         time.sleep(0.3)
 
         # Type project name (Project Name field is focused on open)
@@ -207,7 +207,7 @@ class Armadillo(BaseGUI):
             return False
 
         print("[SUCCESS] Found Edit Security Certificate dialog")
-        dialog.activate()
+        activate_window(dialog)
         time.sleep(0.3)
 
         # Type certificate name
@@ -249,7 +249,7 @@ class Armadillo(BaseGUI):
             print("[ERROR] No window to send keys to")
             return False
         try:
-            self.window.activate()
+            activate_window(self.window)
             time.sleep(0.3)
             pyautogui.hotkey("alt", "p")
             time.sleep(0.3)
@@ -326,7 +326,7 @@ class Armadillo(BaseGUI):
             print("[ERROR] No window to send keys to")
             return False
         try:
-            self.window.activate()
+            activate_window(self.window)
             time.sleep(0.3)
             pyautogui.hotkey("alt", "f")
             time.sleep(0.3)

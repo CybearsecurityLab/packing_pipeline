@@ -1,0 +1,130 @@
+"""Focus, cleanup and packer-specific steps shared by the GUI wrappers."""
+
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture
+def base(gui, monkeypatch):
+    module = sys.modules["base_gui"]
+    monkeypatch.setattr(module, "time", SimpleNamespace(
+        time=iter(range(10_000)).__next__, sleep=lambda _s: None))
+    return module
+
+
+class Desktop:
+    """A desktop where SetForegroundWindow works only for the listed ways."""
+
+    def __init__(self, base, monkeypatch, accepts):
+        self.accepts, self.alt, self.restored, self.foreground = accepts, False, False, 1
+        self.keys = []
+        monkeypatch.setattr(base, "win32con", SimpleNamespace(
+            VK_MENU=18, KEYEVENTF_KEYUP=2, SW_MINIMIZE=6, SW_RESTORE=9))
+        monkeypatch.setattr(base, "win32process", SimpleNamespace(
+            GetWindowThreadProcessId=lambda hwnd: (0, hwnd * 10)))
+        monkeypatch.setattr(base, "win32gui", SimpleNamespace(
+            GetForegroundWindow=lambda: self.foreground,
+            GetWindowText=lambda _h: "taskbar",
+            ShowWindow=self.show))
+        monkeypatch.setattr(base, "ctypes", SimpleNamespace(
+            windll=SimpleNamespace(user32=SimpleNamespace(keybd_event=self.key))))
+        self.window = SimpleNamespace(_hWnd=7, title="packer", activate=self.activate)
+
+    def key(self, _vk, _scan, flags, _extra):
+        self.alt = flags == 0
+        self.keys.append(self.alt)
+
+    def show(self, _hwnd, command):
+        self.restored = command == 9
+
+    def activate(self):
+        way = "alt" if self.alt else "restored" if self.restored else "plain"
+        if way not in self.accepts:
+            raise OSError("Error code from Windows: 0")
+        self.foreground = 7
+
+
+@pytest.mark.parametrize("way, keys", [
+    ("plain", []), ("alt", [True, False]), ("restored", [True, False])])
+def test_a_refused_focus_request_is_repeated_another_way(base, monkeypatch, way, keys):
+    desktop = Desktop(base, monkeypatch, {way})
+    base.activate_window(desktop.window)
+    assert desktop.foreground == 7 and desktop.keys == keys
+
+
+def test_no_click_happens_when_the_focus_stays_elsewhere(base, monkeypatch):
+    desktop = Desktop(base, monkeypatch, set())
+    with pytest.raises(RuntimeError, match="'packer', foreground is 'taskbar'"):
+        base.activate_window(desktop.window)
+    assert desktop.alt is False
+
+
+def test_wrappers_never_activate_a_window_directly():
+    for path in sorted((ROOT / "wrapper").glob("*.py")):
+        source = path.read_text(encoding="utf-8")
+        body = source.partition("class BaseGUI(ABC)")[2] if path.name == "base_gui.py" else source
+        assert not re.search(r"\.activate\(\)", body), path.name
+
+
+def _process_table(base, monkeypatch, images):
+    monkeypatch.setattr(base, "win32process", SimpleNamespace(
+        EnumProcesses=lambda: [0, *images]))
+    monkeypatch.setattr(base, "_process_image", images.get)
+
+
+def test_only_processes_below_the_packer_directory_are_found(base, monkeypatch, tmp_path):
+    packers = tmp_path / "packers"
+    _process_table(base, monkeypatch, {
+        11: str(packers / "alienyze" / "alienyze.exe"),
+        12: str(packers / "alienyze" / "bin" / "child.exe"),
+        13: str(packers / "alienyze_other" / "x.exe"),
+        14: str(tmp_path / "explorer.exe"),
+        15: None})
+    assert base.processes_running_from(packers / "alienyze") == [11, 12]
+
+
+def test_closing_ends_a_relaunched_packer_process(gui, base, monkeypatch, tmp_path):
+    exe = tmp_path / "packers" / "mew" / "mew.exe"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"")
+    _process_table(base, monkeypatch, {21: str(exe), 22: str(tmp_path / "other.exe")})
+    killed = []
+    monkeypatch.setattr(base.subprocess, "run", lambda cmd, **_k: killed.append(cmd))
+    wrapper = gui.Mew(str(tmp_path / "m.yaml"), str(tmp_path))
+    wrapper.packer_info = {"binary_path": "./packers/mew/mew.exe"}
+    wrapper.close_application()
+    assert killed == [["taskkill", "/F", "/T", "/PID", "21"]]
+
+
+def test_every_job_ends_with_its_packer_closed(gui, base, monkeypatch, tmp_path):
+    (tmp_path / "manifest.yaml").write_text(
+        'definitions:\n- {packer_name: "mew", version: "1"}\n')
+    source = tmp_path / "src" / "a.exe"
+    source.parent.mkdir()
+    source.write_bytes(b"MZ")
+    closed = []
+
+    def fails_early(self, **_kwargs):
+        base._ACTIVE_WRAPPERS.add(self)
+        return False
+
+    def close(self):
+        base._ACTIVE_WRAPPERS.discard(self)
+        closed.append(self)
+
+    monkeypatch.setattr(gui.Mew, "run", fails_early)
+    monkeypatch.setattr(gui.Mew, "close_application", close)
+    runner = gui.GUIWrapperRunner(
+        source_dir=str(source.parent), main_dir=str(tmp_path),
+        yaml_path=str(tmp_path / "manifest.yaml"),
+        sha_gate=gui.ShaGate(tmp_path / "packed_sources", pipeline="gui"))
+    assert runner.run_single("mew", source) is False
+    assert len(closed) == 1 and not base._ACTIVE_WRAPPERS

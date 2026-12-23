@@ -5,6 +5,8 @@ This abstract class provides common functionality for automating
 GUI-based packer applications on Windows.
 """
 
+import ctypes
+import os
 import yaml
 import time
 import hashlib
@@ -99,6 +101,87 @@ def close_all_windows():
             wrapper.close_application()
         except Exception as e:
             print(f"[WARNING] Failed to close {wrapper.__class__.__name__}: {e}")
+
+
+def _foreground_pid():
+    hwnd = win32gui.GetForegroundWindow()
+    return win32process.GetWindowThreadProcessId(hwnd)[1] if hwnd else 0
+
+
+def _activate_holding_alt(window):
+    user32 = ctypes.windll.user32
+    user32.keybd_event(win32con.VK_MENU, 0, 0, 0)
+    try:
+        window.activate()
+    finally:
+        user32.keybd_event(win32con.VK_MENU, 0, win32con.KEYEVENTF_KEYUP, 0)
+
+
+def _activate_after_restore(window):
+    win32gui.ShowWindow(window._hWnd, win32con.SW_MINIMIZE)
+    time.sleep(0.2)
+    win32gui.ShowWindow(window._hWnd, win32con.SW_RESTORE)
+    time.sleep(0.2)
+    window.activate()
+
+
+def activate_window(window):
+    """Bring a window to the foreground, or raise RuntimeError.
+
+    Windows refuses SetForegroundWindow (error code 0) while another window,
+    such as the taskbar, holds the foreground lock. A held ALT key lifts the
+    lock; minimizing and restoring the window is the fallback.
+    """
+    target_pid = win32process.GetWindowThreadProcessId(window._hWnd)[1]
+    error = None
+    for activate in (
+        lambda w: w.activate(),
+        _activate_holding_alt,
+        _activate_after_restore,
+    ):
+        try:
+            activate(window)
+        except Exception as e:
+            error = e
+        for _ in range(5):
+            if _foreground_pid() == target_pid:
+                return
+            time.sleep(0.1)
+    holder = win32gui.GetWindowText(win32gui.GetForegroundWindow())
+    raise RuntimeError(
+        f"Could not focus window '{window.title}', "
+        f"foreground is '{holder}' ({error})"
+    )
+
+
+def _process_image(pid):
+    kernel32 = ctypes.windll.kernel32
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    handle = kernel32.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return None
+    handle = ctypes.c_void_p(handle)
+    try:
+        size = ctypes.c_ulong(32768)
+        buffer = ctypes.create_unicode_buffer(size.value)
+        if kernel32.QueryFullProcessImageNameW(
+            handle, 0, buffer, ctypes.byref(size)
+        ):
+            return buffer.value
+        return None
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def processes_running_from(directory):
+    """PIDs whose executable lies in `directory` or below it."""
+    root = os.path.normcase(os.path.realpath(directory)) + os.sep
+    found = []
+    for pid in win32process.EnumProcesses():
+        image = _process_image(pid) if pid else None
+        if image and os.path.normcase(os.path.realpath(image)).startswith(root):
+            found.append(pid)
+    return found
 
 
 class BaseGUI(ABC):
@@ -465,6 +548,63 @@ class BaseGUI(ABC):
         print(f"[ERROR] Window matching {search_type} not found within timeout")
         return False
 
+    def find_process_window(self, class_name, timeout=SHORT_TIMEOUT):
+        """Return the visible window of the launched process with this class."""
+        deadline = time.time() + timeout
+        while True:
+            found = []
+
+            def collect(hwnd, _):
+                if (
+                    win32gui.IsWindowVisible(hwnd)
+                    and win32gui.GetClassName(hwnd) == class_name
+                    and win32process.GetWindowThreadProcessId(hwnd)[1]
+                    == self.process.pid
+                ):
+                    found.append(hwnd)
+                return True
+
+            win32gui.EnumWindows(collect, None)
+            if found:
+                return gw.Win32Window(found[0])
+            if time.time() >= deadline:
+                return None
+            time.sleep(0.2)
+
+    def find_control(self, control_id):
+        """Return the visible child control of the window with this ID."""
+        found = []
+
+        def collect(hwnd, _):
+            if (
+                win32gui.GetDlgCtrlID(hwnd) == control_id
+                and win32gui.IsWindowVisible(hwnd)
+            ):
+                found.append(hwnd)
+            return True
+
+        win32gui.EnumChildWindows(self.window._hWnd, collect, None)
+        return found[0] if found else None
+
+    def click_control(self, control_id, description=""):
+        """Click the centre of a child control; layout and DPI do not matter."""
+        import pyautogui
+
+        try:
+            activate_window(self.window)
+            control = self.find_control(control_id)
+            if not control:
+                print(f"[ERROR] Control {control_id} not found: {description}")
+                return False
+            left, top, right, bottom = win32gui.GetWindowRect(control)
+            print(f"\n[ACTION] Clicking control {control_id}: {description}")
+            pyautogui.click((left + right) // 2, (top + bottom) // 2)
+            time.sleep(0.1)
+            return True
+        except Exception as e:
+            print(f"[ERROR] Click on control {control_id} failed: {e}")
+            return False
+
     def close_application(self, SHORT_TIMEOUT=SHORT_TIMEOUT):
         """
         Close the packer application.
@@ -494,9 +634,27 @@ class BaseGUI(ABC):
             except Exception as e2:
                 print(f"[ERROR] Could not kill application: {e2}")
 
+        self.kill_leftover_processes()
         self.process = None
         self.window = None
         self.window_pid = None
+
+    def kill_leftover_processes(self):
+        """Kill packer processes the launched one left behind.
+
+        Some packers relaunch themselves, so ending the started PID leaves
+        their real window open.
+        """
+        if not self.packer_info:
+            return
+        try:
+            for pid in processes_running_from(self.get_exe_path().parent):
+                print(f"[INFO] Ending leftover packer process {pid}")
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True
+                )
+        except Exception as e:
+            print(f"[WARNING] Could not end leftover packer processes: {e}")
 
     # ========== ERROR / CRASH DIALOG HANDLING ==========
 
@@ -669,7 +827,7 @@ class BaseGUI(ABC):
         try:
             import pyautogui
 
-            self.window.activate()
+            activate_window(self.window)
             time.sleep(0.2)
 
             client_info = self._get_client_area_info(self.window.title)
@@ -765,7 +923,7 @@ class BaseGUI(ABC):
                 return False
 
             print(f"\n[INFO] Activating file picker window: '{picker_window.title}'")
-            picker_window.activate()
+            activate_window(picker_window)
             time.sleep(0.3)
 
             # Enter the FULL absolute path directly into the File name field.
