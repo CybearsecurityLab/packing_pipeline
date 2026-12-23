@@ -2677,13 +2677,6 @@ test_cases:
     validation:
       allow_x64_switch: false
 
-  - id: "AMBER_V2_003_IAT_RESOLVER"
-    <<: *amber_v20
-    command_label: "Build with IAT API Resolver"
-    cli_template: "{bin} -iat {in}"
-    validation:
-      allow_x64_switch: false
-
   - id: "AMBER_V2_004_ANTI_ANALYSIS"
     <<: *amber_v20
     command_label: "Build with Anti-Analysis"

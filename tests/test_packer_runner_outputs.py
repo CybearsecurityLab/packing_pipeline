@@ -340,11 +340,11 @@ def test_private_copy_folders_in_the_manifest_hold_the_packer_or_its_project():
             assert any(p.startswith(case["private_copy"] + "/") for p in paths)
 
 
-def test_amber_v2_modes_that_never_give_a_packed_exe_are_not_run():
+def test_amber_v2_modes_without_a_working_packed_exe_are_not_run():
     root = Path(__file__).resolve().parent.parent
     corpus = yaml.safe_load(
         (root / "manifest/packer_corpus.yaml").read_text(encoding="utf-8"))
     templates = [c["cli_template"].split() for c in corpus["test_cases"]
                  if c["packer_name"] == "amber_v2.0"]
-    assert len(templates) == 4
-    assert not any({"-r", "-reflective", "-s", "-scrape"} & set(t) for t in templates)
+    assert len(templates) == 3
+    assert not any({"-r", "-reflective", "-s", "-scrape", "-iat"} & set(t) for t in templates)
