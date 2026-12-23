@@ -7,8 +7,8 @@ sample_start / stop-marker flags, and at EOF the raw SHA-256 and the final summa
 event). The raw stream is never stored, so the trace cap applies to the compressed
 size, and the hash matches what an uncompressed trace.jsonl would have had.
 
-events_sha256 leaves out the summary line. Runs that end by going idle are stopped by a
-host clock, so the summary's whole-machine counters differ between identical runs.
+events_sha256 ends at the stop marker. What follows (notes on unrelated processes and the
+summary's whole-machine counters) depends on how fast the host then stops the guest.
 
     trace_tap.py FIFO OUTPUT.zst STATUS.json
 """
@@ -62,6 +62,7 @@ class Tap:
         self.stopped = False
         self.digest = hashlib.sha256()
         self.events = hashlib.sha256()
+        self.events_ended = False
         self.last_line = b""
         self.carry = b""
         self.tail = bytearray()
@@ -73,7 +74,7 @@ class Tap:
         self.digest.update(data)
         held = self.last_line + data
         start = held.rfind(b"\n", 0, max(len(held) - 1, 0)) + 1
-        self.events.update(held[:start])
+        self.hash_events(held[:start])
         self.last_line = held[start:]
         window = self.carry + data
         end = self.raw + len(data)
@@ -92,6 +93,15 @@ class Tap:
         if len(self.tail) > 2 * TAIL:
             del self.tail[:-TAIL]
 
+    def hash_events(self, lines: bytes) -> None:
+        if self.events_ended:
+            return
+        stop = lines.find(STOP)
+        if stop >= 0:
+            self.events_ended = True
+            lines = lines[:lines.index(b"\n", stop) + 1]
+        self.events.update(lines)
+
     def publish(self, final: bool = False) -> None:
         now = time.monotonic()
         if not final and now - self.published < STATUS_EVERY:
@@ -104,7 +114,7 @@ class Tap:
         if final:
             state["sha256"] = self.digest.hexdigest()
             if b'"event":"summary"' not in self.last_line:
-                self.events.update(self.last_line)
+                self.hash_events(self.last_line + b"\n" * (not self.last_line.endswith(b"\n")))
                 self.last_line = b""
             state["events_sha256"] = self.events.hexdigest()
             state["summary"] = last_summary(bytes(self.tail[-TAIL:]))

@@ -64,6 +64,14 @@ class TraceTapTests(unittest.TestCase):
             self.assertEqual(run_trace._tap_activity(status, 0)[:2], (1, 1))
             self.assertEqual(run_trace._tap_activity(status, len(data))[:2], (0, 0))
 
+    def test_events_hash_ignores_what_follows_the_stop_marker(self):
+        data = lines()
+        cut = data.rindex(b'{"event":"summary"')
+        late = data[:cut] + b'{"event":"descendant_debug","pid":9}\n' + data[cut:]
+        for piece in (7, 1 << 20):
+            self.assertEqual(self.run_tap(late, piece)[1]["events_sha256"],
+                             self.run_tap(data, piece)[1]["events_sha256"])
+
     def test_stop_marker_is_published_while_the_writer_stays_silent(self):
         d = Path(tempfile.mkdtemp())
         fifo, output, status = run_trace.tap_paths(d / "trace.jsonl")
