@@ -699,6 +699,13 @@ def cmd_report(args: argparse.Namespace) -> int:
     print(f"[*] Hashing benign inputs under {benign_dir} ...")
     benign = hash_benign_inputs(benign_dir)
     print(f"    {len(benign)} distinct benign SHA(s)")
+    if not benign:
+        print(
+            f"[!] No benign inputs hashed under {benign_dir}; pass-throughs cannot "
+            "be detected. Pass --benign-dir.",
+            file=sys.stderr,
+        )
+        return 2
     _log.info("benign  files=%d  distinct_shas=%d", sum(len(v) for v in benign.values()), len(benign))
 
     flags, counts = build_flags(records, benign)
@@ -891,6 +898,14 @@ def cmd_delete_passthroughs(args: argparse.Namespace) -> int:
             missing += 1
             continue
         try:
+            if get_sha256(target) != row.get("sha256"):
+                failed += 1
+                kept.append(row)
+                print(
+                    f"[!] SHA differs from the manifest; refusing to delete {target}",
+                    file=sys.stderr,
+                )
+                continue
             target.unlink()
             deleted += 1
             _log.info(
@@ -966,23 +981,30 @@ def cmd_quarantine(args: argparse.Namespace) -> int:
     # Validate that the inventory on disk matches what the report was built
     # from -- prevents operating on stale data.
     expected_inventory_sha = _read_inventory_sha_from_report(paths["report_path"])
-    if expected_inventory_sha is not None:
-        actual_inventory_sha = _file_sha256(inventory_path)
-        if expected_inventory_sha != actual_inventory_sha:
-            print(
-                f"[!] Inventory has changed since the report was generated.",
-                file=sys.stderr,
-            )
-            print(
-                f"    report expects inventory_sha256={expected_inventory_sha}",
-                file=sys.stderr,
-            )
-            print(
-                f"    on-disk inventory_sha256 ={actual_inventory_sha}",
-                file=sys.stderr,
-            )
-            print("    Re-run: inventory -> report -> quarantine", file=sys.stderr)
-            return 2
+    if expected_inventory_sha is None:
+        print(
+            f"[!] No inventory hash in {paths['report_path']}; cannot tell whether "
+            "the flags are current.",
+            file=sys.stderr,
+        )
+        print("    Re-run: inventory -> report -> quarantine", file=sys.stderr)
+        return 2
+    actual_inventory_sha = _file_sha256(inventory_path)
+    if expected_inventory_sha != actual_inventory_sha:
+        print(
+            f"[!] Inventory has changed since the report was generated.",
+            file=sys.stderr,
+        )
+        print(
+            f"    report expects inventory_sha256={expected_inventory_sha}",
+            file=sys.stderr,
+        )
+        print(
+            f"    on-disk inventory_sha256 ={actual_inventory_sha}",
+            file=sys.stderr,
+        )
+        print("    Re-run: inventory -> report -> quarantine", file=sys.stderr)
+        return 2
 
     # Per-packer totals from the full inventory.
     total_per_dir: dict[str, int] = {}

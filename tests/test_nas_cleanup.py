@@ -186,3 +186,49 @@ def test_inventory_pruning_excluded_dirs(tmp_path: Path) -> None:
     paths = list(iter_packed_executables(packed))
     rels = {p.relative_to(packed).as_posix() for p in paths}
     assert rels == {"packer_a_1.0/kept.exe"}
+
+# ---------------------------------------------------------------------------
+# quarantine / delete safety
+# ---------------------------------------------------------------------------
+
+def _flagged_corpus(tmp_path: Path):
+    from utils import nas_cleanup
+
+    packed = tmp_path / "packed"
+    benign = tmp_path / "benign"
+    benign.mkdir()
+    (benign / "x.exe").write_bytes(b"alpha")
+    _make_tree(packed)
+    (packed / "packer_a_1.0/w.exe").write_bytes(b"delta")
+    run = lambda *cmd: nas_cleanup.main(  # noqa: E731
+        ["--packed-root", str(packed), "--benign-dir", str(benign), *cmd])
+    assert run("inventory") == 0
+    return packed, benign, run
+
+
+def test_delete_refuses_a_file_that_replaced_the_quarantined_one(tmp_path: Path) -> None:
+    packed, _, run = _flagged_corpus(tmp_path)
+    assert run("report") == 0
+    assert run("quarantine") == 0
+    held = packed / "_quarantine" / "packer_a_1.0/x.exe"
+    assert held.read_bytes() == b"alpha"
+    held.write_bytes(b"different sample")
+    run("delete-passthroughs")
+    assert held.exists()
+    held.write_bytes(b"alpha")
+    run("delete-passthroughs")
+    assert not held.exists()
+
+
+def test_quarantine_refuses_without_a_report(tmp_path: Path) -> None:
+    packed, _, run = _flagged_corpus(tmp_path)
+    assert run("report") == 0
+    (packed / "_audit" / "nas_cleanup_report.md").unlink()
+    assert run("quarantine") == 2
+    assert (packed / "packer_a_1.0/x.exe").exists()
+
+
+def test_report_fails_when_no_benign_inputs_are_found(tmp_path: Path) -> None:
+    _, benign, run = _flagged_corpus(tmp_path)
+    (benign / "x.exe").unlink()
+    assert run("report") == 2
