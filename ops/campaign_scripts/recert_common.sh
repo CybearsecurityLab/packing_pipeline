@@ -34,14 +34,23 @@ set -e
 nbd=$1 image=$2 source=$3 name=$4
 mnt=$(mktemp -d)
 cleanup() { mountpoint -q "$mnt" && umount "$mnt"; qemu-nbd --disconnect "$nbd" >/dev/null; rmdir "$mnt"; }
+device=/sys/block/${nbd#/dev/}
+for _ in $(seq 60); do [ -e "$device/pid" ] || break; sleep 0.5; done
+udevadm settle
 qemu-nbd --connect="$nbd" "$image"
 trap cleanup EXIT
-sleep 1; partprobe "$nbd" || true; sleep 1
+for _ in $(seq 60); do
+  [ "$(cat "$device/size")" = 0 ] || partprobe "$nbd" 2>/dev/null || true
+  ls "$nbd"p* >/dev/null 2>&1 && break
+  sleep 0.5
+done
+udevadm settle
 for part in "$nbd"p*; do
   mount -t ntfs-3g "$part" "$mnt" 2>/dev/null || continue
   if [ -f "$mnt/Panda/sample.exe" ]; then cp "$source" "$mnt/Panda/$name"; sync; exit 0; fi
   umount "$mnt"
 done
+echo "no partition of $image holds Panda/sample.exe" >&2; lsblk "$nbd" >&2
 exit 1
 ROOT
   sudo chown "$(id -un):" "$OUT/staged.qcow2"
