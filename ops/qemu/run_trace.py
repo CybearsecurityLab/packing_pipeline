@@ -1176,6 +1176,7 @@ def main() -> int:
         "qemu_return_code": return_code,
         "trace_sha256": (tap_final.get("sha256") if args.trace_tap
                          else sha256(args.trace) if args.trace.exists() else None),
+        **({"events_sha256": tap_final.get("events_sha256")} if args.trace_tap else {}),
         **({"trace_storage": {"format": "zstd", "path": str(tap_output),
                               "raw_bytes": tap_final.get("raw_bytes"),
                               "complete": bool(tap_final.get("complete")),

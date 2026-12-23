@@ -76,7 +76,7 @@ Check it in this order, with benign inputs first:
 
 1. **Certification fixture** (benign, known answer): its trace must match the stamp's expectations.
 2. **Known answer**: re-run benign packed samples that already have a certified Type. Type, layers and frames must match.
-3. **Repeat agreement**: run each sample twice (`MALWARE_REPS=2`). `trace_sha256` in `rep_diag` must be equal, because the backend is deterministic.
+3. **Repeat agreement**: run each sample twice (`MALWARE_REPS=2`). `events_sha256` in `rep_diag` must be equal. Do not use `trace_sha256` for this: it includes the summary line, whose whole-machine counters depend on the host clock when a run ends by going idle.
 4. **Old against new**: `python3 ops/isolation/compare_verdicts.py OLD_DIR NEW_DIR` lists every difference.
 
 ## What remains

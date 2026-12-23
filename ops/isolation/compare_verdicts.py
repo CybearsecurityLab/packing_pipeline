@@ -20,7 +20,8 @@ def summary(verdict: dict) -> dict:
 
 
 def hashes(verdict: dict) -> set:
-    return {(diag or {}).get("trace_sha256") for diag in verdict.get("rep_diag") or []} - {None}
+    return {(diag or {}).get("events_sha256") or (diag or {}).get("trace_sha256")
+            for diag in verdict.get("rep_diag") or []} - {None}
 
 
 def main() -> int:

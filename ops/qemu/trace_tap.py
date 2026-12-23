@@ -7,6 +7,9 @@ sample_start / stop-marker flags, and at EOF the raw SHA-256 and the final summa
 event). The raw stream is never stored, so the trace cap applies to the compressed
 size, and the hash matches what an uncompressed trace.jsonl would have had.
 
+events_sha256 leaves out the summary line. Runs that end by going idle are stopped by a
+host clock, so the summary's whole-machine counters differ between identical runs.
+
     trace_tap.py FIFO OUTPUT.zst STATUS.json
 """
 
@@ -57,12 +60,18 @@ class Tap:
         self.started = False
         self.stopped = False
         self.digest = hashlib.sha256()
+        self.events = hashlib.sha256()
+        self.last_line = b""
         self.carry = b""
         self.tail = bytearray()
         self.published = 0.0
 
     def feed(self, data: bytes) -> None:
         self.digest.update(data)
+        held = self.last_line + data
+        start = held.rfind(b"\n", 0, max(len(held) - 1, 0)) + 1
+        self.events.update(held[:start])
+        self.last_line = held[start:]
         window = self.carry + data
         end = self.raw + len(data)
         wrote = fresh_marker(window, WRITE, len(self.carry))
@@ -90,6 +99,10 @@ class Tap:
                  "stop_marker": self.stopped, "complete": final}
         if final:
             state["sha256"] = self.digest.hexdigest()
+            if b'"event":"summary"' not in self.last_line:
+                self.events.update(self.last_line)
+                self.last_line = b""
+            state["events_sha256"] = self.events.hexdigest()
             state["summary"] = last_summary(bytes(self.tail[-TAIL:]))
         tmp = self.status.with_suffix(".tmp")
         tmp.write_text(json.dumps(state), encoding="utf-8")

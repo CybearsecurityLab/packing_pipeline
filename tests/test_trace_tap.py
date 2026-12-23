@@ -55,6 +55,8 @@ class TraceTapTests(unittest.TestCase):
             raw, state, status = self.run_tap(data, piece)
             self.assertEqual(raw, data)
             self.assertEqual(state["sha256"], hashlib.sha256(data).hexdigest())
+            self.assertEqual(state["events_sha256"],
+                             hashlib.sha256(data[:data.rindex(b"{")]).hexdigest())
             self.assertEqual(state["raw_bytes"], len(data))
             self.assertTrue(state["complete"] and state["sample_start"] and state["stop_marker"])
             self.assertEqual(state["summary"]["exec_events"], 50_000)
