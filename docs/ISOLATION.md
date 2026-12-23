@@ -64,7 +64,22 @@ sudo ops/isolation/firewall.sh --admin ADMIN_NET --dns RESOLVER          # 3-min
 sudo ops/isolation/firewall.sh --admin ADMIN_NET --dns RESOLVER --keep   # while samples run
 ```
 
+No time server is needed. Guest time comes from the instruction count, and the VM reads its clock from Proxmox at boot. Reboot it before installs if the clock has drifted, because TLS checks dates.
+
 Add `--nas IP` while mirroring and `--web` while installing, and drop both before running samples. Incoming traffic is SSH from the admin network only. Sandbox users are rejected first, even though they have no network to begin with. Outside the VM, block it from the management network, the NAS during runs, and other VMs.
+
+## Moving the VM to another network
+
+`network.sh` writes one netplan file for the next boot and removes all others, including old static routes. The rules in `firewall.sh` name no interface and do not depend on the MTU.
+
+```bash
+sudo ops/isolation/network.sh --address ADDRESS/24 --gateway GATEWAY --dns RESOLVER --mtu 1496
+sudo ops/isolation/firewall.sh --admin ADMIN_NET --dns RESOLVER          # trial; test a second SSH login
+sudo ops/isolation/firewall.sh --admin ADMIN_NET --dns RESOLVER --keep
+sudo poweroff                                                            # then move the network card
+```
+
+If the VM does not come up, log in on the Proxmox console and run `network.sh --undo` or `firewall.sh --remove`. Installs and updates need `--web` and the same opening in the router.
 
 ## Accuracy after sandboxing
 
@@ -76,7 +91,7 @@ Check it in this order, with benign inputs first:
 
 1. **Certification fixture** (benign, known answer): its trace must match the stamp's expectations.
 2. **Known answer**: re-run benign packed samples that already have a certified Type. Type, layers and frames must match.
-3. **Repeat agreement**: run each sample twice (`MALWARE_REPS=2`). `events_sha256` in `rep_diag` must be equal. Do not use `trace_sha256` for this: it includes the summary line, whose whole-machine counters depend on the host clock when a run ends by going idle.
+3. **Repeat agreement**: run each sample twice (`MALWARE_REPS=2`). `events_sha256` in `rep_diag` must be equal. It ends at the stop marker. Do not use `trace_sha256` for this: it also covers what the guest did until the host stopped it.
 4. **Old against new**: `python3 ops/isolation/compare_verdicts.py OLD_DIR NEW_DIR` lists every difference.
 
 ## What remains

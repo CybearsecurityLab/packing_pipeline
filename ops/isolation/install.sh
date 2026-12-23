@@ -10,7 +10,7 @@ Usage: sudo ops/isolation/install.sh --operator USER [options]
   --scratch DIR        run directories (default /data/malware_scratch), mounted noexec
   --readable DIR       root holding QEMU, plugin, disks, snapshots (repeatable, default /data)
   --core FILE          paper_core binary (default classifier_rs/target/release/paper_core)
-  --guest-memory-gb N  hard limit per QEMU (default 7)
+  --guest-memory-gb N  hard limit per QEMU (default 9)
   --tool-memory-gb N   hard limit per classifier or extractor (default 6)
   --python DIR         uv-managed Python 3.13 to copy (default: found through the operator's uv)
   --prefix DIR         install directory (default /usr/local/lib/corpus-sandbox)
@@ -22,7 +22,7 @@ USAGE
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 prefix=/usr/local/lib/corpus-sandbox
-python="" operator="" scratch=/data/malware_scratch core="" guest_gb=7 tool_gb=6 remove=0
+python="" operator="" scratch=/data/malware_scratch core="" guest_gb=9 tool_gb=6 remove=0
 readable=()
 while [ $# -gt 0 ]; do
     case "$1" in
