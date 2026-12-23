@@ -145,12 +145,13 @@ sys.exit(bool(peers) and not any(peer in net for peer in peers))
 PY
 if [ "$check" = 1 ]; then
     if "$here/firewall.sh" --admin "$ADMIN_NET" --print | cmp -s - /etc/corpus-firewall.nft \
-            && systemctl -q is-active corpus-firewall.service; then ok "firewall"; else need "firewall" || true; fi
+            && systemctl -q is-active corpus-firewall.service && /usr/local/sbin/corpus-sandbox firewall; then ok "firewall"; else need "firewall" || true; fi
 else
     step "firewall" "$here/firewall.sh" --admin "$ADMIN_NET" --keep
 fi
 
 if [ "$check" = 0 ]; then
+    /usr/local/sbin/corpus-sandbox firewall || stop "the loaded firewall lets something through"
     result=$(as_operator python3 "$here/selftest.py" --qemu $runtime/qemu-system-x86_64 \
         --plugin /data/determinism/paper_trace.final1.so | tail -1) || stop "self-test: $result"
     ok "self-test: $result"

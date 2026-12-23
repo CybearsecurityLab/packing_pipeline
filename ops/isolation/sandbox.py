@@ -81,6 +81,16 @@ def stop_all() -> None:
     _call("stop-all")
 
 
+def firewall_problem() -> str | None:
+    """None while the VM firewall is loaded and closed; any doubt counts as a problem."""
+    try:
+        result = subprocess.run(["sudo", "-n", HELPER, "firewall"], capture_output=True, text=True,
+                                stdin=subprocess.DEVNULL, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return f"the firewall cannot be checked: {error}"
+    return None if result.returncode == 0 else (result.stderr.strip()[:500] or "firewall check failed")
+
+
 def wipe(box: Path) -> None:
     """Delete what the sandbox wrote, with the sandbox's own rights."""
     if box.is_dir() and not box.is_symlink():

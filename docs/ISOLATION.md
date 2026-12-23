@@ -79,6 +79,17 @@ The VM has one card on the trunk and tags its own traffic: VLAN 30, 802.1ad, MTU
 
 **Why no time server:** guest time comes from the instruction count, and the VM reads its clock from Proxmox at boot. Reboot before installs if the clock has drifted, because TLS checks dates.
 
+**Two barriers.** The router blocks this network as well: its rules for the NAS and for DNS from 10.0.3.0/24 are switched off, so only answers to SSH from the dev station pass. If the firewall inside the VM is missing, nothing is open to the outside.
+
+**Watched during a campaign.** Every 5 seconds the runner asks the root-owned sandbox helper whether the loaded rules still let nothing out but SSH answers (`corpus-sandbox firewall`). It looks at the rules in the kernel, not at the service. If the table is gone, a rule was added, or the check itself fails:
+
+1. All guests are stopped.
+2. Samples in flight get no verdict.
+3. The campaign waits, and `status` says so. Repair with `sudo ops/isolation/setup.sh`.
+4. Once the rules are right again, it continues by itself and runs those samples from the start.
+
+A campaign does not start without these rules either, also not while DNS, web or NAS access is open for an install.
+
 Every rejected outgoing packet is counted and logged with the user that sent it. On an idle or working VM both counters stay at 0, so any other value deserves a look:
 
 ```bash
@@ -88,7 +99,7 @@ sudo journalctl -k | grep 'corpus-.*OUT='       # corpus-sandbox-out: from a san
 
 ### Installs and updates
 
-Stop the campaign first, and open the same ports in the router for that time.
+Stop the campaign first. The router must allow the same for that time: DNS (rule 33) and the web ports. Switch both off again afterwards.
 
 ```bash
 sudo ops/isolation/firewall.sh --admin ADMIN_NET --dns RESOLVER --web --keep
@@ -136,6 +147,7 @@ $C start full        # everything, in a fixed random order
 $C status full       # progress, outcomes, samples per hour, expected end, memory, disk
 $C stop              # clean stop; "start" continues where it was, also after a reboot
 $C report full       # every sample with its outcome and reason; disagreements with the packer table
+$C labels full       # labels_full.csv: one row per sample, typed or not, with the reason
 RERUN=1 $C start full   # once at the end: failed samples again
 ```
 

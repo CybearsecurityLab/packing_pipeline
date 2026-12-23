@@ -5,6 +5,7 @@ corpus-sandbox run guest|tool --write DIR [--write DIR] [--read PATH] [--exec PA
 corpus-sandbox stop DIR [--kind guest|tool]
 corpus-sandbox stop-all
 corpus-sandbox status
+corpus-sandbox firewall        exit 0 only if the loaded rules let nothing out but SSH answers
 
 Every --write directory lives in one run directory; `stop RUN_DIR` kills every
 sandbox of that run, including all of its processes.
@@ -31,6 +32,15 @@ PREFIX = "corpus-sbx-"
 SAFE_PATH = re.compile(r"/[A-Za-z0-9_./+=@,-]*")
 SAFE_ENV = re.compile(r"DET_DEBUG_LOG=/[A-Za-z0-9_./+=@,-]*")
 FORBIDDEN = ("/home", "/root", "/etc", "/proc", "/sys", "/dev", "/run", "/boot", "/var/lib")
+
+NET = r"[0-9./]+"
+CHAINS = {
+    "input": (r'iif(name)? "lo"', r"ct state established,related", rf"icmp type echo-request ip saddr {NET}",
+              r"icmpv6 type \{[a-z, -]+\}", rf"ip saddr {NET} tcp dport 22"),
+    "forward": (),
+    "output": (r'oif(name)? "lo"', r"ct state established,related", r"icmpv6 type \{[a-z, -]+\}",
+               r"udp sport 68 udp dport 67", rf"ip daddr {NET} tcp sport 22"),
+}
 
 HARDENING = (
     "DynamicUser=yes",
@@ -201,6 +211,41 @@ def stop(pattern: str) -> int:
     return 0
 
 
+def firewall_problems(listing: str) -> list:
+    """What in `nft -s list table inet corpus` would let more through than a campaign allows."""
+    found, chains, name = [], {}, None
+    for line in (part.strip() for part in listing.splitlines()):
+        if line.startswith("chain "):
+            name = line.split()[1]
+            chains[name] = []
+        elif name and line and line != "}":
+            chains[name].append(line)
+    for name in chains.keys() - CHAINS.keys():
+        found.append(f"unknown chain {name}")
+    for name, allowed in CHAINS.items():
+        lines = chains.get(name, [])
+        hook = f"type filter hook {name} priority filter; policy drop;"
+        if hook not in lines:
+            found.append(f"chain {name} is missing or does not drop by default")
+        for line in lines:
+            if re.search(r"\b(accept|jump|goto|queue|dnat|snat|masquerade)\b", line) and not (
+                    any(re.fullmatch(rule + " accept", line) for rule in allowed)):
+                found.append(f"{name}: {line}")
+    output = [line for line in chains.get("output", []) if "policy" not in line]
+    if not output or not re.fullmatch(r"meta skuid 61184-65519 counter .*reject", output[0]):
+        found.append("sandbox users are not rejected first")
+    return found
+
+
+def firewall() -> int:
+    listing = subprocess.run(["/usr/sbin/nft", "-s", "list", "table", "inet", "corpus"],
+                             capture_output=True, text=True, timeout=15)
+    found = firewall_problems(listing.stdout) if listing.returncode == 0 else ["the firewall is not loaded"]
+    if found:
+        print("; ".join(found), file=sys.stderr)
+    return 1 if found else 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="corpus-sandbox")
     commands = parser.add_subparsers(dest="action", required=True)
@@ -218,6 +263,7 @@ def main() -> int:
     stopper.add_argument("--kind", choices=("guest", "tool"))
     commands.add_parser("stop-all")
     commands.add_parser("status")
+    commands.add_parser("firewall")
     args = parser.parse_args()
     if os.geteuid() != 0:
         fail("must run as root (through the installed sudoers rule)")
@@ -234,6 +280,8 @@ def main() -> int:
         return stop(f"{PREFIX}{run_key(path)}-{args.kind or ''}*")
     if args.action == "stop-all":
         return stop(f"{PREFIX}*")
+    if args.action == "firewall":
+        return firewall()
     print(json.dumps(config, indent=2, sort_keys=True))
     return 0
 

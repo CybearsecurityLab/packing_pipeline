@@ -15,7 +15,7 @@ RESULT_FIELDS = ("packer_type", "type_source", "reps", "rep_status", "rep_diag",
                  "rep_disagreement", "guest_image")
 BUDGET_ENDS = {"instruction_budget", "guest_instruction_budget"}
 FAILURES = ("failed:", "error:", "extract_failed", "trace_oversize", "sample_would_not_launch",
-            "not_process_launchable:")
+            "sample_ended_before_start",            "not_process_launchable:")
 
 
 def load(directory: Path) -> dict[str, dict]:
