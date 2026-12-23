@@ -21,12 +21,12 @@ from typing import NamedTuple
 
 try:
     from .binary_info import get_sha256
-    from .payload_evidence import MIN_FOREIGN, FingerprintIndex, SizeLimits
+    from .payload_evidence import FingerprintIndex, SizeLimits, loaded_size
     from .payloads import PayloadIndex
     from .sha_gate import iter_samples
 except ImportError:
     from binary_info import get_sha256
-    from payload_evidence import MIN_FOREIGN, FingerprintIndex, SizeLimits
+    from payload_evidence import FingerprintIndex, SizeLimits, loaded_size
     from payloads import PayloadIndex
     from sha_gate import iter_samples
 
@@ -52,12 +52,13 @@ def _payloads(benign_dir):
     return {get_sha256(p): p for p in files}
 
 
-def size_status(limit, payload_size, size):
+def size_status(limit, payload_size, size, image_size=0):
     """``near_limit`` means more than half of the allowed growth is used."""
-    if not limit.allows(payload_size, size):
+    if not limit.allows(payload_size, size, image_size):
         return TOO_BIG
-    allowed = payload_size * (limit.ratio - 1) + limit.extra_mb * 1048576
-    return NEAR_LIMIT if size - payload_size > allowed / 2 else OK
+    base = limit.base(payload_size, image_size)
+    allowed = limit.maximum(payload_size, image_size) - base
+    return NEAR_LIMIT if size - base > allowed / 2 else OK
 
 
 def examine(packed_root, benign_dir, limits=None, content=False, cache_dir=None):
@@ -65,6 +66,7 @@ def examine(packed_root, benign_dir, limits=None, content=False, cache_dir=None)
     packed_root = Path(packed_root)
     limits = limits or SizeLimits.from_manifest()
     payloads = _payloads(benign_dir)
+    image_sizes = {sha: loaded_size(p) for sha, p in payloads.items()}
     names = PayloadIndex({p.name: sha for sha, p in payloads.items()})
     index = None
     if content:
@@ -81,11 +83,11 @@ def examine(packed_root, benign_dir, limits=None, content=False, cache_dir=None)
             continue
         payload = payloads[sha]
         payload_size = payload.stat().st_size
-        status = size_status(limits.of(packer_dir), payload_size, size)
+        status = size_status(limits.of(packer_dir), payload_size, size, image_sizes[sha])
         detail = ""
         if index and status != TOO_BIG:
             evidence = index.examine(path, sha)
-            if evidence.foreign >= MIN_FOREIGN:
+            if evidence.foreign_sha:
                 status = WRONG_PAYLOAD
                 detail = (f"{evidence.foreign} parts of "
                           f"{payloads[evidence.foreign_sha].name}, {evidence.own} own")

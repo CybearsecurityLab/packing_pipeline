@@ -45,13 +45,13 @@ from typing import Iterable, NamedTuple
 try:
     from .binary_info import get_sha256, read_pe_machine
     from .fileops import remove_file, replace_file, retry_locked
-    from .payload_evidence import MIN_FOREIGN, FingerprintIndex, SizeLimits
+    from .payload_evidence import FingerprintIndex, SizeLimits
     from .payloads import STAGING_DIRS, PayloadIndex, corpus_relpath
     from .progress import tqdm
 except ImportError:
     from binary_info import get_sha256, read_pe_machine
     from fileops import remove_file, replace_file, retry_locked
-    from payload_evidence import MIN_FOREIGN, FingerprintIndex, SizeLimits
+    from payload_evidence import FingerprintIndex, SizeLimits
     from payloads import STAGING_DIRS, PayloadIndex, corpus_relpath
     from progress import tqdm
 
@@ -412,14 +412,15 @@ class ShaGate:
     def _implausible(self, job, evidence):
         """Refusal of a file that cannot have been made from its payload."""
         limit = self._size_limits.of(job["packer_dir"])
-        if not limit.allows(job["input_size"], job["output_size"]):
+        image_size = self._fingerprints.image_size(job["input_sha256"])
+        if not limit.allows(job["input_size"], job["output_size"], image_size):
             return (
                 IMPLAUSIBLE_SIZE,
                 f"{job['output_size']} bytes from a payload of {job['input_size']}; "
-                f"the limit is {limit.ratio} x payload + {limit.extra_mb} MiB",
+                f"the limit is {limit.maximum(job['input_size'], image_size):.0f}",
                 None,
             )
-        if evidence.foreign >= MIN_FOREIGN:
+        if evidence.foreign_sha:
             return (
                 WRONG_PAYLOAD,
                 f"{evidence.foreign} parts belong only to payload "

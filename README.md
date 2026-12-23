@@ -336,8 +336,8 @@ A finished file is rejected and deleted when:
 | `PACK_OUTPUT_MATCHES_OTHER_INPUT` | Same bytes as any known unpacked payload. |
 | `PACK_DUPLICATE_OUTPUT` | Same bytes as a published file, whatever its packer or test case. The first file stays. |
 | `PACK_SAME_OUTPUT_DIFFERENT_PAYLOADS` | Same bytes as a file made from a different payload. Both are invalid: the published one is logged as `flagged_for_removal`. |
-| `PACK_IMPLAUSIBLE_SIZE` | Bigger than its payload allows: by default more than 1.1 x payload + 2 MiB. A packer that legitimately adds more gets an `output_size_limit` in its definition in `manifest/packer_corpus.yaml`. |
-| `PACK_WRONG_PAYLOAD` | Holds at least 4 raw parts (overlay, icons, other resources) that occur in exactly one payload, and that payload is not its own. A fully compressed or encrypted sample has no such parts and passes; `payload_evidence` in the manifest row is then 0. |
+| `PACK_IMPLAUSIBLE_SIZE` | Bigger than its payload allows: by default more than 1.1 x payload + 2 MiB. A packer that legitimately adds more gets an `output_size_limit` in its definition in `manifest/packer_corpus.yaml`; `loaded: true` measures against the size of the payload in memory, for packers that write out its uninitialised data. |
+| `PACK_WRONG_PAYLOAD` | Holds content of a different payload: at least 4 parts of its overlay or resources, or at least 4 parts and 5 % of its program code. Only parts that occur in exactly one payload count, and code has the 5 % condition because libraries are shared: the Go stub of Amber v2.0 has a few parts in common with payloads written in Go. A fully compressed or encrypted sample has no such parts and passes; `payload_evidence` in the manifest row is then 0. |
 | `PACK_SHA_GATE_ERROR` | The gate could not decide. |
 
 `pack-all` ends with a size report per packer and writes `packed_sources/_audit/size_report.csv`. It can also check an existing corpus, read only; `--content` reads every sample and looks for parts of other payloads:
