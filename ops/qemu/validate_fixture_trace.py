@@ -353,6 +353,9 @@ def main() -> int:
                     errors.append(f"run meta carries no {key}")
                 else:
                     identity[key] = run_identity[key]
+            for key in ("profile", "machine_config_sha256"):
+                if key in run_identity:
+                    identity[key] = run_identity[key]
     summary = evidence.get("summary")
     if not isinstance(summary, dict) or summary.get("ntdll_sha256") != identity[
         "ntdll_sha256"
