@@ -840,6 +840,8 @@ def _pack(args, names, publish, sha_gate):
             staged_sha = get_sha256(safe_input_path)
         except OSError as e:
             return False, f"Failed to hash input: {e}"
+        if not dependencies and staged_sha != payload_sha:
+            return False, "Staged input is not the payload"
 
     def deliver(produced, success_message):
         result = publish(
@@ -914,6 +916,8 @@ def _pack(args, names, publish, sha_gate):
                 staged_pre_hash = hashlib.sha256(_f.read()).hexdigest()
         except OSError:
             staged_pre_hash = None
+        if staged_sha is not None and staged_pre_hash != staged_sha:
+            return False, "Staged in-place file is not the payload"
 
     # --- Robust Command Construction ---
     raw_parts = cmd_template.split()

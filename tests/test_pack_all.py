@@ -157,3 +157,14 @@ def test_real_runners_accept_the_options(monkeypatch, gui, tmp_path):
     monkeypatch.setattr(gui, "ShaGate", stop)
     monkeypatch.setattr(sys, "argv", seen["GUI"][1:])
     assert gui.main() == 2
+
+
+def test_a_size_report_ends_the_run_and_never_changes_the_exit_code(project, capsys):
+    assert project.run({"rows": [row("upx", 1)]}, {"rows": [row("mew", 1)]})[0] == 0
+    assert "No size report" in capsys.readouterr().out
+    (project.root / "benign_sources" / "x86").mkdir(parents=True)
+    (project.root / "packed_sources" / "upx_1").mkdir()
+    (project.root / "packed_sources" / "upx_1" / "x.exe").write_bytes(b"MZ")
+    assert project.run({"rows": [row("upx", 1)]}, {"rows": [row("mew", 1)]})[0] == 0
+    assert "Size report:" in capsys.readouterr().out
+    assert "payload_unknown" in (project.audit / "size_report.csv").read_text()

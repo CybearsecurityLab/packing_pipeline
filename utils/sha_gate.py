@@ -6,6 +6,9 @@ if, it passes every rule:
 - it is a valid PE file;
 - it differs from its own payload, from the file the packer was given, and
   from every known unpacked payload;
+- it is not much bigger than its payload allows (``output_size_limit`` in the
+  manifest, see ``payload_evidence``);
+- it holds no raw parts that belong to a different payload only;
 - no other file in the corpus has the same SHA-256, whatever its packer, test
   case or payload. The first accepted file wins. When the two files come from
   different payloads both are invalid: the new one is rejected and the existing
@@ -21,6 +24,7 @@ State, under ``packed_sources/_audit``
   every decision, so concurrent processes see each other's files.
 - ``manifest.jsonl`` -- append-only log with one row per decision.
 - ``benign_shas.json`` -- SHA-256 of every known unpacked payload.
+- ``payload_fingerprints/`` -- raw byte runs that identify each payload.
 """
 
 from __future__ import annotations
@@ -41,11 +45,13 @@ from typing import Iterable, NamedTuple
 try:
     from .binary_info import get_sha256, read_pe_machine
     from .fileops import remove_file, replace_file, retry_locked
+    from .payload_evidence import MIN_FOREIGN, FingerprintIndex, SizeLimits
     from .payloads import STAGING_DIRS, PayloadIndex, corpus_relpath
     from .progress import tqdm
 except ImportError:
     from binary_info import get_sha256, read_pe_machine
     from fileops import remove_file, replace_file, retry_locked
+    from payload_evidence import MIN_FOREIGN, FingerprintIndex, SizeLimits
     from payloads import STAGING_DIRS, PayloadIndex, corpus_relpath
     from progress import tqdm
 
@@ -68,6 +74,8 @@ OTHER_INPUT = "PACK_OUTPUT_MATCHES_OTHER_INPUT"
 INVALID_PE = "PACK_INVALID_PE"
 DUPLICATE = "PACK_DUPLICATE_OUTPUT"
 PAYLOAD_CONFLICT = "PACK_SAME_OUTPUT_DIFFERENT_PAYLOADS"
+IMPLAUSIBLE_SIZE = "PACK_IMPLAUSIBLE_SIZE"
+WRONG_PAYLOAD = "PACK_WRONG_PAYLOAD"
 UNGATED = "PACK_UNGATED_FILE"
 GATE_ERROR = "PACK_SHA_GATE_ERROR"
 
@@ -170,6 +178,7 @@ class ShaGate:
         log_debug: bool = False,
         hash_workers: int = 8,
         skip_rejected_since: str | None = None,
+        size_limits: SizeLimits | None = None,
     ) -> None:
         self._packed_root = Path(packed_root).resolve()
         self._benign_dir = (
@@ -205,6 +214,9 @@ class ShaGate:
         self._flagged: dict[str, str] = {}
         self._rejected: dict[tuple[str, str, str], str] = {}
 
+        self._size_limits = size_limits or SizeLimits.from_manifest()
+        self._input_sizes: dict[str, int] = {}
+        self._fingerprints = FingerprintIndex(self._audit_dir / "payload_fingerprints")
         self._payload_names = PayloadIndex(self._load_payloads())
         self._load_manifest(skip_rejected_since)
         self._reconcile_cache()
@@ -261,6 +273,17 @@ class ShaGate:
                 replace_file(tmp, self._benign_path)
         for row in (*before.values(), *current.values(), *known.values()):
             self._input_shas.add(row["sha256"])
+            self._input_sizes[row["sha256"]] = row["size"]
+        paths = dict.fromkeys(self._input_shas)
+        paths.update((row["sha256"], self._benign_dir / name) for name, row in fresh.items())
+        with ThreadPoolExecutor(max_workers=self._hash_workers) as pool:
+            loaded = pool.map(lambda item: self._fingerprints.load(*item), paths.items())
+            for sha, found in tqdm(
+                zip(paths, loaded), total=len(paths),
+                desc="payload-fingerprints", unit="file", leave=False,
+            ):
+                if found is not None:
+                    self._fingerprints.add(sha, found)
         return {name: row["sha256"] for name, row in known.items()}
 
     def _read_payloads(self) -> dict[str, dict]:
@@ -277,9 +300,15 @@ class ShaGate:
             sha = self._input_cache.get(key)
         if sha is None:
             sha = retry_locked(get_sha256, path)
+        found = None
+        if sha not in self._fingerprints:
+            found = self._fingerprints.load(sha, path)
         with self._lock:
             self._input_cache[key] = sha
             self._input_shas.add(sha)
+            self._input_sizes[sha] = st.st_size
+            if found is not None:
+                self._fingerprints.add(sha, found)
         return sha
 
     def prime_inputs(self, paths: Iterable[str | Path]) -> dict[str, str]:
@@ -324,13 +353,19 @@ class ShaGate:
             st = source.stat()
             sha = retry_locked(get_sha256, source)
             job["output_sha256"] = sha
+            if input_sha256 not in self._input_sizes:
+                raise GateError("the payload was not registered with add_input")
+            job["input_size"] = self._input_sizes[input_sha256]
+            job["output_size"] = st.st_size
+            evidence = self._fingerprints.examine(source, input_sha256)
+            job["payload_evidence"] = evidence.own
             with self._lock, file_lock(self._lock_path, _LOCK_TIMEOUT):
                 if retry_locked(read_pe_machine, source) is None:
                     return self._reject(source, job, INVALID_PE, "not a valid PE file")
                 self._read_new_cache_rows()
                 refusal = self._refusal(
                     sha, str(destination), input_sha256, staged_sha256
-                )
+                ) or self._implausible(job, evidence)
                 if refusal:
                     return self._reject(source, job, *refusal)
                 now = source.stat()
@@ -373,6 +408,25 @@ class ShaGate:
         if None in payloads.values():
             reason += " (payload of the existing file is unknown)"
         return DUPLICATE, reason, twins[0]
+
+    def _implausible(self, job, evidence):
+        """Refusal of a file that cannot have been made from its payload."""
+        limit = self._size_limits.of(job["packer_dir"])
+        if not limit.allows(job["input_size"], job["output_size"]):
+            return (
+                IMPLAUSIBLE_SIZE,
+                f"{job['output_size']} bytes from a payload of {job['input_size']}; "
+                f"the limit is {limit.ratio} x payload + {limit.extra_mb} MiB",
+                None,
+            )
+        if evidence.foreign >= MIN_FOREIGN:
+            return (
+                WRONG_PAYLOAD,
+                f"{evidence.foreign} parts belong only to payload "
+                f"{evidence.foreign_sha}, {evidence.own} to its own payload",
+                None,
+            )
+        return None
 
     def _live_twins(self, sha: str, destination: str) -> list[str]:
         """Other corpus files that really hold these bytes right now."""
@@ -593,6 +647,9 @@ class ShaGate:
             "output_sha256": job["output_sha256"],
             "output_path": output_path,
             "duplicate_of": duplicate_of,
+            "input_size": job.get("input_size"),
+            "output_size": job.get("output_size"),
+            "payload_evidence": job.get("payload_evidence"),
         }
 
     def _load_manifest(self, skip_rejected_since: str | None) -> None:

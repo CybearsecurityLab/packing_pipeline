@@ -9,6 +9,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+from utils import size_report
 from utils.sha_gate import GateError, file_lock
 
 ROOT = Path(__file__).resolve().parent
@@ -122,12 +123,27 @@ def _pack_all(args: argparse.Namespace, audit_dir: Path) -> int:
                    ensure_ascii=False, indent=1),
         encoding="utf-8")
     print(f"Summary: {summary_path}")
+    _report_sizes(audit_dir)
     if not complete:
         print("Run the same command again to continue.")
         return 130 if any(s["interrupted"] for s in stages.values()) else 2
     state_path.write_text(
         json.dumps({"started": started, "complete": True}), encoding="utf-8")
     return 1 if any(r["failed"] or r["rejected"] or r["notes"] for r in rows) else 0
+
+
+def _report_sizes(audit_dir: Path) -> None:
+    """List outputs with a suspicious size. Never changes the exit code."""
+    benign_dir = ROOT / "benign_sources" / "x86"
+    try:
+        samples = list(size_report.examine(ROOT / "packed_sources", benign_dir))
+        csv_path = audit_dir / "size_report.csv"
+        size_report.write_csv(csv_path, samples)
+        print("\nOutput size compared with the payload (1.000 = same size)")
+        size_report.print_report(samples)
+        print(f"Size report: {csv_path}")
+    except Exception as e:
+        print(f"[!] No size report: {type(e).__name__}: {e}")
 
 
 def _positive(text: str) -> int:

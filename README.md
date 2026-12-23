@@ -325,7 +325,15 @@ A finished file is rejected and deleted when:
 | `PACK_OUTPUT_MATCHES_OTHER_INPUT` | Same bytes as any known unpacked payload. |
 | `PACK_DUPLICATE_OUTPUT` | Same bytes as a published file, whatever its packer or test case. The first file stays. |
 | `PACK_SAME_OUTPUT_DIFFERENT_PAYLOADS` | Same bytes as a file made from a different payload. Both are invalid: the published one is logged as `flagged_for_removal`. |
+| `PACK_IMPLAUSIBLE_SIZE` | Bigger than its payload allows: by default more than 1.1 x payload + 2 MiB. A packer that legitimately adds more gets an `output_size_limit` in its definition in `manifest/packer_corpus.yaml`. |
+| `PACK_WRONG_PAYLOAD` | Holds at least 4 raw parts (overlay, icons, other resources) that occur in exactly one payload, and that payload is not its own. A fully compressed or encrypted sample has no such parts and passes; `payload_evidence` in the manifest row is then 0. |
 | `PACK_SHA_GATE_ERROR` | The gate could not decide. |
+
+`pack-all` ends with a size report per packer and writes `packed_sources/_audit/size_report.csv`. It can also check an existing corpus, read only; `--content` reads every sample and looks for parts of other payloads:
+
+```bash
+uv run python utils/size_report.py packed_sources benign_sources/x86 --content --csv sizes.csv
+```
 
 `PACK_UNGATED_FILE` marks a file that a packer dropped into its output folder by itself; it is moved to `_quarantine/ungated/`. Re-running a job may replace its own file.
 

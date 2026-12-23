@@ -1497,6 +1497,9 @@ class GUIWrapperRunner:
 
         input_sha = self.sha_gate.add_input(file_path)
         staged_sha = get_sha256(temp_file)
+        if staged_sha != input_sha:
+            print(f"[ERROR] Working copy is not the payload: {temp_file}")
+            return False
         samples_before = set(iter_samples(output_dir.resolve()))
 
         try:
