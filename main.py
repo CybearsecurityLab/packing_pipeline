@@ -195,7 +195,7 @@ def main(argv: list[str] | None = None) -> int:
         "pack-all",
         help="Run all CLI packers in parallel, then all GUI packers one at a time.")
     p.add_argument("--workers", type=_positive, default=4)
-    p.add_argument("--wsl-workers", type=_positive, default=2)
+    p.add_argument("--wsl-workers", type=_positive, default=1)
     p.add_argument(
         "--mem-budget-mb", type=_positive, default=6500,
         help="Estimated RAM all parallel CLI jobs may use together.")

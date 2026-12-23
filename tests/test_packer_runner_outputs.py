@@ -360,3 +360,11 @@ def test_wsl_jobs_stage_outside_a_disk_that_is_mounted_in_a_folder(tmp_path, mon
     staged = pr.staging_dir(out, for_wsl=True)
     assert staged.startswith(pr.os.path.join(pr.PROJECT_ROOT, "_temp_build"))
     assert staged != pr.staging_dir(out + "2", for_wsl=True)
+
+
+def test_large_files_get_more_time_and_upack_never_runs_twice():
+    settings = pr.get_packer_settings
+    assert pr.job_timeout(settings("upx_v3.95"), 0) == 60
+    assert pr.job_timeout(settings("upx_v3.95"), 100 * 1048576) == 560
+    assert pr.job_timeout(settings("fsg_v1.3"), 100 * 1048576) == 30
+    assert settings("upack")["max_workers"] == 1

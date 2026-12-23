@@ -216,10 +216,10 @@ Output goes to `packed_sources/<packer>_<version>/` (e.g. `packed_sources/mew_1.
 ## Phase 2c: Run everything
 
 ```powershell
-uv run python main.py pack-all --workers 4 --wsl-workers 2 --mem-budget-mb 6500
+uv run python main.py pack-all --workers 4 --wsl-workers 1 --mem-budget-mb 6500
 ```
 
-This runs every CLI packer with parallel workers, then every GUI packer one file at a time. A failing file or packer does not stop the rest. Stop it with Ctrl+C and run the same command again to continue: existing samples and jobs the gate already rejected in this run are skipped, failed jobs are retried. The summary per packer is printed and written to `packed_sources/_audit/pack_all_summary.json`. It counts `Rejected` (the packer wrote a file, the SHA gate refused it) apart from `Failed` (the packer produced nothing usable). Both make the exit code 1.
+One PEzor job at a time is the fastest setting on a VM with 12 GB RAM: two together took 551 s for 14 files that one after the other took 342 s. This runs every CLI packer with parallel workers (Upack always packs one file at a time, it does not work in parallel), then every GUI packer one file at a time. A failing file or packer does not stop the rest. Stop it with Ctrl+C and run the same command again to continue: existing samples and jobs the gate already rejected in this run are skipped, failed jobs are retried. The summary per packer is printed and written to `packed_sources/_audit/pack_all_summary.json`. It counts `Rejected` (the packer wrote a file, the SHA gate refused it) apart from `Failed` (the packer produced nothing usable). Both make the exit code 1.
 
 To pack another set of originals into another folder or disk, add `--benign-dir` and `--packed-root`. Working files stay on the disk of `--packed-root`. The disk may be mounted in a folder instead of a drive letter; WSL cannot open such a folder, so WSL packers then work in `_temp_build/` of the project and the gate copies their output over and checks its SHA-256.
 

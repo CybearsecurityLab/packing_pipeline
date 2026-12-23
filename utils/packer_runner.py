@@ -162,7 +162,16 @@ if os.name == "nt":
         return False
 
 # Packer-specific settings
+SECONDS_PER_MB = 5
+
 PACKER_SETTINGS = {
+    # The readme forbids packing several files at the same time: a second Upack
+    # leaves its file unchanged.
+    "upack": {
+        "use_dialog_killer": False,
+        "timeout": 60,
+        "max_workers": 1,
+    },
     "exe32pack": {
         "use_dialog_killer": True,
         "timeout": 30,
@@ -236,6 +245,17 @@ def vlog(msg):
 
 def get_packer_settings(packer_name):
     return PACKER_SETTINGS.get(packer_name.lower(), PACKER_SETTINGS["_default"])
+
+
+def job_timeout(settings, size):
+    """Seconds one job may take: the packer's limit plus time for large files.
+
+    A packer that never exits by itself always uses up its limit, so it gets
+    no extra time.
+    """
+    if settings.get("success_by_hash"):
+        return settings["timeout"]
+    return settings["timeout"] + size / 1048576 * SECONDS_PER_MB
 
 
 def _silent_remove(path):
@@ -1166,7 +1186,7 @@ def run_packing(
     if max_workers_cap and workers > max_workers_cap:
         print(
             f"[*] Capping workers for '{packer_name_input}': "
-            f"{workers} -> {max_workers_cap} (packer is resource-heavy)"
+            f"{workers} -> {max_workers_cap}"
         )
         workers = max_workers_cap
 
@@ -1330,7 +1350,7 @@ def run_packing(
                         packer_bin,
                         test_case["cli_template"],
                         max_size_kb,
-                        settings["timeout"],
+                        job_timeout(settings, os.path.getsize(src)),
                         output_behavior,
                         dependencies,
                         config,
