@@ -177,7 +177,7 @@ def test_inventory_pruning_excluded_dirs(tmp_path: Path) -> None:
     (packed / "packer_a_1.0").mkdir(parents=True)
     (packed / "packer_a_1.0" / "kept.exe").write_bytes(b"keep")
     (packed / "packer_a_1.0" / "temp").mkdir()
-    (packed / "packer_a_1.0" / "temp" / "working_copy.exe").write_bytes(b"skip")
+    (packed / "packer_a_1.0" / "temp" / "working_copy.exe").write_bytes(b"staging")
     (packed / "_quarantine" / "old.exe").parent.mkdir(parents=True, exist_ok=True)
     (packed / "_quarantine" / "old.exe").write_bytes(b"skip")
     (packed / "_audit" / "manifest.jsonl.exe").parent.mkdir(parents=True, exist_ok=True)
@@ -185,7 +185,7 @@ def test_inventory_pruning_excluded_dirs(tmp_path: Path) -> None:
 
     paths = list(iter_packed_executables(packed))
     rels = {p.relative_to(packed).as_posix() for p in paths}
-    assert rels == {"packer_a_1.0/kept.exe"}
+    assert rels == {"packer_a_1.0/kept.exe", "packer_a_1.0/temp/working_copy.exe"}
 
 # ---------------------------------------------------------------------------
 # quarantine / delete safety

@@ -14,9 +14,13 @@ This script is read-only for ``inventory`` and ``report``; ``quarantine``
 moves flagged files into ``packed_sources/_quarantine/`` preserving their
 relative paths and never deletes in place.
 
+``audit`` applies the SHA gate's rules to the whole corpus. It writes a CSV
+plan, and deletes the files on it only with ``--delete``.
+
 Run:
 
     uv run python utils/nas_cleanup.py inventory
+    uv run python utils/nas_cleanup.py audit
     uv run python utils/nas_cleanup.py report
     uv run python utils/nas_cleanup.py quarantine
 """
@@ -24,6 +28,7 @@ Run:
 from __future__ import annotations
 
 import argparse
+import csv
 import datetime
 import hashlib
 import json
@@ -44,9 +49,11 @@ from typing import Iterable, Iterator
 
 # Allow direct-script launch (`python utils/nas_cleanup.py`).
 try:
-    from .binary_info import get_sha256
+    from .binary_info import get_sha256, is_pe_file
+    from .payloads import PayloadIndex, corpus_relpath, is_staging_path
 except ImportError:
-    from binary_info import get_sha256
+    from binary_info import get_sha256, is_pe_file
+    from payloads import PayloadIndex, corpus_relpath, is_staging_path
 
 
 # ---------------------------------------------------------------------------
@@ -168,15 +175,11 @@ class InventoryState:
     def __len__(self) -> int:
         return len(self._data)
 
-# Directories never scanned -- mirrors ShaGate's exclusion list.
 EXCLUDED_DIRS = frozenset({
     ".qsyncclient",
-    "_temp_build",
     "_audit",
     "_quarantine",
     "_diag",
-    "temp",
-    "temp_upx",
 })
 
 
@@ -200,7 +203,7 @@ class FlagRecord:
 
 
 def iter_packed_executables(packed_root: Path) -> Iterator[Path]:
-    """Yield every .exe under packed_root, excluding build/audit dirs."""
+    """Yield every .exe under packed_root, excluding audit dirs."""
     for root, dirs, files in os.walk(packed_root, followlinks=False):
         dirs[:] = sorted(
             d for d in dirs if d.lower() not in EXCLUDED_DIRS
@@ -342,7 +345,9 @@ def create_inventory(
     return records
 
 
-def load_inventory(inventory_path: Path) -> list[InventoryRecord]:
+def load_inventory(
+    inventory_path: Path, *, include_staging: bool = False
+) -> list[InventoryRecord]:
     if not inventory_path.exists():
         return []
     records: list[InventoryRecord] = []
@@ -354,6 +359,8 @@ def load_inventory(inventory_path: Path) -> list[InventoryRecord]:
             try:
                 row = json.loads(line)
             except json.JSONDecodeError:
+                continue
+            if not include_staging and is_staging_path(row.get("path", "")):
                 continue
             records.append(InventoryRecord(
                 path=row.get("path", ""),
@@ -1139,6 +1146,241 @@ def cmd_quarantine(args: argparse.Namespace) -> int:
     return 0
 
 
+UNPACKED_PAYLOAD = "unpacked_payload"
+STAGING_FILE = "staging_file"
+NOT_PE = "invalid_pe"
+PAYLOAD_CONFLICT = "same_bytes_different_payloads"
+DUPLICATE = "same_bytes_same_payload"
+AUDIT_FIELDS = ("path", "sha256", "category", "kept_path")
+
+
+def plan_audit(
+    records: list[InventoryRecord],
+    payload_shas: dict[str, str],
+    published: set[tuple[str, str]],
+    flagged: set[str],
+    invalid_pe: set[str],
+) -> tuple[list[dict], int]:
+    """Decide which corpus files break the SHA gate's rules.
+
+    ``payload_shas`` maps payload names to SHA-256, ``published`` holds the
+    (path, sha) pairs with a manifest row, ``flagged`` the SHAs the gate saw
+    for two payloads, ``invalid_pe`` the paths that are not PE files. Returns
+    the plan rows and the number of duplicate files whose payload is unknown.
+    """
+    index = PayloadIndex(payload_shas)
+    payloads = set(payload_shas.values())
+    plan = []
+    groups: dict[str, list[InventoryRecord]] = {}
+
+    def remove(record, category, kept=""):
+        plan.append(dict(zip(
+            AUDIT_FIELDS, (record.path, record.sha256, category, kept))))
+
+    for r in records:
+        if r.sha256 in payloads:
+            remove(r, UNPACKED_PAYLOAD)
+        elif is_staging_path(r.path):
+            remove(r, STAGING_FILE)
+        elif r.path in invalid_pe:
+            remove(r, NOT_PE)
+        else:
+            groups.setdefault(r.sha256, []).append(r)
+
+    unknown = 0
+    for sha, group in groups.items():
+        if sha in flagged:
+            for r in group:
+                remove(r, PAYLOAD_CONFLICT)
+            continue
+        if len(group) == 1:
+            continue
+        owners = [index.resolve(r.path) for r in group]
+        unknown += owners.count(None)
+        if len(set(owners) - {None}) > 1:
+            for r in group:
+                remove(r, PAYLOAD_CONFLICT)
+            continue
+        kept = min(group, key=lambda r: ((r.path, sha) not in published, r.path))
+        for r in group:
+            if r is not kept:
+                remove(r, DUPLICATE, kept.path)
+    plan.sort(key=lambda row: row["path"])
+    return plan, unknown
+
+
+def _read_manifest(path: Path) -> tuple[set[tuple[str, str]], set[str]]:
+    published: set[tuple[str, str]] = set()
+    flagged: set[str] = set()
+    if not path.exists():
+        return published, flagged
+    with path.open(encoding="utf-8") as f:
+        for line in f:
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if row.get("status") == "published":
+                rel = corpus_relpath(row.get("output_path") or "", row.get("packer_dir"))
+                if rel:
+                    published.add((rel, row.get("output_sha256")))
+            elif row.get("status") == "flagged_for_removal":
+                flagged.add(row.get("output_sha256"))
+    return published, flagged
+
+
+def _read_plan(path: Path) -> list[dict]:
+    with path.open(newline="", encoding="utf-8") as f:
+        return [{k: row[k] for k in AUDIT_FIELDS} for row in csv.DictReader(f)]
+
+
+def _find_invalid_pe(records, packed_root: Path, pe_metadata: Path | None, workers: int):
+    """Paths that are not PE files, and how many files could not be checked."""
+    blank: set[str] = set()
+    parsed: set[str] = set()
+    if pe_metadata:
+        with pe_metadata.open(newline="", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                (parsed if row["pe_machine"] else blank).add(row["sample_sha256"].lower())
+
+    def check(record):
+        path = packed_root / record.path
+        if path.is_file():
+            return is_pe_file(path)
+        if record.sha256 in parsed:
+            return True
+        return False if record.sha256 in blank or record.size < 0x40 else None
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        verdicts = list(pool.map(check, records))
+    invalid = {r.path for r, ok in zip(records, verdicts) if ok is False}
+    return invalid, verdicts.count(None)
+
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    packed_root = Path(args.packed_root).resolve()
+    paths = _resolve_paths(packed_root)
+    audit_dir = paths["audit_dir"]
+    inventory_path = Path(args.inventory or paths["inventory_path"])
+    benign_path = Path(args.benign_shas or audit_dir / "benign_shas.json")
+    manifest_path = Path(args.manifest or audit_dir / "manifest.jsonl")
+    plan_path = Path(args.csv or audit_dir / "audit_plan.csv")
+
+    records = load_inventory(inventory_path, include_staging=True)
+    if not records:
+        print(f"[!] No inventory at {inventory_path}. Run: inventory", file=sys.stderr)
+        return 2
+    try:
+        rows = json.loads(benign_path.read_text(encoding="utf-8"))
+        payload_shas = {name: row["sha256"] for name, row in rows.items()}
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        print(f"[!] Cannot read payload hashes from {benign_path}: {e}", file=sys.stderr)
+        return 2
+    if not payload_shas:
+        print(f"[!] No payloads in {benign_path}", file=sys.stderr)
+        return 2
+    published, flagged = _read_manifest(manifest_path)
+
+    if args.delete:
+        if not plan_path.exists():
+            print(f"[!] No reviewed plan at {plan_path}. Run a dry run first.", file=sys.stderr)
+            return 2
+        reviewed = _read_plan(plan_path)
+        invalid = {row["path"] for row in reviewed if row["category"] == NOT_PE}
+        plan, _ = plan_audit(records, payload_shas, published, flagged, invalid)
+        if plan != reviewed:
+            print(
+                f"[!] {plan_path} does not match the current inventory; nothing was "
+                "deleted. Repeat the dry run and review it again.",
+                file=sys.stderr,
+            )
+            return 2
+        return _delete_plan(plan, packed_root, audit_dir / "audit_deletions.jsonl",
+                            set(payload_shas.values()))
+
+    invalid, unchecked = _find_invalid_pe(
+        records, packed_root,
+        Path(args.pe_metadata) if args.pe_metadata else None, args.workers)
+    plan, unknown = plan_audit(records, payload_shas, published, flagged, invalid)
+    plan_path.parent.mkdir(parents=True, exist_ok=True)
+    with plan_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, AUDIT_FIELDS)
+        writer.writeheader()
+        writer.writerows(plan)
+
+    print(f"[*] {len(records)} file(s) in the inventory, {len(plan)} to remove")
+    for category in (UNPACKED_PAYLOAD, STAGING_FILE, NOT_PE, PAYLOAD_CONFLICT, DUPLICATE):
+        print(f"    {category:<30} {sum(r['category'] == category for r in plan):>6}")
+    if unchecked:
+        print(f"[!] {unchecked} file(s) not reachable, so not checked for a valid PE header")
+    if unknown:
+        print(f"[!] {unknown} duplicate file(s) with a payload that could not be identified")
+    removed = {r["path"] for r in plan}
+    left = {r.packer_dir for r in records if r.path not in removed}
+    emptied = sorted({r.packer_dir for r in records} - left)
+    if emptied:
+        print(f"[!] {len(emptied)} packer dir(s) would be left empty: {', '.join(emptied)}")
+    print(f"[+] Dry run, nothing deleted. Plan: {plan_path}")
+    return 0
+
+
+def _still_removable(row, target: Path, packed_root: Path, payloads: set[str]) -> str | None:
+    """Reason to keep the file after all, or None. Runs right before removal."""
+    if target.is_symlink() or not target.resolve().is_relative_to(packed_root):
+        return "path leads outside the corpus"
+    if get_sha256(target) != row["sha256"]:
+        return "content changed since the inventory"
+    if row["category"] == UNPACKED_PAYLOAD and row["sha256"] not in payloads:
+        return "not a known payload"
+    if row["category"] == NOT_PE and is_pe_file(target):
+        return "valid PE file"
+    if row["category"] == DUPLICATE:
+        kept = packed_root / row["kept_path"]
+        if not kept.is_file() or kept.samefile(target) or get_sha256(kept) != row["sha256"]:
+            return "the copy to keep is missing or different"
+    return None
+
+
+def _delete_plan(plan, packed_root: Path, log_path: Path, payloads: set[str]) -> int:
+    deleted = missing = refused = 0
+    with log_path.open("a", encoding="utf-8") as log:
+
+        def record(event, row, **extra):
+            log.write(json.dumps({
+                "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "event": event, **row, **extra,
+            }, ensure_ascii=False) + "\n")
+            log.flush()
+            os.fsync(log.fileno())
+
+        for row in tqdm(plan, desc="deleting", unit="file", leave=False):
+            target = packed_root / row["path"]
+            try:
+                if not os.path.lexists(target):
+                    missing += 1
+                    continue
+                problem = _still_removable(row, target, packed_root, payloads)
+            except OSError as e:
+                problem = f"{type(e).__name__}: {e}"
+            if problem:
+                refused += 1
+                record("refused", row, reason=problem)
+                print(f"[!] Kept {row['path']}: {problem}", file=sys.stderr)
+                continue
+            record("delete", row)
+            try:
+                target.unlink()
+            except OSError as e:
+                refused += 1
+                record("failed", row, reason=str(e))
+                print(f"[!] Could not delete {row['path']}: {e}", file=sys.stderr)
+                continue
+            deleted += 1
+    print(f"[+] deleted={deleted}  already gone={missing}  kept={refused}")
+    print(f"[+] Log: {log_path}")
+    return 1 if refused else 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Cleanup pass for packed_sources/ (inventory, report, quarantine).",
@@ -1186,6 +1428,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="Delete every row in the quarantine manifest, not just PASSTHROUGH.",
     )
     p_del.set_defaults(func=cmd_delete_passthroughs)
+
+    p_audit = sub.add_parser(
+        "audit",
+        help="Apply the SHA gate's rules to the corpus (dry run unless --delete).",
+    )
+    p_audit.add_argument(
+        "--delete", action="store_true",
+        help="Delete the files listed in the CSV of an earlier dry run.")
+    p_audit.add_argument("--csv", help="Plan file (default: _audit/audit_plan.csv).")
+    p_audit.add_argument("--inventory", help="Default: _audit/nas_inventory.jsonl.")
+    p_audit.add_argument("--benign-shas", help="Default: _audit/benign_shas.json.")
+    p_audit.add_argument("--manifest", help="Default: _audit/manifest.jsonl.")
+    p_audit.add_argument(
+        "--pe-metadata",
+        help="PE metadata CSV, used for files that are not reachable from here.")
+    p_audit.add_argument("--workers", type=int, default=8)
+    p_audit.set_defaults(func=cmd_audit)
 
     p_lookup = sub.add_parser(
         "lookup",
