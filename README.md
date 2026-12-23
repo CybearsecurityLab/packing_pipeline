@@ -295,7 +295,11 @@ Both runners wire the same `utils/sha_gate.ShaGate` instance into their `pack_si
 | `published_shas.jsonl` | Authoritative cross-packer state. Reconciled with the on-disk tree (`size` + `mtime_ns`) at every launch so the 30 k+ file corpus does not require a full rehash. |
 | `manifest.jsonl` | Append-only provenance log. One row per `verify_pack` call (accepted or rejected). |
 
-Both runners share the audit dir; the gate reconciles state on startup so two processes launched back-to-back see each other's published outputs.
+Both runners share the audit dir; the gate reconciles state on startup and re-reads it under a file lock (`gate.lock`) before every decision, so processes running at the same time see each other's published outputs.
+
+`manifest.jsonl` rows hold `timestamp`, `pipeline` (`cli`/`gui`), `status` (`published`/`rejected`), `reason`, `code`, `packer_dir`, `app` (output filename), `input_sha256` (the original payload), `output_sha256` (the packed file) and `output_path`. Samples packed before the gate existed, or with `--no-sha-gate`, have no row.
+
+Identical outputs from different test cases of the *same* packer are published on purpose: several configurations can yield the same bytes for a given payload. Deduplicate on `output_sha256` before treating configurations as separate classes.
 
 ---
 

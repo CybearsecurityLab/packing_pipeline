@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import struct
 import sys
 import threading
@@ -179,3 +181,38 @@ def test_interrupt_cancels_queued_jobs(tmp_path, monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         pr.run_packing("fake", config=config, workers=1)
     assert len(ran) <= 2
+
+
+def test_same_name_in_two_folders_gets_distinct_outputs():
+    paths = ["/s/x86/setup.exe", "/s/b/setup.exe", "/s/c/Setup.exe"]
+    names = pr.assign_output_names(paths, root="/s", sanitize=False)
+    assert names["/s/x86/setup.exe"] == "setup.exe"
+    assert len({n.lower() for n in names.values()}) == 3
+    moved = pr.assign_output_names(
+        [p.replace("/s/", "/t/") for p in paths], root="/t", sanitize=False)
+    assert list(moved.values()) == list(names.values())
+
+
+@pytest.mark.parametrize("with_dependency", [False, True])
+def test_manifest_records_the_payload_hash(tmp_path, with_dependency):
+    src = tmp_path / "app.exe"
+    src.write_bytes(pe(b"payload"))
+    dep = tmp_path / "dep.py"
+    dep.write_text("import sys; open(sys.argv[2],'wb').write(open(sys.argv[1],'rb').read()+b'D')")
+    config = {
+        "definitions": [{"packer_name": "dep", "output_behavior": "explicit"}],
+        "test_cases": [{"id": "DEP_DEFAULT", "packer_name": "dep", "binary_path": str(dep),
+                        "cli_template": "{python} {bin} {in} {out}"}],
+    }
+    out = tmp_path / "packed" / "fake_1.0" / "CASE"
+    out.mkdir(parents=True)
+    gate = ShaGate(tmp_path / "packed", pipeline="cli")
+    tool = _script(tmp_path, "d=open(sys.argv[1],'rb').read(); open(sys.argv[1],'ab').write(b'!');"
+                             "open(sys.argv[2],'wb').write(d+b'P')")
+    ok, msg = pr.pack_single_file((
+        str(src), str(out), str(tool), "{python} {bin} {in} {out}", 0, 20, "explicit",
+        ["dep"] if with_dependency else [], config, "", "fake", gate, "fake_1.0"))
+    assert ok, msg
+    row = json.loads((tmp_path / "packed" / "_audit" / "manifest.jsonl").read_text())
+    assert row["input_sha256"] == hashlib.sha256(src.read_bytes()).hexdigest()
+    assert row["output_sha256"] == hashlib.sha256((out / "app.exe").read_bytes()).hexdigest()

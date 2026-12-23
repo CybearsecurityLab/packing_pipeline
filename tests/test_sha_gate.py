@@ -5,6 +5,7 @@ Run with:  uv run pytest
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -391,3 +392,45 @@ def test_enable_debug_log_is_idempotent(tmp_path: Path) -> None:
 def _gate_logger():
     import logging
     return logging.getLogger("sha_gate")
+
+def _gate_pair(tmp_path: Path):
+    root = tmp_path / "packed"
+    src = tmp_path / "in.exe"
+    src.write_bytes(b"payload")
+    return root, src
+
+
+def _produce(gate, root: Path, src: Path, packer: str, data: bytes, **kw):
+    out = root / packer / "app.exe"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(data)
+    return gate.verify_pack(
+        input_path=src, output_path=out, packer_dir=packer, app="app.exe", **kw)
+
+
+def test_concurrent_gates_see_each_others_outputs(tmp_path: Path) -> None:
+    root, src = _gate_pair(tmp_path)
+    cli = ShaGate(root, pipeline="cli")
+    gui = ShaGate(root, pipeline="gui")
+    assert _produce(cli, root, src, "a_1", b"same").accepted
+    assert _produce(gui, root, src, "b_1", b"same").code == "PACK_DUP_ACROSS_PACKERS"
+    assert _produce(gui, root, src, "b_1", b"other").accepted
+    ShaGate(root, pipeline="cli")
+    assert _produce(cli, root, src, "c_1", b"other").code == "PACK_DUP_ACROSS_PACKERS"
+
+
+def test_leftover_upx_intermediates_do_not_block_real_upx_samples(tmp_path: Path) -> None:
+    root, src = _gate_pair(tmp_path)
+    left = root / "upx_scrambler_306_unknown" / "temp_upx" / "app.exe"
+    left.parent.mkdir(parents=True)
+    left.write_bytes(b"plain upx")
+    gate = ShaGate(root, pipeline="cli")
+    assert _produce(gate, root, src, "upx_v5.1.0", b"plain upx").accepted
+
+
+def test_returning_the_staged_file_is_a_passthrough(tmp_path: Path) -> None:
+    root, src = _gate_pair(tmp_path)
+    gate = ShaGate(root, pipeline="cli")
+    stage = hashlib.sha256(b"upx stage").hexdigest()
+    result = _produce(gate, root, src, "h_1", b"upx stage", staged_sha256=stage)
+    assert result.code == "PACK_FAILED_PASSTHROUGH"

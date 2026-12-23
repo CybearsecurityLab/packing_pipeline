@@ -25,15 +25,19 @@ State model
 
 The lock guards all state mutation, manifest append, and cache append.
 Hashing happens outside the lock so workers can run in parallel; the
-collision check and state insertion are atomic together.
+collision check and state insertion are atomic together. ``gate.lock``
+extends that to other processes on the same corpus: the decision is made
+under an OS file lock after reading the rows they appended since.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -44,6 +48,12 @@ try:
     from .binary_info import get_sha256
 except ImportError:  # direct-script launch (e.g. `python utils/sha_gate.py`)
     from binary_info import get_sha256
+
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
+    import fcntl
 
 try:
     from tqdm import tqdm
@@ -63,7 +73,10 @@ _EXCLUDED_DIRS = frozenset({
     "_quarantine",
     "_diag",
     "temp",
+    "temp_upx",
 })
+
+_LOCK_TIMEOUT = 60.0
 
 
 def _reconcile_one(path: str, size: int, mtime_ns: int, packed_root: Path):
@@ -123,6 +136,9 @@ class ShaGate:
         self._cache_path = self._audit_dir / "published_shas.jsonl"
         self._manifest_path = self._audit_dir / "manifest.jsonl"
         self._debug_log_path = self._audit_dir / "gate.log"
+        self._lock_path = self._audit_dir / "gate.lock"
+        # (inode, offset) up to which the on-disk cache has been read.
+        self._cache_pos: tuple[int, int] = (-1, 0)
 
         if log_debug:
             self._enable_debug_log()
@@ -185,8 +201,13 @@ class ShaGate:
         packer_dir: str,
         app: str,
         input_sha256: str | None = None,
+        staged_sha256: str | None = None,
     ) -> GateResult:
         """Verify one packed artifact against the gate.
+
+        ``input_sha256`` identifies the payload. ``staged_sha256`` is the file
+        the packer was really given when that differs from the payload (e.g. a
+        UPX stage); returning it unchanged is a pass-through too.
 
         Returns a :class:`GateResult`. When ``accepted`` is ``False`` the
         caller is responsible for removing ``output_path`` (the gate also
@@ -213,12 +234,13 @@ class ShaGate:
                 reason=f"output hash failed: {e}",
             )
 
-        # Lock holds for the entire decision so two workers cannot race
-        # into the same SHA being accepted under different packers.
-        with self._lock:
+        # Locks hold for the entire decision so two workers or two processes
+        # cannot race into the same SHA being accepted under different packers.
+        with self._lock, self._process_lock():
+            self._read_new_cache_rows()
             existing_packers = self._other_packers_for_sha(output_sha256, packer_dir)
 
-            if output_sha256 == input_sha256:
+            if output_sha256 in (input_sha256, staged_sha256):
                 return self._reject(
                     "PACK_FAILED_PASSTHROUGH",
                     packer_dir, app, output_path,
@@ -380,6 +402,62 @@ class ShaGate:
         )
 
     # -- cache + manifest IO -------------------------------------------------
+
+    @contextlib.contextmanager
+    def _process_lock(self):
+        """Exclusive lock shared by every process that uses this audit dir."""
+        with self._lock_path.open("a+b") as f:
+            deadline = time.monotonic() + _LOCK_TIMEOUT
+            held = False
+            while not held:
+                try:
+                    if msvcrt is not None:
+                        f.seek(0)
+                        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    held = True
+                except OSError as e:
+                    if time.monotonic() >= deadline:
+                        _log.warning("gate lock unavailable, continuing without it: %s", e)
+                        break
+                    time.sleep(0.02)
+            try:
+                yield
+            finally:
+                if held:
+                    if msvcrt is not None:
+                        f.seek(0)
+                        msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        fcntl.flock(f, fcntl.LOCK_UN)
+
+    def _read_new_cache_rows(self) -> None:
+        """Merge cache rows that other processes wrote since the last read."""
+        try:
+            st = os.stat(self._cache_path)
+            inode, offset = self._cache_pos
+            if st.st_ino != inode or st.st_size < offset:
+                offset = 0
+            if st.st_size == offset:
+                return
+            with self._cache_path.open("rb") as f:
+                f.seek(offset)
+                data = f.read()
+        except OSError:
+            return
+        for line in data.splitlines():
+            try:
+                row = json.loads(line)
+                self._published_index[row["path"]] = (
+                    row["sha256"],
+                    row["packer_dir"],
+                    int(row["size"]),
+                    int(row["mtime_ns"]),
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+        self._cache_pos = (st.st_ino, offset + len(data))
 
     def _append_cache_row(
         self, path: str, sha: str, packer_dir: str, size: int, mtime_ns: int,
@@ -565,6 +643,29 @@ class ShaGate:
             elif path in fresh:
                 reconciled[path] = fresh[path]
 
+        with self._process_lock():
+            self._rewrite_cache(reconciled, live_paths)
+
+    def _rewrite_cache(
+        self,
+        reconciled: dict[str, tuple[str, str, int, int]],
+        live_paths: set[str],
+    ) -> None:
+        # Keep what another process published after the walk above.
+        self._published_index = {}
+        self._read_new_cache_rows()
+        for path, row in self._published_index.items():
+            if path in live_paths:
+                continue
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            if (st.st_size, st.st_mtime_ns) == row[2:]:
+                rel = os.path.relpath(path, self._packed_root).replace("\\", "/")
+                if not any(p.lower() in _EXCLUDED_DIRS for p in rel.split("/")):
+                    reconciled[path] = row
+
         self._published_index = reconciled
 
         # Rewrite cache atomically.
@@ -583,6 +684,8 @@ class ShaGate:
                         ensure_ascii=False,
                     ) + "\n")
             os.replace(tmp, self._cache_path)
+            st = os.stat(self._cache_path)
+            self._cache_pos = (st.st_ino, st.st_size)
         except OSError:
             # Cache rewrite failure is non-fatal -- the in-memory index is
             # authoritative for this process; just leave the on-disk cache

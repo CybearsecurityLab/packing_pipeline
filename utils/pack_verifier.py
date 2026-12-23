@@ -99,7 +99,7 @@ SUSPICIOUS_SECTIONS = {
 }
 
 _EXCLUDED_DIRS = frozenset({
-    ".qsyncclient", "_temp_build", "_audit", "_quarantine", "_diag",
+    ".qsyncclient", "_temp_build", "_audit", "_quarantine", "_diag", "temp_upx",
 })
 
 ENTROPY_DEPENDENT_SECTIONS = {".rsrc", ".text", ".rdata"}

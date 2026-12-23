@@ -15,10 +15,10 @@ import hashlib
 import re
 
 try:
-    from .binary_info import is_pe_file
+    from .binary_info import get_sha256, is_pe_file
     from .sha_gate import ShaGate
 except ImportError:  # direct-script launch (e.g. `python utils/packer_runner.py`)
-    from binary_info import is_pe_file
+    from binary_info import get_sha256, is_pe_file
     from sha_gate import ShaGate
 
 # Inputs include non-ASCII filenames (e.g. CJK installer names). When stdout is
@@ -337,7 +337,10 @@ def _move_into_place(produced, dst_path):
         shutil.move(produced, dst_path)
 
 
-def _apply_sha_gate(sha_gate, *, input_path, output_path, packer_dir, app):
+def _apply_sha_gate(
+    sha_gate, *, input_path, output_path, packer_dir, app,
+    input_sha256=None, staged_sha256=None,
+):
     """Verify one packed artifact against the shared SHA gate.
 
     Returns ``(True, None)`` when the gate is disabled or accepts the
@@ -352,6 +355,8 @@ def _apply_sha_gate(sha_gate, *, input_path, output_path, packer_dir, app):
         output_path=output_path,
         packer_dir=packer_dir,
         app=app,
+        input_sha256=input_sha256,
+        staged_sha256=staged_sha256,
     )
     if result.accepted:
         return True, None
@@ -390,24 +395,31 @@ def sanitize_filename(filename):
     return safe_name + ext
 
 
-def assign_output_names(paths):
+def assign_output_names(paths, root=None, sanitize=True):
     """Map each source path to an output filename that no other source uses.
 
-    sanitize_filename() can map distinct inputs ("a b.exe", "a_b.exe") to one
-    name. The input whose real name is already the sanitized one keeps it; the
-    others get a hash of their original filename appended.
+    Distinct inputs can share an output name: "a b.exe" and "a_b.exe" sanitize
+    to one name, and generic payloads such as "setup.exe" exist in several
+    folders. One input per name keeps it (preferring the one whose real name
+    is already the sanitized one, then input order); the others get a hash of
+    their path below ``root`` appended.
     """
     groups = {}
     for path in paths:
-        name = sanitize_filename(os.path.basename(path))
-        groups.setdefault(name.lower(), []).append((path, name))
+        original = os.path.basename(path)
+        safe = sanitize_filename(original)
+        groups.setdefault(safe.lower(), []).append((path, original, safe))
     result = {}
     for members in groups.values():
-        for path, name in members:
-            original = os.path.basename(path)
-            if len(members) > 1 and original != name:
+        members.sort(key=lambda m: m[1] != m[2])
+        for n, (path, original, safe) in enumerate(members):
+            name = safe if sanitize else original
+            if len(members) > 1 and (n > 0 or original != safe):
+                rel = os.path.relpath(path, root) if root else str(path)
+                digest = hashlib.md5(
+                    rel.replace("\\", "/").encode("utf-8")
+                ).hexdigest()[:8]
                 stem, ext = os.path.splitext(name)
-                digest = hashlib.md5(original.encode("utf-8")).hexdigest()[:8]
                 name = f"{stem}_{digest}{ext}"
             result[path] = name
     return result
@@ -756,6 +768,16 @@ def pack_single_file(args):
     except OSError as e:
         return False, f"Failed to create temp input copy: {e}"
 
+    # Hash before the packer runs: it may modify its input copy, and with a
+    # dependency stage that copy is not the payload at all.
+    payload_sha = staged_sha = None
+    if sha_gate is not None:
+        try:
+            payload_sha = get_sha256(src_path)
+            staged_sha = get_sha256(safe_input_path)
+        except OSError as e:
+            return False, f"Failed to hash input: {e}"
+
     # Everything is produced inside local_temp and only moved to dst_path on a
     # verified success, so a crash mid-pack can never leave a partial dst_path
     # that a later run would wrongly skip as "Exists".
@@ -932,10 +954,12 @@ def pack_single_file(args):
         if os.path.exists(dst_path):
             accepted, gate_msg = _apply_sha_gate(
                 sha_gate,
-                input_path=safe_input_path,
+                input_path=src_path,
                 output_path=dst_path,
                 packer_dir=packer_dir_name,
                 app=safe_filename,
+                input_sha256=payload_sha,
+                staged_sha256=staged_sha,
             )
             if not accepted:
                 return False, gate_msg
@@ -961,10 +985,12 @@ def pack_single_file(args):
         ):
             accepted, gate_msg = _apply_sha_gate(
                 sha_gate,
-                input_path=safe_input_path,
+                input_path=src_path,
                 output_path=dst_path,
                 packer_dir=packer_dir_name,
                 app=safe_filename,
+                input_sha256=payload_sha,
+                staged_sha256=staged_sha,
             )
             if not accepted:
                 return False, gate_msg
@@ -980,10 +1006,12 @@ def pack_single_file(args):
         ):
             accepted, gate_msg = _apply_sha_gate(
                 sha_gate,
-                input_path=safe_input_path,
+                input_path=src_path,
                 output_path=dst_path,
                 packer_dir=packer_dir_name,
                 app=safe_filename,
+                input_sha256=payload_sha,
+                staged_sha256=staged_sha,
             )
             if not accepted:
                 return False, gate_msg
@@ -997,10 +1025,12 @@ def pack_single_file(args):
         ):
             accepted, gate_msg = _apply_sha_gate(
                 sha_gate,
-                input_path=safe_input_path,
+                input_path=src_path,
                 output_path=dst_path,
                 packer_dir=packer_dir_name,
                 app=safe_filename,
+                input_sha256=payload_sha,
+                staged_sha256=staged_sha,
             )
             if not accepted:
                 return False, gate_msg
@@ -1208,7 +1238,7 @@ def run_packing(
 
             vlog(f"\n--- Case: {test_id} (Workers: {workers}) ---")
 
-            output_names = assign_output_names(targets)
+            output_names = assign_output_names(targets, root=BENIGN_SOURCE_DIR)
 
             jobs = []
             for src in targets:

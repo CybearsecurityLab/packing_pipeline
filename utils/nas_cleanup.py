@@ -176,6 +176,7 @@ EXCLUDED_DIRS = frozenset({
     "_quarantine",
     "_diag",
     "temp",
+    "temp_upx",
 })
 
 
