@@ -155,6 +155,8 @@ class RunTraceProfileTests(unittest.TestCase):
         for name in ("base.qcow2", "qemu", "plugin.so", "d.iso"):
             (root / name).write_bytes(b"x")
         module = load("run_trace", root / "ops/qemu/run_trace.py")
+        module.QEMU_IMG = Path("/bin/sh")
+        module.signal = mock.MagicMock()
         captured = {}
 
         class Captured(Exception):

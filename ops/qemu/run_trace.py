@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import time
@@ -59,6 +60,7 @@ GUEST_SMP = "2"
 # carries it with value None".  A stamp predating the tracing-parameter pin has
 # no icount_shift at all, and must not be treated as attesting to one.
 _UNSET = object()
+QEMU_IMG = Path(os.environ.get("QEMU_IMG", "/usr/bin/qemu-img"))
 NO_START_SECONDS = 600
 _ACTIVITY_MARKERS = (b'"event":"exec"', b'"event":"write"')
 _READ_OVERLAP = 64
@@ -112,9 +114,11 @@ def tap_paths(trace: Path) -> tuple[Path, Path, Path]:
 
 def _tap_state(status: Path) -> dict:
     try:
-        return json.loads(status.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        with open(os.open(status, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
+            state = json.loads(handle.read())
+    except (OSError, ValueError, RecursionError):
         return {}
+    return state if isinstance(state, dict) else {}
 
 
 def _tap_activity(status: Path, offset: int) -> tuple[int, int, int, bool, bool]:
@@ -125,7 +129,8 @@ def _tap_activity(status: Path, offset: int) -> tuple[int, int, int, bool, bool]
             bool(state.get("sample_start")), bool(state.get("stop_marker")))
 
 
-def _release_tap(fifo: Path, tap: subprocess.Popen | None) -> None:
+def _release_tap(fifo: Path, tap: subprocess.Popen | None, kill_tap=None,
+                 drain_seconds: float = 600) -> None:
     if tap is None:
         return
     try:
@@ -134,14 +139,13 @@ def _release_tap(fifo: Path, tap: subprocess.Popen | None) -> None:
     except subprocess.TimeoutExpired:
         pass
     try:
-        os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+        os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW))
     except OSError:
         pass
     try:
-        tap.wait(timeout=600)
+        tap.wait(timeout=drain_seconds)
     except subprocess.TimeoutExpired:
-        tap.kill()
-        tap.wait()
+        _end_process(tap, kill_tap)
 
 
 QUIT_FLUSH_SECONDS = float(os.environ.get("PAPER_QUIT_FLUSH_SECONDS", "300"))
@@ -194,12 +198,40 @@ def _quit_and_wait(process, monitor: Path | None, runas: str | None,
             pass
 
 
+def _end_process(process, kill_guest=None) -> int:
+    """Stop a guest that did not quit by itself, including one owned by another account."""
+    if process.poll() is not None:
+        return process.returncode
+    if kill_guest is not None:
+        kill_guest()
+    for send in (process.terminate, process.kill):
+        try:
+            send()
+        except PermissionError:
+            pass
+        try:
+            return process.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            pass
+    raise RuntimeError(f"QEMU (pid {process.pid}) could not be stopped")
+
+
+def _kill_service_guest(runas: str, monitor: Path) -> None:
+    subprocess.run(["sudo", "-n", "-u", runas, "pkill", "-KILL", "-u", runas, "-f",
+                    str(monitor.resolve())],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _on_signal(signum, _frame) -> None:
+    raise SystemExit(128 + signum)
+
+
 def wait_or_host_idle(
     process, trace: Path, host_timeout: int, host_idle_seconds: int = HOST_IDLE_SECONDS,
     no_start_seconds: int = NO_START_SECONDS, write_settled_seconds: int = 0,
     monitor_path: Path | None = None, runas_user: str | None = None,
     stop_grace_seconds: int = 180, guest_completion: bool = False,
-    tap_status: Path | None = None,
+    tap_status: Path | None = None, kill_guest=None,
 ) -> tuple[int | None, bool, bool, bool, bool]:
     """Wait for qemu, terminating early on the host-observed idle boundary.
 
@@ -256,20 +288,10 @@ def wait_or_host_idle(
             and now - last_activity_at >= stop_grace_seconds
         ):
             _quit_and_wait(process, monitor_path, runas_user)
-            process.terminate()
-            try:
-                return process.wait(timeout=60), False, False, False, False
-            except subprocess.TimeoutExpired:
-                process.kill()
-                return process.wait(), False, False, False, False
+            return _end_process(process, kill_guest), False, False, False, False
         if now - started_at >= host_timeout:
             _quit_and_wait(process, monitor_path, runas_user)
-            process.terminate()
-            try:
-                return process.wait(timeout=60), True, False, False, False
-            except subprocess.TimeoutExpired:
-                process.kill()
-                return process.wait(), True, False, False, False
+            return _end_process(process, kill_guest), True, False, False, False
         if (
             (host_idle_seconds > 0 or guest_completion)
             and not sample_started
@@ -277,12 +299,7 @@ def wait_or_host_idle(
             and now - started_at >= no_start_seconds
         ):
             _quit_and_wait(process, monitor_path, runas_user)
-            process.terminate()
-            try:
-                return process.wait(timeout=60), False, False, True, False
-            except subprocess.TimeoutExpired:
-                process.kill()
-                return process.wait(), False, False, True, False
+            return _end_process(process, kill_guest), False, False, True, False
         if (
             host_idle_seconds > 0
             and not guest_completion
@@ -290,12 +307,7 @@ def wait_or_host_idle(
             and now - last_activity_at >= host_idle_seconds
         ):
             _quit_and_wait(process, monitor_path, runas_user)
-            process.terminate()
-            try:
-                return process.wait(timeout=60), False, True, False, False
-            except subprocess.TimeoutExpired:
-                process.kill()
-                return process.wait(), False, True, False, False
+            return _end_process(process, kill_guest), False, True, False, False
         if (
             host_idle_seconds > 0
             and not guest_completion
@@ -304,12 +316,7 @@ def wait_or_host_idle(
             and now - last_write_at >= write_settled_seconds
         ):
             _quit_and_wait(process, monitor_path, runas_user)
-            process.terminate()
-            try:
-                return process.wait(timeout=60), False, False, False, True
-            except subprocess.TimeoutExpired:
-                process.kill()
-                return process.wait(), False, False, False, True
+            return _end_process(process, kill_guest), False, False, False, True
 
 
 
@@ -404,7 +411,7 @@ def _backing_chain(base: Path) -> list[Path]:
     out = [base.resolve()]
     try:
         info = subprocess.run(
-            ["/usr/bin/qemu-img", "info", "--backing-chain", "--output=json",
+            [str(QEMU_IMG), "info", "--backing-chain", "--output=json",
              str(base.resolve())],
             capture_output=True, text=True, check=True,
         )
@@ -420,6 +427,17 @@ def _backing_chain(base: Path) -> list[Path]:
             seen.add(str(p))
             chain.append(p)
     return chain
+
+
+def _isolated_command(sandbox, command: list[str], qemu: Path, plugin: Path, base: Path,
+                      box: Path, media, host_timeout: int) -> list[str]:
+    reads = [qemu.resolve().parent, *_backing_chain(base), *media]
+    firmware = qemu.resolve().parent / "qemu-bundle/usr/local/share/qemu"
+    if firmware.is_dir():
+        reads += [firmware, *(entry.resolve().parent for entry in firmware.iterdir())]
+    env = [f"DET_DEBUG_LOG={box / 'detdebug.log'}"] if os.environ.get("DET_DEBUG") == "1" else []
+    return sandbox.command("guest", [box], command, reads=reads, execs=[qemu, plugin], env=env,
+                           seconds=host_timeout + 3600)
 
 
 def _bwrap_prefix(qemu: Path, plugin: Path, base: Path, rw_dirs) -> list[str]:
@@ -652,7 +670,27 @@ def main() -> int:
         "run dir, the base image, qemu, and the plugin; hides the repo/.env/home; "
         "no network. Off by default; does not touch the certified qemu binary.",
     )
+    parser.add_argument(
+        "--isolate",
+        action="store_true",
+        help="run QEMU and the trace writer in the installed corpus sandbox "
+        "(ops/isolation). Implied by --confine or --runas unless CORPUS_SANDBOX=0. "
+        "QEMU then writes only to TRACE_DIR/box and the trace writer to TRACE_DIR/tap.",
+    )
     args = parser.parse_args()
+    sandbox = None
+    if args.isolate or args.confine or args.runas:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "isolation"))
+        import sandbox as sandbox_client
+        if sandbox_client.enabled():
+            sandbox = sandbox_client
+        elif args.isolate:
+            parser.error("--isolate contradicts CORPUS_SANDBOX=0")
+    if sandbox is not None:
+        if not args.trace_tap:
+            parser.error("the sandbox needs --trace-tap; for a benign certification fixture "
+                         "drop --confine and --runas instead")
+        args.runas = None
     if args.profile != vm_profiles.CERTIFIED and (args.transparent
                                                   or args.cpu_model != "qemu64"):
         parser.error("--transparent/--cpu-model are certified-profile knobs; the "
@@ -668,7 +706,7 @@ def main() -> int:
     validation_stamp = args.validation_stamp or vm_profiles.default_stamp(
         args.profile, repo)
     ntdll = repo / "empirical_results/qemu_runtime/ntdll.dll"
-    qemu_img = Path("/usr/bin/qemu-img")
+    qemu_img = QEMU_IMG
     meta = args.meta or args.trace.with_suffix(".meta.json")
     log = args.log or args.trace.with_suffix(".qemu.log")
     monitor = args.monitor or args.trace.with_suffix(".monitor.sock")
@@ -679,6 +717,19 @@ def main() -> int:
         parser.error(f"refusing to reuse analysis overlay: {args.work}")
     if monitor.exists():
         parser.error(f"refusing to reuse monitor socket: {monitor}")
+    box = tap_box = None
+    if sandbox is not None:
+        run_dir = args.trace.resolve().parent
+        run_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            group = sandbox.config()["group"]
+            box = sandbox.make_box(run_dir / "box", group)
+            tap_box = sandbox.make_box(run_dir / "tap", group)
+        except (sandbox.SandboxError, OSError) as exc:
+            parser.error(f"refusing to run without the sandbox: {exc}")
+        args.work = box / "work.qcow2"
+        monitor = box / "monitor.sock"
+        qemu, plugin = qemu.resolve(), plugin.resolve()
 
     args.work.parent.mkdir(parents=True, exist_ok=True)
     args.trace.parent.mkdir(parents=True, exist_ok=True)
@@ -721,12 +772,17 @@ def main() -> int:
         except OSError as exc:
             parser.error(f"--runas set but cannot make run artifacts writable: {exc}")
 
-    tap_fifo, tap_output, tap_status = tap_paths(args.trace)
+    final_output = tap_paths(args.trace)[1]
+    tap_fifo, tap_output, tap_status = tap_paths(
+        tap_box / args.trace.name if sandbox is not None else args.trace)
+    if sandbox is not None:
+        tap_fifo = box / tap_fifo.name
+        args.work.chmod(0o660)
     if args.trace_tap:
-        for stale in (tap_fifo, tap_output, tap_status, args.trace):
+        for stale in (tap_fifo, tap_output, tap_status, final_output, args.trace):
             stale.unlink(missing_ok=True)
-        os.mkfifo(tap_fifo, 0o666)
-        tap_fifo.chmod(0o666)
+        os.mkfifo(tap_fifo, 0o660 if sandbox is not None else 0o666)
+        tap_fifo.chmod(0o660 if sandbox is not None else 0o666)
     plugin_out = tap_fifo if args.trace_tap else args.trace
 
     hardening: list[str] = []
@@ -831,7 +887,13 @@ def main() -> int:
         command += ["-S", "-incoming", f"exec:cat {Path(args.incoming).resolve()}"]
     elif args.loadvm:
         command += ["-loadvm", args.loadvm]
-    if args.confine:
+    kill_guest = None
+    if sandbox is not None:
+        media = [Path(m) for m in (args.delivery_disk, args.incoming) if m]
+        command = _isolated_command(sandbox, command, qemu, plugin, args.base, box, media,
+                                    args.host_timeout)
+        kill_guest = lambda: sandbox.stop(run_dir, "guest")  # noqa: E731
+    elif args.confine:
         rw_dirs = [p.parent for p in (args.work, args.trace, args.meta, args.log,
                                       args.monitor, args.delivery_disk)
                    if p is not None]
@@ -848,66 +910,86 @@ def main() -> int:
         command = ["sudo", "-n", "-u", args.runas] + (
             ["env", f"DET_DEBUG_LOG={args.trace.parent.resolve() / 'detdebug.log'}"]
             if os.environ.get("DET_DEBUG") == "1" else []) + command
-    tap = (subprocess.Popen([sys.executable, str(Path(__file__).resolve().parent / "trace_tap.py"),
+        kill_guest = lambda: _kill_service_guest(args.runas, monitor)  # noqa: E731
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(signum, _on_signal)
+    tap = (subprocess.Popen(sandbox.tool("tap", [tap_box], [tap_fifo, tap_output, tap_status],
+                                         reads=[tap_fifo], memory_gb=2),
+                            stdin=subprocess.DEVNULL, start_new_session=True)
+           if sandbox is not None else
+           subprocess.Popen([sys.executable, str(Path(__file__).resolve().parent / "trace_tap.py"),
                              str(tap_fifo), str(tap_output), str(tap_status)],
                             start_new_session=True)
            if args.trace_tap else None)
+    kill_tap = (lambda: sandbox.stop(run_dir, "tool")) if sandbox is not None else None
     started = time.monotonic()
-    with log.open("wb") as log_handle:
-        process = subprocess.Popen(command, stdout=log_handle, stderr=log_handle)
-        if args.incoming:
-            # Order matters: insert the medium BEFORE releasing the vCPUs, so the
-            # launcher's very first poll after resume already sees the sample.
-            post: list[str] = []
-            if args.delivery_disk:
-                if args.deterministic:
-                    medium = json.dumps({
-                        "driver": "blkdet",
-                        "image": {"driver": "raw", "file": {
-                            "driver": "file",
-                            "filename": str(args.delivery_disk.resolve())}},
-                    }, separators=(",", ":"))
-                    post.append(f"change ide1-cd0 json:{medium}")
-                else:
-                    post.append(f"change ide1-cd0 {args.delivery_disk.resolve()}")
-            post.append("cont")
-            resume_rc = _monitor_command(monitor, post, args.runas,
-                                         connect_timeout=300.0, process=process)
-            if resume_rc != 0:
-                exited_early = process.poll()
-                _graceful_quit(monitor, args.runas)
-                process.terminate()
-                try:
-                    process.wait(timeout=60)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
-                meta.write_text(json.dumps({
-                    "paper_termination_reason": "monitor_resume_failed",
-                    "monitor_rc": resume_rc,
-                    "monitor_socket_seen": monitor.exists(),
-                    "qemu_exited_before_quit": exited_early,
-                    "qemu_return_code": process.returncode,
-                    "qemu_log_tail": log.read_bytes()[-4000:].decode(errors="replace"),
-                    "elapsed_seconds": time.monotonic() - started,
-                }))
-                _release_tap(tap_fifo, tap)
-                raise SystemExit(f"run_trace: monitor resume failed rc={resume_rc}")
-        return_code, host_timed_out, host_observed_idle, never_started, write_settled = (
-            wait_or_host_idle(
-                process, args.trace, args.host_timeout, args.host_idle_seconds,
-                args.no_start_seconds, args.write_settled_seconds,
-                monitor_path=monitor, runas_user=args.runas,
-                guest_completion=args.guest_completion,
-                stop_grace_seconds=2 if args.deterministic else 180,
-                tap_status=tap_status if args.trace_tap else None,
+    process = None
+    try:
+        with log.open("wb") as log_handle:
+            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log_handle,
+                                       stderr=log_handle)
+            if args.incoming:
+                # Order matters: insert the medium BEFORE releasing the vCPUs, so the
+                # launcher's very first poll after resume already sees the sample.
+                post: list[str] = []
+                if args.delivery_disk:
+                    if args.deterministic:
+                        medium = json.dumps({
+                            "driver": "blkdet",
+                            "image": {"driver": "raw", "file": {
+                                "driver": "file",
+                                "filename": str(args.delivery_disk.resolve())}},
+                        }, separators=(",", ":"))
+                        post.append(f"change ide1-cd0 json:{medium}")
+                    else:
+                        post.append(f"change ide1-cd0 {args.delivery_disk.resolve()}")
+                post.append("cont")
+                resume_rc = _monitor_command(monitor, post, args.runas,
+                                             connect_timeout=300.0, process=process)
+                if resume_rc != 0:
+                    exited_early = process.poll()
+                    _graceful_quit(monitor, args.runas)
+                    _end_process(process, kill_guest)
+                    meta.write_text(json.dumps({
+                        "paper_termination_reason": "monitor_resume_failed",
+                        "monitor_rc": resume_rc,
+                        "monitor_socket_seen": monitor.exists(),
+                        "qemu_exited_before_quit": exited_early,
+                        "qemu_return_code": process.returncode,
+                        "qemu_log_tail": log.read_bytes()[-4000:].decode(errors="replace"),
+                        "elapsed_seconds": time.monotonic() - started,
+                    }))
+                    _release_tap(tap_fifo, tap, kill_tap)
+                    raise SystemExit(f"run_trace: monitor resume failed rc={resume_rc}")
+            return_code, host_timed_out, host_observed_idle, never_started, write_settled = (
+                wait_or_host_idle(
+                    process, args.trace, args.host_timeout, args.host_idle_seconds,
+                    args.no_start_seconds, args.write_settled_seconds,
+                    monitor_path=monitor, runas_user=args.runas,
+                    guest_completion=args.guest_completion,
+                    stop_grace_seconds=2 if args.deterministic else 180,
+                    tap_status=tap_status if args.trace_tap else None, kill_guest=kill_guest,
+                )
             )
-        )
-    _release_tap(tap_fifo, tap)
+        _release_tap(tap_fifo, tap, kill_tap)
+    except BaseException:
+        for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(signum, signal.SIG_IGN)
+        if process is not None:
+            _end_process(process, kill_guest)
+        _release_tap(tap_fifo, tap, kill_tap, drain_seconds=5)
+        raise
     elapsed = time.monotonic() - started
     tap_final = _tap_state(tap_status) if args.trace_tap else {}
     if args.trace_tap:
         tap_fifo.unlink(missing_ok=True)
+    if sandbox is not None:
+        try:
+            with sandbox.open_untrusted(tap_output):
+                os.replace(tap_output, final_output)
+        except (sandbox.SandboxError, OSError):
+            tap_final = {}
+        tap_output = final_output
     summary = tap_final.get("summary") if args.trace_tap else final_summary(args.trace)
     implemented_channels = {
         "basic_block_execution": True,

@@ -13,6 +13,7 @@ sys.path.insert(0, str(REPO / "ops/qemu"))
 
 import run_trace  # noqa: E402
 import trace_tap  # noqa: E402
+from empirical_types import paper  # noqa: E402
 
 
 def lines(n_exec=50_000):
@@ -77,11 +78,8 @@ class TraceTapTests(unittest.TestCase):
         self.assertEqual(json.loads(status.read_text())["raw_bytes"], 0)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class SinglePassStreamTests(unittest.TestCase):
+    @unittest.skipUnless(paper._paper_core_binary(), "paper_core is not built")
     def test_classifier_error_on_a_fifo_fails_instead_of_rereading(self):
         from empirical_types.paper import analyze_paper_jsonl
         d = Path(tempfile.mkdtemp())
@@ -95,3 +93,7 @@ class SinglePassStreamTests(unittest.TestCase):
         threading.Thread(target=write, daemon=True).start()
         with self.assertRaises(RuntimeError):
             analyze_paper_jsonl(fifo, "x")
+
+
+if __name__ == "__main__":
+    unittest.main()
