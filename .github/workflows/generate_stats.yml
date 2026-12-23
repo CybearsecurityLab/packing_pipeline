@@ -22,6 +22,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
+          ref: ${{ github.ref_name }}
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
 
@@ -36,6 +37,9 @@ jobs:
       - name: Generate Dataset Statistics JSON
         run: |
           uv run python utils/dataset_stats.py --json manifest/dataset_stats.json
+
+      - name: Pick up commits pushed by the other workflow
+        run: git pull --rebase --autostash origin "$GITHUB_REF_NAME"
 
       - name: Commit statistics
         uses: stefanzweifel/git-auto-commit-action@v5

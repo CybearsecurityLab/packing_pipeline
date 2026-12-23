@@ -1,3 +1,4 @@
+import json
 import tomllib
 import subprocess
 import datetime
@@ -49,13 +50,13 @@ def update_manifest_header():
 
     # Update version
     content = re.sub(
-        r'^version:\s*".*?"', f'version: "{version}"', content, flags=re.MULTILINE
+        r'^version:\s*".*?"', lambda _: f'version: "{version}"', content, flags=re.MULTILINE
     )
 
     # Update maintainer
     content = re.sub(
-        r'^maintainer:\s*".*?"',
-        f'maintainer: "{maintainers}"',
+        r'^maintainer:\s*".*"[ \t]*$',
+        lambda _: f"maintainer: {json.dumps(maintainers, ensure_ascii=False)}",
         content,
         flags=re.MULTILINE,
     )
