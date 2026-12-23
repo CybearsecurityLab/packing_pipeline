@@ -64,6 +64,19 @@ def get_pe_architecture(filepath):
         return f"Error reading headers: {str(e)}"
 
 
+def is_pe_file(filepath):
+    """True if the file has an MZ header that points at a PE signature."""
+    try:
+        with open(filepath, "rb") as f:
+            header = f.read(0x40)
+            if len(header) < 0x40 or header[:2] != b"MZ":
+                return False
+            f.seek(struct.unpack_from("<I", header, 0x3C)[0])
+            return f.read(4) == b"PE\0\0"
+    except OSError:
+        return False
+
+
 def analyze_binary(path):
     if not os.path.exists(path):
         print(f"Error: File not found at {path}")

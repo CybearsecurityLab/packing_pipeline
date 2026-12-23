@@ -1,6 +1,8 @@
 import argparse
+import base64
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import yaml
@@ -13,8 +15,10 @@ import hashlib
 import re
 
 try:
+    from .binary_info import is_pe_file
     from .sha_gate import ShaGate
 except ImportError:  # direct-script launch (e.g. `python utils/packer_runner.py`)
+    from binary_info import is_pe_file
     from sha_gate import ShaGate
 
 # Inputs include non-ASCII filenames (e.g. CJK installer names). When stdout is
@@ -234,7 +238,6 @@ def _silent_remove(path):
 
 def _maybe_success_by_hash(
     packer_settings,
-    packer_bin,
     pre_hash,
     staging_path,
     dst_path,
@@ -248,10 +251,6 @@ def _maybe_success_by_hash(
     PACKER_SETTINGS[packer]["success_by_hash"] is True, compare the
     staged input's SHA-256 before vs after: a change means packing
     succeeded -- return True and promote staging_path to dst_path.
-
-    Also opportunistically terminates any lingering packer process
-    (FSG.EXE never exits; the next job would otherwise collide on the
-    file lock).
     """
     if not packer_settings or not packer_settings.get("success_by_hash"):
         return False
@@ -264,72 +263,64 @@ def _maybe_success_by_hash(
             post_hash = hashlib.sha256(f.read()).hexdigest()
     except OSError:
         return False
-    if post_hash == pre_hash:
+    if post_hash == pre_hash or not is_pe_file(staging_path):
         return False
     try:
         shutil.copyfile(staging_path, dst_path)
     except OSError:
         return False
-    _kill_packer_process_by_name(packer_bin)
     return True
 
 
-def _kill_packer_process_by_name(packer_bin):
-    """Kill any process whose executable basename matches the packer binary.
-
-    Some packers (notably FSG v1.33) never exit cleanly -- they pop a
-    "compression ratio" dialog and the runner's subprocess times out.
-    Even after the timeout, the child process is still alive and would
-    hold the staged file open for the next job. Best-effort: find any
-    running process with a matching image name and terminate it.
-    """
-    if os.name != "nt" or not packer_bin:
-        return
-    try:
-        target = os.path.basename(packer_bin).lower()
-        import ctypes
-        from ctypes import wintypes
-
-        TH32CS_SNAPPROCESS = 0x00000002
-        kernel32 = ctypes.windll.kernel32
-        CreateToolhelp32Snapshot = kernel32.CreateToolhelp32Snapshot
-        Process32FirstW = kernel32.Process32FirstW
-        Process32NextW = kernel32.Process32NextW
-        CloseHandle = kernel32.CloseHandle
-
-        class PROCESSENTRY32W(ctypes.Structure):
-            _fields_ = [
-                ("dwSize", wintypes.DWORD),
-                ("cntUsage", wintypes.DWORD),
-                ("th32ProcessID", wintypes.DWORD),
-                ("th32DefaultHeapID", ctypes.c_void_p),
-                ("th32ModuleID", wintypes.DWORD),
-                ("cntThreads", wintypes.DWORD),
-                ("th32ParentProcessID", wintypes.DWORD),
-                ("pcPriClassBase", wintypes.LONG),
-                ("dwFlags", wintypes.DWORD),
-                ("szExeFile", ctypes.c_wchar * 260),
-            ]
-
-        snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
-        if snap == ctypes.c_void_p(-1).value:
-            return
+def _kill_process_tree(proc):
+    """Kill a subprocess together with everything it spawned."""
+    if os.name == "nt":
         try:
-            entry = PROCESSENTRY32W()
-            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
-            ok = Process32FirstW(snap, ctypes.byref(entry))
-            while ok:
-                if entry.szExeFile.lower() == target:
-                    handle = kernel32.OpenProcess(0x0001, False, entry.th32ProcessID)
-                    if handle:
-                        kernel32.TerminateProcess(handle, 1)
-                        kernel32.CloseHandle(handle)
-                ok = Process32NextW(snap, ctypes.byref(entry))
-        finally:
-            CloseHandle(snap)
-    except Exception:
-        # Best-effort -- never let cleanup kill the runner.
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                capture_output=True,
+                timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        proc.kill()
+    except OSError:
         pass
+
+
+def _run_command(command, *, timeout, input=None, **popen_kwargs):
+    """subprocess.run(check=True, capture_output=True) that kills the whole
+    process tree on timeout, so an orphaned child can neither keep the output
+    pipes open nor keep writing to the staged file."""
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(
+        command,
+        stdin=subprocess.PIPE if input is not None else None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        **popen_kwargs,
+    )
+    try:
+        stdout, stderr = proc.communicate(input=input, timeout=timeout)
+    except BaseException:
+        _kill_process_tree(proc)
+        try:
+            proc.communicate(timeout=10)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        raise
+    if proc.returncode != 0:
+        raise subprocess.CalledProcessError(
+            proc.returncode, command, output=stdout, stderr=stderr
+        )
+    return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
 
 
 def _move_into_place(produced, dst_path):
@@ -397,6 +388,29 @@ def sanitize_filename(filename):
         safe_name = f"packed_{name_hash}"
 
     return safe_name + ext
+
+
+def assign_output_names(paths):
+    """Map each source path to an output filename that no other source uses.
+
+    sanitize_filename() can map distinct inputs ("a b.exe", "a_b.exe") to one
+    name. The input whose real name is already the sanitized one keeps it; the
+    others get a hash of their original filename appended.
+    """
+    groups = {}
+    for path in paths:
+        name = sanitize_filename(os.path.basename(path))
+        groups.setdefault(name.lower(), []).append((path, name))
+    result = {}
+    for members in groups.values():
+        for path, name in members:
+            original = os.path.basename(path)
+            if len(members) > 1 and original != name:
+                stem, ext = os.path.splitext(name)
+                digest = hashlib.md5(original.encode("utf-8")).hexdigest()[:8]
+                name = f"{stem}_{digest}{ext}"
+            result[path] = name
+    return result
 
 
 def dialog_killer(stop_event, scope_to_tree=True, target_keywords=None):
@@ -588,7 +602,7 @@ def pack_single_file(args):
     )
 
     filename = os.path.basename(src_path)
-    safe_filename = sanitize_filename(filename)
+    safe_filename = rest[2] if len(rest) > 2 else sanitize_filename(filename)
     dst_path = os.path.join(output_dir, safe_filename)
 
     # Per-packer settings (timeout, success_by_hash, etc.). The
@@ -618,8 +632,27 @@ def pack_single_file(args):
                 f"-> ~{est_mb:.0f} MB RAM > {gate.budget_mb:.0f} MB budget)",
             )
 
+    # Short, ASCII-safe, per-job-unique stem. Short names keep legacy packers
+    # happy; the unique suffix means a packer that drops output into its own CWD
+    # writes a unique name there instead of a shared "in.packed.exe" that
+    # parallel workers would otherwise fight over.
+    stem = "i" + base64.b32encode(
+        hashlib.md5(safe_filename.encode("utf-8")).digest()
+    ).decode("ascii").lower()[:7]
+
+    # Use the stem (not the human filename) for the _temp_build subdir too, so the
+    # ENTIRE staged path is [a-z0-9_]-safe. PEzor passes this path through
+    # wsl.exe -> bash, where shell metacharacters in the name corrupt it:
+    # "Batch File Split & Join" backgrounds the command at '&' (exit 127);
+    # "Rocks'n'Diamonds" has its quotes eaten by bash -> "RocksnDiamonds", a path
+    # that doesn't exist -> broken symlink / donut "File not found".
+    local_temp = os.path.join(output_dir, "_temp_build", stem)
+    shutil.rmtree(local_temp, ignore_errors=True)
+    if os.path.exists(local_temp):
+        return False, f"Failed to clear stale temp dir: {local_temp}"
+    os.makedirs(local_temp)
+
     current_input = src_path
-    temp_files_to_clean = []
 
     if dependencies:
         for dep_name in dependencies:
@@ -647,20 +680,17 @@ def pack_single_file(args):
             # --- FIX: Use a safe local path for the dependency stage ---
             # This prevents the "FileNotFound" error by avoiding long absolute paths with spaces
             dep_stage_path = os.path.abspath(
-                os.path.join(output_dir, f"stage_{dep_name}_{safe_filename}")
+                os.path.join(local_temp, f"stage_{dep_name}.exe")
             )
 
-            # Create a local temporary copy of the current_input to the output_dir
-            # so the packer is working on a local file, not a deep-pathed source file.
-            # Key the name on safe_filename so parallel workers never share this path.
+            # Create a local temporary copy of the current_input so the packer is
+            # working on a local file, not a deep-pathed source file. It lives in
+            # the per-job temp dir: an unpacked copy left in output_dir would be
+            # counted as a packed sample.
             temp_local_input = os.path.abspath(
-                os.path.join(
-                    output_dir,
-                    f"tmp_input_{dep_name}_{os.path.splitext(safe_filename)[0]}.exe",
-                )
+                os.path.join(local_temp, f"tmp_input_{dep_name}.exe")
             )
             shutil.copy2(current_input, temp_local_input)
-            temp_files_to_clean.append(temp_local_input)
 
             script_dir = os.path.dirname(os.path.abspath(__file__))
             project_root = os.path.abspath(os.path.join(script_dir, ".."))
@@ -696,16 +726,13 @@ def pack_single_file(args):
                         for p in dep_command
                     ]
 
-                subprocess.run(
+                _run_command(
                     dep_command,
-                    check=True,
-                    capture_output=True,
                     timeout=timeout,
                     cwd=os.path.dirname(dep_bin),
                 )
 
                 current_input = dep_stage_path
-                temp_files_to_clean.append(dep_stage_path)
             except subprocess.CalledProcessError as e:
                 return False, f"Dependency {dep_name} failed: {e.stderr.decode()}"
             except Exception as e:
@@ -715,21 +742,6 @@ def pack_single_file(args):
     # Each job gets its OWN subdir so parallel workers never collide on shared
     # temp names. A clobbered/removed input is what produced the "Permission
     # denied" failures under --workers > 1.
-    # Short, ASCII-safe, per-job-unique stem. Short names keep legacy packers
-    # happy; the unique suffix means a packer that drops output into its own CWD
-    # writes a unique name there instead of a shared "in.packed.exe" that
-    # parallel workers would otherwise fight over.
-    stem = "i" + hashlib.md5(safe_filename.encode("utf-8")).hexdigest()[:7]
-
-    # Use the stem (not the human filename) for the _temp_build subdir too, so the
-    # ENTIRE staged path is [a-z0-9_]-safe. PEzor passes this path through
-    # wsl.exe -> bash, where shell metacharacters in the name corrupt it:
-    # "Batch File Split & Join" backgrounds the command at '&' (exit 127);
-    # "Rocks'n'Diamonds" has its quotes eaten by bash -> "RocksnDiamonds", a path
-    # that doesn't exist -> broken symlink / donut "File not found".
-    local_temp = os.path.join(output_dir, "_temp_build", stem)
-    os.makedirs(local_temp, exist_ok=True)
-
     safe_input_name = stem + ".exe"
     safe_input_path = os.path.join(local_temp, safe_input_name)
 
@@ -753,6 +765,7 @@ def pack_single_file(args):
     cwd_suffix_output = os.path.join(
         os.path.dirname(packer_bin), f"{stem}.packed.exe"
     )
+    _silent_remove(cwd_suffix_output)
 
     pack_env = os.environ.copy()
     pack_env["TEMP"] = os.path.abspath(local_temp)
@@ -766,7 +779,7 @@ def pack_single_file(args):
     if packer_name.lower() == "amber_v2.0":
         pack_env["GO111MODULE"] = "off"
         go_path_candidates = [
-            r"C:\Users\Towshi\scoop\shims",
+            os.path.join(os.path.expanduser("~"), "scoop", "shims"),
             r"C:\Program Files\Go\bin",
             r"C:\Go\bin",
         ]
@@ -868,6 +881,9 @@ def pack_single_file(args):
         gate_held = gate.acquire(est_mb)
 
     try:
+        if _cancel_event.is_set():
+            return False, "Cancelled"
+
         # cwd = packer binary's directory. Hyperion (v1.2 and v2.3.1) shells out
         # to Fasm\FASM.EXE with relative paths under Src\FasmContainer32\, so it
         # MUST run from its own dir or it fails with "Could not open output file
@@ -878,11 +894,8 @@ def pack_single_file(args):
         # DEBUG: Uncomment the next line to see exactly what runs
         # print(f"DEBUG EXECUTING: {command_list}")
 
-        result = subprocess.run(
+        result = _run_command(
             command_list,
-            shell=False,
-            check=True,
-            capture_output=True,
             text=True,
             encoding="mbcs" if os.name == "nt" else "utf-8",
             errors="replace",
@@ -912,6 +925,8 @@ def pack_single_file(args):
         )
 
         if produced:
+            if not is_pe_file(produced):
+                return False, "Failed (Output is not a valid PE file)"
             _move_into_place(produced, dst_path)
 
         if os.path.exists(dst_path):
@@ -941,7 +956,7 @@ def pack_single_file(args):
         # success_by_hash in PACKER_SETTINGS tells us to fall back to a
         # staged-input hash comparison.
         if _maybe_success_by_hash(
-            pk_settings, packer_bin, staged_pre_hash, staging_out, dst_path,
+            pk_settings, staged_pre_hash, staging_out, dst_path,
             output_behavior,
         ):
             accepted, gate_msg = _apply_sha_gate(
@@ -960,7 +975,7 @@ def pack_single_file(args):
         out = e.stdout.strip() if e.stdout else ""
         err = e.stderr.strip() if e.stderr else ""
         if _maybe_success_by_hash(
-            pk_settings, packer_bin, staged_pre_hash, staging_out, dst_path,
+            pk_settings, staged_pre_hash, staging_out, dst_path,
             output_behavior,
         ):
             accepted, gate_msg = _apply_sha_gate(
@@ -977,7 +992,7 @@ def pack_single_file(args):
 
     except Exception as e:
         if _maybe_success_by_hash(
-            pk_settings, packer_bin, staged_pre_hash, staging_out, dst_path,
+            pk_settings, staged_pre_hash, staging_out, dst_path,
             output_behavior,
         ):
             accepted, gate_msg = _apply_sha_gate(
@@ -996,10 +1011,8 @@ def pack_single_file(args):
         if gate is not None and gate_held:
             gate.release(gate_held)
         # Clean artifacts that live OUTSIDE local_temp (which the caller wipes
-        # per test case): the CWD fallback drop and dependency staging files.
+        # per test case): the CWD fallback drop.
         _silent_remove(cwd_suffix_output)
-        for leftover in temp_files_to_clean:
-            _silent_remove(leftover)
 
 
 def run_packing(
@@ -1036,13 +1049,13 @@ def run_packing(
     # precedence over the packer's wsl_workers default; falls back to that
     # default if neither the override nor --workers exceeds the floor.
     wsl_workers_default = pk_settings.get("wsl_workers")
-    if wsl_workers is not None:
+    if wsl_workers is not None and wsl_workers_default is not None:
         workers = wsl_workers
         print(
             f"[*] {packer_name_input} wsl_workers override: {workers} "
             f"(packer cap={pk_settings.get('max_workers')})"
         )
-    elif wsl_workers_default is not None and workers < wsl_workers_default:
+    elif wsl_workers_default is not None:
         print(
             f"[*] {packer_name_input} defaulting to wsl_workers={wsl_workers_default} "
             f"(use --wsl-workers N to override; cap={pk_settings.get('max_workers')})"
@@ -1195,6 +1208,8 @@ def run_packing(
 
             vlog(f"\n--- Case: {test_id} (Workers: {workers}) ---")
 
+            output_names = assign_output_names(targets)
+
             jobs = []
             for src in targets:
                 jobs.append(
@@ -1212,6 +1227,7 @@ def run_packing(
                         packer_name_input,
                         sha_gate,
                         packer_dir_name,
+                        output_names[src],
                     )
                 )
 
@@ -1219,8 +1235,8 @@ def run_packing(
             skipped_count = 0
             failed_count = 0
 
-            try:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+                try:
                     future_to_file = {
                         executor.submit(pack_single_file, job): job[0] for job in jobs
                     }
@@ -1249,10 +1265,11 @@ def run_packing(
                                 tqdm.write(f"[x] Exception processing {fname}: {exc}")
 
                             pbar.update(1)
-            except KeyboardInterrupt:
-                _cancel_event.set()
-                tqdm.write("\n[!] Interrupted — cancelling remaining jobs...")
-                raise
+                except KeyboardInterrupt:
+                    _cancel_event.set()
+                    executor.shutdown(wait=False, cancel_futures=True)
+                    tqdm.write("\n[!] Interrupted — cancelling remaining jobs...")
+                    raise
 
             tqdm.write(f"    Result: {success_count}/{len(targets)} packed.")
 
