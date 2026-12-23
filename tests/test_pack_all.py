@@ -140,13 +140,17 @@ def test_only_one_run_at_a_time(project):
 def test_real_runners_accept_the_options(monkeypatch, gui, tmp_path):
     from utils import packer_runner
 
-    seen = {}
+    seen, opened = {}, []
+    (tmp_path / "benign_sources" / "x86").mkdir(parents=True)
+    for name in ("PACKED_OUTPUT_DIR", "BENIGN_SOURCE_DIR"):
+        monkeypatch.setattr(packer_runner, name, getattr(packer_runner, name))
     monkeypatch.setattr(main, "ROOT", tmp_path)
     monkeypatch.setattr(main, "_run_stage", lambda name, command, report: seen.update(
         {name[:3]: command}) or {"exit_code": 0, "interrupted": False, "complete": True, "rows": []})
     assert main.main(["pack-all"]) == 0
 
-    def stop(*_a, **_k):
+    def stop(root, **_k):
+        opened.append(str(root))
         raise OSError("stop here")
 
     monkeypatch.setattr(packer_runner, "ShaGate", stop)
@@ -157,6 +161,7 @@ def test_real_runners_accept_the_options(monkeypatch, gui, tmp_path):
     monkeypatch.setattr(gui, "ShaGate", stop)
     monkeypatch.setattr(sys, "argv", seen["GUI"][1:])
     assert gui.main() == 2
+    assert opened == [str(tmp_path / "packed_sources")] * 2
 
 
 def test_a_size_report_ends_the_run_and_never_changes_the_exit_code(project, capsys):
@@ -168,3 +173,17 @@ def test_a_size_report_ends_the_run_and_never_changes_the_exit_code(project, cap
     assert project.run({"rows": [row("upx", 1)]}, {"rows": [row("mew", 1)]})[0] == 0
     assert "Size report:" in capsys.readouterr().out
     assert "payload_unknown" in (project.audit / "size_report.csv").read_text()
+
+
+def test_other_folders_are_passed_to_both_stages(project, tmp_path):
+    packed, benign = tmp_path / "disk" / "packed_v2", tmp_path / "originals"
+    (project.root / "plan.json").write_text(json.dumps(
+        {s: {"rows": [row(s, 1)], "complete": True, "code": 0} for s in ("CLI", "GUI")}))
+    assert main.main(["pack-all", "--packed-root", str(packed), "--benign-dir", str(benign)]) == 0
+    for line in (project.root / "calls.jsonl").read_text().splitlines():
+        stage, args = json.loads(line)
+        assert args[args.index("--packed-root") + 1] == str(packed)
+        option = "--benign-dir" if stage == "CLI" else "--source-dir"
+        assert args[args.index(option) + 1] == str(benign)
+    assert (packed / "_audit" / "pack_all_summary.json").exists()
+    assert not project.audit.exists()

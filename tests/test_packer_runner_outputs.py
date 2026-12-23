@@ -348,3 +348,15 @@ def test_amber_v2_modes_without_a_working_packed_exe_are_not_run():
                  if c["packer_name"] == "amber_v2.0"]
     assert len(templates) == 3
     assert not any({"-r", "-reflective", "-s", "-scrape", "-iat"} & set(t) for t in templates)
+
+
+def test_wsl_jobs_stage_outside_a_disk_that_is_mounted_in_a_folder(tmp_path, monkeypatch):
+    disk = tmp_path / "disk"
+    out = str(disk / "packed" / "pezor_1" / "T1")
+    real = pr.os.path.ismount
+    assert pr.staging_dir(out, for_wsl=False).startswith(out)
+    monkeypatch.setattr(pr.os.path, "ismount", lambda p: p == str(disk) or real(p))
+    assert pr.staging_dir(out).startswith(out)
+    staged = pr.staging_dir(out, for_wsl=True)
+    assert staged.startswith(pr.os.path.join(pr.PROJECT_ROOT, "_temp_build"))
+    assert staged != pr.staging_dir(out + "2", for_wsl=True)

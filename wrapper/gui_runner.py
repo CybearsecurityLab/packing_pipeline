@@ -168,6 +168,7 @@ class GUIWrapperRunner:
         main_dir: str,
         yaml_path: str,
         sha_gate: ShaGate,
+        packed_root: Optional[str] = None,
     ):
         """
         Initialize the GUI Wrapper Runner
@@ -177,11 +178,13 @@ class GUIWrapperRunner:
             main_dir: Main project directory
             yaml_path: Path to packer_corpus.yaml
             sha_gate: The gate every sample is published through.
+            packed_root: Corpus folder (default: main_dir/packed_sources)
         """
         if sha_gate is None:
             raise GateError("GUIWrapperRunner needs a SHA gate")
         self.source_dir = Path(source_dir).resolve()
         self.main_dir = Path(main_dir).resolve()
+        self.packed_root = Path(packed_root or self.main_dir / "packed_sources").resolve()
         self.yaml_path = Path(yaml_path).resolve()
         self.sha_gate = sha_gate
         self.last_job_rejected = False
@@ -239,7 +242,7 @@ class GUIWrapperRunner:
             Path: Output directory (e.g., main_dir/packed_sources/asm_guard_2.9.4)
         """
         dir_name = self.get_packer_directory_name(packer_name)
-        output_dir = self.main_dir / "packed_sources" / dir_name
+        output_dir = self.packed_root / dir_name
         output_dir.mkdir(parents=True, exist_ok=True)
         return output_dir
 
@@ -1880,7 +1883,7 @@ class GUIWrapperRunner:
 
         # Persist to packed_sources, overwriting any previous report.
         try:
-            out_dir = self.main_dir / "packed_sources"
+            out_dir = self.packed_root
             out_dir.mkdir(parents=True, exist_ok=True)
             report_path = out_dir / "gui_packing_report.txt"
             with open(report_path, "w", encoding="utf-8") as f:
@@ -2016,6 +2019,13 @@ Examples:
     )
 
     parser.add_argument(
+        "--packed-root",
+        type=str,
+        default=None,
+        help="Corpus folder to write (default: ../packed_sources)",
+    )
+
+    parser.add_argument(
         "--file",
         type=str,
         default=None,
@@ -2128,7 +2138,8 @@ Examples:
 
     # Output directory (if specified via CLI)
     output_dir = Path(args.output_dir).resolve() if args.output_dir else None
-    if output_dir is not None and output_dir == (main_dir / "packed_sources").resolve():
+    packed_root = Path(args.packed_root or main_dir / "packed_sources").resolve()
+    if output_dir is not None and output_dir == packed_root:
         parser.error(
             "--output-dir must not be the packed_sources root: every packer would "
             "write flat into it, so samples lose their packer attribution and "
@@ -2180,15 +2191,15 @@ Examples:
     elif multi_run:
         print(f"Packers: {', '.join(packers_to_run)}")
     else:
-        print(f"Output directory: ../packed_sources/{packers_to_run[0]}/ (default)")
+        print(f"Output directory: {packed_root / packers_to_run[0]} (default)")
 
     # Instantiate the SHA gate once for the entire --packer all run so
     # state (input SHAs, published output SHAs) is shared across every
     # GUI packer in this process.
-    packed_root = main_dir / "packed_sources"
     try:
         sha_gate = ShaGate(
-            packed_root, pipeline="gui", skip_rejected_since=args.skip_rejected_since
+            packed_root, pipeline="gui", benign_dir=source_dir,
+            skip_rejected_since=args.skip_rejected_since,
         )
     except Exception as e:
         print(f"[ERROR] SHA gate failed to open, nothing was packed: {type(e).__name__}: {e}")
@@ -2212,6 +2223,7 @@ def _run(args, sha_gate, packers_to_run, source_dir, output_dir, main_dir, yaml_
             main_dir=str(main_dir),
             yaml_path=str(yaml_path),
             sha_gate=sha_gate,
+            packed_root=args.packed_root,
         )
         runner.report_json = args.report_json
 

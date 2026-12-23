@@ -1,4 +1,8 @@
-"""Entry point: `main.py pack-all` runs every CLI packer, then every GUI packer."""
+"""Entry point.
+
+`main.py pack-all` runs every CLI packer, then every GUI packer.
+`main.py copy-corpus` copies the result elsewhere and checks every copy.
+"""
 
 from __future__ import annotations
 
@@ -10,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from utils import size_report
+from utils.corpus_copy import CopyRefused, CorpusCopy
 from utils.sha_gate import GateError, file_lock
 
 ROOT = Path(__file__).resolve().parent
@@ -77,7 +82,9 @@ def _print_summary(rows: list[dict], stages: dict[str, dict]) -> None:
 
 
 def pack_all(args: argparse.Namespace) -> int:
-    audit_dir = ROOT / "packed_sources" / "_audit"
+    args.packed_root = Path(args.packed_root or ROOT / "packed_sources").resolve()
+    args.benign_dir = Path(args.benign_dir or ROOT / "benign_sources" / "x86").resolve()
+    audit_dir = args.packed_root / "_audit"
     audit_dir.mkdir(parents=True, exist_ok=True)
     try:
         with file_lock(audit_dir / "pack_all.lock", 0):
@@ -105,9 +112,11 @@ def _pack_all(args: argparse.Namespace, audit_dir: Path) -> int:
         "--mem-budget-mb", str(args.mem_budget_mb),
         "--skip-rejected-since", started, "--report-json", str(cli_report),
     ]
+    cli += ["--packed-root", str(args.packed_root), "--benign-dir", str(args.benign_dir)]
     gui = [
         sys.executable, str(ROOT / "wrapper" / "gui_runner.py"), "--packer", "all",
         "--skip-rejected-since", started, "--report-json", str(gui_report),
+        "--packed-root", str(args.packed_root), "--source-dir", str(args.benign_dir),
     ]
 
     stages = {"CLI": _run_stage("CLI packers", cli, cli_report)}
@@ -123,7 +132,7 @@ def _pack_all(args: argparse.Namespace, audit_dir: Path) -> int:
                    ensure_ascii=False, indent=1),
         encoding="utf-8")
     print(f"Summary: {summary_path}")
-    _report_sizes(audit_dir)
+    _report_sizes(audit_dir, args.packed_root, args.benign_dir)
     if not complete:
         print("Run the same command again to continue.")
         return 130 if any(s["interrupted"] for s in stages.values()) else 2
@@ -132,11 +141,10 @@ def _pack_all(args: argparse.Namespace, audit_dir: Path) -> int:
     return 1 if any(r["failed"] or r["rejected"] or r["notes"] for r in rows) else 0
 
 
-def _report_sizes(audit_dir: Path) -> None:
+def _report_sizes(audit_dir: Path, packed_root: Path, benign_dir: Path) -> None:
     """List outputs with a suspicious size. Never changes the exit code."""
-    benign_dir = ROOT / "benign_sources" / "x86"
     try:
-        samples = list(size_report.examine(ROOT / "packed_sources", benign_dir))
+        samples = list(size_report.examine(packed_root, benign_dir))
         csv_path = audit_dir / "size_report.csv"
         size_report.write_csv(csv_path, samples)
         print("\nOutput size compared with the payload (1.000 = same size)")
@@ -144,6 +152,33 @@ def _report_sizes(audit_dir: Path) -> None:
         print(f"Size report: {csv_path}")
     except Exception as e:
         print(f"[!] No size report: {type(e).__name__}: {e}")
+
+
+def copy_corpus(args: argparse.Namespace) -> int:
+    source = Path(args.source).resolve()
+    if not (source / "_audit" / "published_shas.jsonl").is_file():
+        print(f"[!] {source} is not a packed corpus.")
+        return 2
+    try:
+        with file_lock(source / "_audit" / "pack_all.lock", 0):
+            report = CorpusCopy(source, args.target).run(args.workers, args.verify)
+    except GateError:
+        print("[!] A pack-all or copy run is active on this corpus.")
+        return 2
+    except (CopyRefused, OSError) as e:
+        print(f"[!] Copy stopped: {e}")
+        return 2
+    for problem in report["problems"][:50]:
+        print(f"[{problem['status']}] {problem['path']}: {problem['detail']}")
+    if len(report["problems"]) > 50:
+        print(f"... {len(report['problems']) - 50} more in _audit/copy_report.json")
+    if report["only_at_target"]:
+        print(f"[!] {len(report['only_at_target'])} files exist only at the target.")
+    print(f"{report['files']} files: " + ", ".join(
+        f"{n} {status}" for status, n in sorted(report["counts"].items())))
+    print("Every file at the target has the published SHA-256." if report["complete"]
+          else "The copy is NOT complete. Run the same command again to continue.")
+    return 0 if report["complete"] else 1
 
 
 def _positive(text: str) -> int:
@@ -164,7 +199,17 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument(
         "--mem-budget-mb", type=_positive, default=6500,
         help="Estimated RAM all parallel CLI jobs may use together.")
+    p.add_argument("--packed-root", help="Corpus folder to write (default: packed_sources).")
+    p.add_argument("--benign-dir", help="Originals to pack (default: benign_sources/x86).")
     p.set_defaults(func=pack_all)
+    p = commands.add_parser(
+        "copy-corpus", help="Copy a packed corpus, for example to the NAS, and check every copy.")
+    p.add_argument("source")
+    p.add_argument("target", help="An empty folder or an earlier copy of the same corpus.")
+    p.add_argument("--workers", type=_positive, default=4)
+    p.add_argument("--verify", action="store_true",
+                   help="Read every file at the target again, also those copied earlier.")
+    p.set_defaults(func=copy_corpus)
     args = parser.parse_args(argv)
     return args.func(args)
 

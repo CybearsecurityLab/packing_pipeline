@@ -221,6 +221,17 @@ uv run python main.py pack-all --workers 4 --wsl-workers 2 --mem-budget-mb 6500
 
 This runs every CLI packer with parallel workers, then every GUI packer one file at a time. A failing file or packer does not stop the rest. Stop it with Ctrl+C and run the same command again to continue: existing samples and jobs the gate already rejected in this run are skipped, failed jobs are retried. The summary per packer is printed and written to `packed_sources/_audit/pack_all_summary.json`. It counts `Rejected` (the packer wrote a file, the SHA gate refused it) apart from `Failed` (the packer produced nothing usable). Both make the exit code 1.
 
+To pack another set of originals into another folder or disk, add `--benign-dir` and `--packed-root`. Working files stay on the disk of `--packed-root`. The disk may be mounted in a folder instead of a drive letter; WSL cannot open such a folder, so WSL packers then work in `_temp_build/` of the project and the gate copies their output over and checks its SHA-256.
+
+`copy-corpus` copies a finished corpus and checks every copy:
+
+```bash
+uv run python main.py pack-all --benign-dir benign_sources/x86_216 --packed-root "C:\packed_disk\packed_v2"
+uv run python main.py copy-corpus "C:\packed_disk\packed_v2" "\\server\share\benign_packed_v2"
+```
+
+Each file is written as `.part`, read back without the file cache, compared with the SHA-256 the gate published and then renamed. The target must be empty or an earlier copy of the same corpus. Nothing there is overwritten or deleted, except the copied reports in `_audit/`. Run the same command again to continue; `--verify` reads all files at the target again. The exit code is 0 only when every file is there with the right SHA-256.
+
 ## Phase 4: Empirical Type I–VI collection
 
 Type I–VI labels are assigned empirically from real dynamic traces. A label is

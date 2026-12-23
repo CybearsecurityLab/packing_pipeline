@@ -541,6 +541,29 @@ def to_wsl_path(win_path):
     return abs_path.replace("\\", "/")
 
 
+def _behind_mounted_folder(path):
+    """True if ``path`` is on a volume mounted in a folder such as C:\\disk.
+
+    WSL reaches only drive letters: such a folder is an I/O error below /mnt/c.
+    """
+    path = os.path.abspath(path)
+    while not os.path.ismount(path):
+        path = os.path.dirname(path)
+    return os.path.dirname(path) != path
+
+
+def staging_dir(output_dir, for_wsl=False):
+    """Folder for the working files of the jobs that publish into ``output_dir``."""
+    if for_wsl and _behind_mounted_folder(output_dir):
+        key = hashlib.sha256(os.path.abspath(output_dir).lower().encode()).hexdigest()[:12]
+        return os.path.join(PROJECT_ROOT, "_temp_build", key)
+    return os.path.join(output_dir, "_temp_build")
+
+
+def _is_wsl(cmd_template):
+    return cmd_template.split()[:1] == ["wsl"]
+
+
 def _definition(config, packer_name):
     return next(
         (
@@ -715,7 +738,7 @@ def _pack(args, names, publish, sha_gate):
     # "Batch File Split & Join" backgrounds the command at '&' (exit 127);
     # "Rocks'n'Diamonds" has its quotes eaten by bash -> "RocksnDiamonds", a path
     # that doesn't exist -> broken symlink / donut "File not found".
-    local_temp = os.path.join(output_dir, "_temp_build", stem)
+    local_temp = os.path.join(staging_dir(output_dir, _is_wsl(cmd_template)), stem)
     try:
         retry_locked(shutil.rmtree, local_temp)
     except OSError:
@@ -1365,7 +1388,7 @@ def run_packing(
                         raise
             finally:
                 # Clean up _temp_build directory
-                temp_build_dir = os.path.join(output_dir, "_temp_build")
+                temp_build_dir = staging_dir(output_dir, _is_wsl(test_case["cli_template"]))
                 if os.path.exists(temp_build_dir):
                     try:
                         retry_locked(shutil.rmtree, temp_build_dir)
@@ -1502,7 +1525,7 @@ def print_final_report(rows):
 
 
 def main():
-    global VERBOSE
+    global VERBOSE, PACKED_OUTPUT_DIR, BENIGN_SOURCE_DIR
     parser = argparse.ArgumentParser(description="Multi-threaded packer runner.")
     parser.add_argument(
         "packer_names",
@@ -1550,6 +1573,15 @@ def main():
         "lowers the PEzor budget when smaller.",
     )
     parser.add_argument(
+        "--packed-root", metavar="DIR", default=PACKED_OUTPUT_DIR,
+        help="Corpus folder to write (default: packed_sources).",
+    )
+    parser.add_argument(
+        "--benign-dir", metavar="DIR",
+        default=os.path.join(BENIGN_SOURCE_DIR, "x86"),
+        help="Folder with the originals (default: benign_sources/x86).",
+    )
+    parser.add_argument(
         "--skip-rejected-since",
         metavar="UTC_TIMESTAMP",
         help="Do not repeat jobs the SHA gate rejected since this time.",
@@ -1567,6 +1599,12 @@ def main():
 
     args = parser.parse_args()
     VERBOSE = args.verbose
+    PACKED_OUTPUT_DIR = os.path.abspath(args.packed_root)
+    benign_dir = os.path.abspath(args.benign_dir)
+    if not os.path.isdir(benign_dir):
+        parser.error(f"no such folder: {benign_dir}")
+    BENIGN_SOURCE_DIR, benign_name = os.path.split(benign_dir)
+    ARCH_MAP["PE32"] = [benign_name]
     main_config = load_yaml(YAML_CONFIG_FILE)
 
     all_defs = main_config.get("definitions", [])
@@ -1613,6 +1651,7 @@ def main():
         sha_gate = ShaGate(
             PACKED_OUTPUT_DIR,
             pipeline="cli",
+            benign_dir=benign_dir,
             hash_workers=args.workers,
             skip_rejected_since=args.skip_rejected_since,
         )
