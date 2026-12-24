@@ -4,9 +4,7 @@ WinUpack GUI Automation Wrapper - Using Base GUI Wrapper
 
 import time
 from pathlib import Path
-from base_gui import BaseGUI, activate_window
-import pyautogui
-import pyperclip
+from base_gui import BaseGUI
 import traceback
 
 
@@ -17,6 +15,8 @@ class WinUpack(BaseGUI):
     WinUpack is a GUI frontend for the Upack PE compressor.
     Output behavior is in-place (modifies the input file directly).
     """
+
+    DIRECT = True
 
     def __init__(self, yaml_path, main_dir):
         """Initialize WinUpack wrapper"""
@@ -44,16 +44,12 @@ class WinUpack(BaseGUI):
         self.release_input()
         timeout = self.EXTRA_LONG_TIMEOUT
         input_path = Path(input_file_path)
-        check_interval = self.LONG_TIMEOUT
+        check_interval = self.CHECK_INTERVAL
 
-        required_stable_checks = 5
         stable_count = 0
 
         print("\n[INFO] Waiting for packing to complete...")
         print(f"[INFO] Watching: {input_path}")
-        print(
-            f"[INFO] Stability Requirement: {required_stable_checks} consecutive unlocked checks"
-        )
         print(f"[INFO] Interval: {check_interval}s | Timeout: {timeout}s")
 
         start_time = time.time()
@@ -77,10 +73,10 @@ class WinUpack(BaseGUI):
                 else:
                     stable_count += 1
                     print(
-                        f"  [{elapsed}s] File unlocked. Verification {stable_count}/{required_stable_checks}..."
+                        f"  [{elapsed}s] File unlocked. Verification {stable_count}..."
                     )
 
-                    if stable_count >= required_stable_checks:
+                    if self.is_done(input_path, stable_count):
                         print(
                             f"\n[SUCCESS] Packing complete and verified stable! ({elapsed}s)"
                         )
@@ -91,6 +87,8 @@ class WinUpack(BaseGUI):
                 print(f"  [{elapsed}s] File not found, waiting...")
                 stable_count = 0
 
+            if self.is_stuck():
+                return None
             time.sleep(check_interval)
 
         print(f"\n[ERROR] Timeout after {timeout}s waiting for stable packing completion")
@@ -145,32 +143,22 @@ class WinUpack(BaseGUI):
 
             print("\n[SUCCESS] WinUpack opened and centered on monitor 1!")
 
-            # Step 5: Paste the input file path via Ctrl+V
+            # Step 5: Enter the input file path
             if file_path:
                 input_file = Path(file_path).resolve()
                 print(f"\n[INFO] Pasting input file path: {input_file}")
-                if self.window:
-                    activate_window(self.window)
-                time.sleep(0.3)
-                pyperclip.copy(str(input_file))
-                pyautogui.hotkey("ctrl", "v")
-                time.sleep(0.3)
+                if not self.set_text(self.find_control(1001), str(input_file)):
+                    print("[ERROR] The file name field does not take the path")
+                    self.close_application()
+                    return False
                 print("[SUCCESS] Input file path pasted!")
             else:
                 print("[ERROR] No file path provided")
                 self.close_application()
                 return False
 
-            # Step 6: Tab 12 times to reach the Pack button
-            print("\n[INFO] Tabbing 12 times to reach Pack button...")
-            for _ in range(12):
-                pyautogui.press("tab")
-                time.sleep(0.1)
-            print("[SUCCESS] Reached Pack button!")
-
-            # Step 7: Press Enter to trigger packing
-            time.sleep(0.2)
-            pyautogui.press("enter")
+            # Step 6: Start packing
+            self.click_button("Pack!")
             print("[SUCCESS] Pack button pressed!")
 
             # Step 8: Wait for packing to complete (file lock watch)

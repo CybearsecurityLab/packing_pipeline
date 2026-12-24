@@ -278,15 +278,13 @@ class Armadillo(BaseGUI):
         # interact while this one watches its output file.
         self.release_input()
         timeout = self.EXTRA_LONG_TIMEOUT
-        check_interval = self.LONG_TIMEOUT
-        required_stable_checks = 5
+        check_interval = self.CHECK_INTERVAL
         stable_count = 0
 
         file_path = Path(file_path)
 
         print("\n[INFO] Waiting for Armadillo protection to complete...")
         print(f"[INFO] Watching: {file_path}")
-        print(f"[INFO] Stability: {required_stable_checks} consecutive unlocked checks")
         print(f"[INFO] Interval: {check_interval}s | Timeout: {timeout}s")
 
         # Initial buffer — let Armadillo start working
@@ -306,8 +304,8 @@ class Armadillo(BaseGUI):
                     print(f"  [{elapsed}s] Protecting... {current_size:,} bytes")
                 else:
                     stable_count += 1
-                    print(f"  [{elapsed}s] Unlocked. Stability {stable_count}/{required_stable_checks}...")
-                    if stable_count >= required_stable_checks:
+                    print(f"  [{elapsed}s] Unlocked. Stability {stable_count}...")
+                    if self.is_done(file_path, stable_count):
                         print(f"\n[SUCCESS] Protection complete and stable! ({elapsed}s)")
                         print(f"[INFO] Output: {file_path} ({current_size:,} bytes)")
                         return str(file_path)
@@ -315,6 +313,8 @@ class Armadillo(BaseGUI):
                 print(f"  [{elapsed}s] File not yet found, waiting...")
                 stable_count = 0
 
+            if self.is_stuck():
+                return None
             time.sleep(check_interval)
 
         print(f"\n[ERROR] Timeout after {timeout}s waiting for protection to complete")

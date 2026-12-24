@@ -4,10 +4,7 @@ tElock GUI Automation Wrapper - Using Base GUI Wrapper
 
 import time
 from pathlib import Path
-from base_gui import BaseGUI, activate_window
-import pyautogui
-import pyperclip
-import pygetwindow as gw
+from base_gui import BaseGUI
 import traceback
 
 
@@ -24,6 +21,8 @@ class Telock(BaseGUI):
         3. Click "tElock it!" button
         4. Wait for input file lock to release (in-place modification)
     """
+
+    DIRECT = True
 
     def __init__(self, yaml_path, main_dir):
         """Initialize Telock wrapper"""
@@ -47,9 +46,7 @@ class Telock(BaseGUI):
         if not dialog:
             return False
         print(f"[INFO] Confirming tElock prompt: '{dialog.title}'")
-        activate_window(dialog)
-        time.sleep(0.2)
-        pyautogui.press("enter")
+        self.press_enter(dialog)
         time.sleep(0.3)
         return True
 
@@ -85,16 +82,12 @@ class Telock(BaseGUI):
         self.release_input()
         timeout = self.EXTRA_LONG_TIMEOUT
         input_path = Path(input_file_path)
-        check_interval = self.LONG_TIMEOUT
+        check_interval = self.CHECK_INTERVAL
 
-        required_stable_checks = 5
         stable_count = 0
 
         print("\n[INFO] Waiting for packing to complete...")
         print(f"[INFO] Watching: {input_path}")
-        print(
-            f"[INFO] Stability Requirement: {required_stable_checks} consecutive unlocked checks"
-        )
         print(f"[INFO] Interval: {check_interval}s | Timeout: {timeout}s")
 
         start_time = time.time()
@@ -122,10 +115,10 @@ class Telock(BaseGUI):
                 else:
                     stable_count += 1
                     print(
-                        f"  [{elapsed}s] File unlocked. Verification {stable_count}/{required_stable_checks}..."
+                        f"  [{elapsed}s] File unlocked. Verification {stable_count}..."
                     )
 
-                    if stable_count >= required_stable_checks:
+                    if self.is_done(input_path, stable_count):
                         print(
                             f"\n[SUCCESS] Packing complete and verified stable! ({elapsed}s)"
                         )
@@ -136,6 +129,8 @@ class Telock(BaseGUI):
                 print(f"  [{elapsed}s] File not found, waiting...")
                 stable_count = 0
 
+            if self.is_stuck():
+                return None
             time.sleep(check_interval)
 
         print(

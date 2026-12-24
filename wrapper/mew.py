@@ -44,16 +44,12 @@ class Mew(BaseGUI):
         self.release_input()
         timeout = self.EXTRA_LONG_TIMEOUT
         input_path = Path(input_file_path)
-        check_interval = self.LONG_TIMEOUT
+        check_interval = self.CHECK_INTERVAL
 
-        required_stable_checks = 5
         stable_count = 0
 
         print("\n[INFO] Waiting for packing to complete...")
         print(f"[INFO] Watching: {input_path}")
-        print(
-            f"[INFO] Stability Requirement: {required_stable_checks} consecutive unlocked checks"
-        )
         print(f"[INFO] Interval: {check_interval}s | Timeout: {timeout}s")
 
         start_time = time.time()
@@ -77,10 +73,10 @@ class Mew(BaseGUI):
                 else:
                     stable_count += 1
                     print(
-                        f"  [{elapsed}s] File unlocked. Verification {stable_count}/{required_stable_checks}..."
+                        f"  [{elapsed}s] File unlocked. Verification {stable_count}..."
                     )
 
-                    if stable_count >= required_stable_checks:
+                    if self.is_done(input_path, stable_count):
                         print(
                             f"\n[SUCCESS] Packing complete and verified stable! ({elapsed}s)"
                         )
@@ -91,6 +87,8 @@ class Mew(BaseGUI):
                 print(f"  [{elapsed}s] File not found, waiting...")
                 stable_count = 0
 
+            if self.is_stuck():
+                return None
             time.sleep(check_interval)
 
         print(f"\n[ERROR] Timeout after {timeout}s waiting for stable packing completion")

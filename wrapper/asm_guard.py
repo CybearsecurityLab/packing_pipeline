@@ -499,15 +499,11 @@ class AsmGuard(BaseGUI):
         protected_path = input_path.parent / protected_name
 
         # Stability settings
-        required_stable_checks = 5
         stable_count = 0
-        check_interval = self.LONG_TIMEOUT
+        check_interval = self.CHECK_INTERVAL
 
         print("\n[INFO] Waiting for protection to complete...")
         print(f"[INFO] Watching for: {protected_path}")
-        print(
-            f"[INFO] Stability Requirement: {required_stable_checks} consecutive unlocked checks"
-        )
         print(f"[INFO] Interval: {check_interval}s | Timeout: {timeout}s")
 
         start_time = time.time()
@@ -534,10 +530,10 @@ class AsmGuard(BaseGUI):
                     # File is unlocked; increment stability counter
                     stable_count += 1
                     print(
-                        f"  [{elapsed}s] File unlocked. Verification {stable_count}/{required_stable_checks}..."
+                        f"  [{elapsed}s] File unlocked. Verification {stable_count}..."
                     )
 
-                    if stable_count >= required_stable_checks:
+                    if self.is_done(protected_path, stable_count):
                         print(
                             f"\n[SUCCESS] Protection complete and verified stable! ({elapsed}s)"
                         )
@@ -556,6 +552,8 @@ class AsmGuard(BaseGUI):
                 )
                 stable_count = 0
 
+            if self.is_stuck():
+                return None
             time.sleep(check_interval)
 
         # Timeout reached

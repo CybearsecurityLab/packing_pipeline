@@ -8,7 +8,7 @@ from pathlib import Path
 import pygetwindow as gw
 import win32gui
 import win32process
-from base_gui import BaseGUI, _sha256_file, activate_window
+from base_gui import BaseGUI, _sha256_file, enum_windows
 
 
 MAIN_WINDOW = "PELock Demo"
@@ -28,7 +28,8 @@ class PELock(BaseGUI):
         5. Close the application
     """
 
-    WAIT_DURATION = 60  # seconds
+    DIRECT = True
+
     DEMO_BOX_SECONDS = 8  # the box normally closes by itself
 
     # Extra file picker patterns PELock may use
@@ -57,7 +58,7 @@ class PELock(BaseGUI):
                 found.append(hwnd)
             return True
 
-        win32gui.EnumWindows(collect, None)
+        enum_windows(collect)
         return found[0] if found else None
 
     def wait_until_usable(self, timeout=60):
@@ -66,7 +67,6 @@ class PELock(BaseGUI):
         A modal demo box keeps it disabled at first. Keys go only to a window of
         PELock: a blind Enter opened the Start menu when the taskbar had focus.
         """
-        import pyautogui
 
         deadline = time.time() + timeout
         close_box_at = None
@@ -75,8 +75,7 @@ class PELock(BaseGUI):
             box = self._own_window(DEMO_BOX)
             main = self._own_window(MAIN_WINDOW)
             if picker:
-                activate_window(gw.Win32Window(picker))
-                pyautogui.press("enter")
+                self.press_enter(gw.Win32Window(picker))
             elif box:
                 close_box_at = close_box_at or time.time() + self.DEMO_BOX_SECONDS
                 if time.time() >= close_box_at:
@@ -96,7 +95,7 @@ class PELock(BaseGUI):
     def wait_for_protection_complete(self, input_file: Path, sha_before: str) -> str | None:
         """Release the input lock and watch until PELock modifies and releases the file."""
         self.release_input()
-        deadline = time.time() + max(self.WAIT_DURATION, self.EXTRA_LONG_TIMEOUT)
+        deadline = time.time() + self.EXTRA_LONG_TIMEOUT
         check_interval = 3
         required_stable = 3
         stable = 0
@@ -120,12 +119,10 @@ class PELock(BaseGUI):
                     print(f"  [{elapsed}s] PELock exited without modifying the file")
                     self.last_error = "PELock exited without modifying the file"
                     return None
-                elif elapsed >= self.WAIT_DURATION:
-                    print(f"  [{elapsed}s] File unchanged after {self.WAIT_DURATION}s")
-                    self.last_error = f"PELock left file unchanged after {self.WAIT_DURATION}s"
-                    return None
             else:
                 stable = 0
+            if not changed and self.is_stuck():
+                return None
             time.sleep(check_interval)
         self.last_error = f"PELock timed out after {int(time.time() - start)}s"
         return None

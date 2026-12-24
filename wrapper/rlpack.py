@@ -4,12 +4,8 @@ RLPack GUI Automation Wrapper - Using Base GUI Wrapper
 
 import time
 from pathlib import Path
-from base_gui import BaseGUI, activate_window
-import pyautogui
+from base_gui import BaseGUI
 import traceback
-import win32gui
-import win32process
-import win32api
 
 
 class RLPack(BaseGUI):
@@ -19,6 +15,8 @@ class RLPack(BaseGUI):
     RLPack is a compressing executable protector by ap0x.
     Output behavior is explicit (creates a separate output file).
     """
+
+    DIRECT = True
 
     def __init__(self, yaml_path, main_dir):
         """Initialize RLPack wrapper"""
@@ -45,16 +43,12 @@ class RLPack(BaseGUI):
         self.release_input()
         timeout = self.EXTRA_LONG_TIMEOUT
         input_path = Path(input_file_path)
-        check_interval = self.LONG_TIMEOUT
+        check_interval = self.CHECK_INTERVAL
 
-        required_stable_checks = 5
         stable_count = 0
 
         print("\n[INFO] Waiting for packing to complete...")
         print(f"[INFO] Watching: {input_path}")
-        print(
-            f"[INFO] Stability Requirement: {required_stable_checks} consecutive unlocked checks"
-        )
         print(f"[INFO] Interval: {check_interval}s | Timeout: {timeout}s")
 
         start_time = time.time()
@@ -78,10 +72,10 @@ class RLPack(BaseGUI):
                 else:
                     stable_count += 1
                     print(
-                        f"  [{elapsed}s] File unlocked. Verification {stable_count}/{required_stable_checks}..."
+                        f"  [{elapsed}s] File unlocked. Verification {stable_count}..."
                     )
 
-                    if stable_count >= required_stable_checks:
+                    if self.is_done(input_path, stable_count):
                         print(
                             f"\n[SUCCESS] Packing complete and verified stable! ({elapsed}s)"
                         )
@@ -92,6 +86,8 @@ class RLPack(BaseGUI):
                 print(f"  [{elapsed}s] File not found, waiting...")
                 stable_count = 0
 
+            if self.is_stuck():
+                return None
             time.sleep(check_interval)
 
         print(
@@ -147,28 +143,8 @@ class RLPack(BaseGUI):
             self.center_window_on_monitor(monitor_number=1)
             time.sleep(0.5)
 
-            # Step 6: Focus window and move cursor off any screen corner via
-            # win32api (bypasses pyautogui's fail-safe) before keyboard nav.
-            activate_window(self.window)
-            time.sleep(0.3)
-            win32api.SetCursorPos(
-                (
-                    self.window.left + self.window.width // 2,
-                    self.window.top + self.window.height // 2,
-                )
-            )
-            time.sleep(0.2)
-
-            # Step 7: Tab twice to reach the file browse button
-            print("\n[INFO] Navigating to browse button (Tab x2)...")
-            pyautogui.press("tab")
-            time.sleep(0.2)
-            pyautogui.press("tab")
-            time.sleep(0.2)
-
-            # Step 7: Press Enter to open Windows Explorer file picker
-            print("[INFO] Opening file picker...")
-            pyautogui.press("enter")
+            # Step 6: Open the file picker
+            self.click_button("Browse")
             time.sleep(1)
 
             # Step 8: Paste file path into the file picker
@@ -179,16 +155,8 @@ class RLPack(BaseGUI):
                     self.close_application()
                     return False
 
-                # Step 9: Tab 14 times to reach the Pack button
-                print("\n[INFO] Navigating to Pack button (Tab x14)...")
-                for _ in range(13):
-                    pyautogui.press("tab")
-                    time.sleep(0.1)
-
-                # Step 10: Press Enter to start packing
-                print("[INFO] Starting packing process...")
-                pyautogui.press("enter")
-                time.sleep(0.5)
+                # Step 9: Start packing
+                self.click_button("Pack")
                 print("[INFO] Pack button pressed!")
 
                 # Step 11: Wait for packing to complete (file lock watch)

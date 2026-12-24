@@ -5,7 +5,7 @@ NSpack GUI Automation Wrapper
 import time
 import traceback
 from pathlib import Path
-from base_gui import BaseGUI
+from base_gui import BaseGUI, enum_windows
 import win32gui
 import win32process
 import pygetwindow as gw
@@ -23,6 +23,8 @@ class NSpack(BaseGUI):
     6. Watch file for lock release (packing complete)
     7. Move output, close application
     """
+
+    DIRECT = True
 
     def __init__(self, yaml_path, main_dir):
         super().__init__(yaml_path, main_dir)
@@ -55,7 +57,7 @@ class NSpack(BaseGUI):
                 found[0] = (hwnd, title)
                 return False  # stop on first match
 
-            win32gui.EnumWindows(_check, None)
+            enum_windows(_check)
 
             if found[0]:
                 hwnd, title = found[0]
@@ -79,19 +81,16 @@ class NSpack(BaseGUI):
         self.release_input()
         timeout = self.EXTRA_LONG_TIMEOUT
         input_path = Path(input_file_path)
-        check_interval = self.LONG_TIMEOUT
-        required_stable_checks = 5
+        check_interval = self.CHECK_INTERVAL
         stable_count = 0
 
         print("\n[INFO] Waiting for packing to complete...")
         print(f"[INFO] Watching: {input_path}")
-        print(f"[INFO] Stability requirement: {required_stable_checks} consecutive unlocked checks")
         print(f"[INFO] Interval: {check_interval}s | Timeout: {timeout}s")
 
         start_time = time.time()
         time.sleep(10)
         missing_count = 0
-        max_missing_checks = 6
 
         while time.time() - start_time < timeout:
             elapsed = int(time.time() - start_time)
@@ -113,20 +112,22 @@ class NSpack(BaseGUI):
                     print(f"  [{elapsed}s] Packing... {current_size:,} bytes")
                 else:
                     stable_count += 1
-                    print(f"  [{elapsed}s] File unlocked. Verification {stable_count}/{required_stable_checks}...")
-                    if stable_count >= required_stable_checks:
+                    print(f"  [{elapsed}s] File unlocked. Verification {stable_count}...")
+                    if self.is_done(input_path, stable_count):
                         print(f"\n[SUCCESS] Packing complete and verified stable! ({elapsed}s)")
                         print(f"[INFO] Output file: {input_path}")
                         print(f"[INFO] Final size: {current_size:,} bytes")
                         return str(input_path)
             else:
                 missing_count += 1
-                print(f"  [{elapsed}s] File not found ({missing_count}/{max_missing_checks}), waiting...")
+                print(f"  [{elapsed}s] File not found ({missing_count}), waiting...")
                 stable_count = 0
-                if missing_count >= max_missing_checks:
-                    print(f"\n[ERROR] Input file missing for ~{missing_count * check_interval}s — packer likely crashed; aborting.")
+                if self.is_stuck():
+                    print(f"\n[ERROR] Input file missing; aborting.")
                     return None
 
+            if self.is_stuck():
+                return None
             time.sleep(check_interval)
 
         print(f"\n[ERROR] Timeout after {timeout}s waiting for stable packing completion")

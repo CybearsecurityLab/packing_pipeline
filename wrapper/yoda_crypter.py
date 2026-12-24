@@ -4,8 +4,7 @@ Yoda's Crypter GUI Automation Wrapper
 
 import time
 from pathlib import Path
-from base_gui import BaseGUI, activate_window
-import pyautogui
+from base_gui import BaseGUI
 import traceback
 
 
@@ -15,6 +14,8 @@ class YodaCrypter(BaseGUI):
 
     In-place packer: output file replaces the input file (same name/path).
     """
+
+    DIRECT = True
 
     def __init__(self, yaml_path, main_dir):
         """Initialize YodaCrypter wrapper"""
@@ -43,16 +44,12 @@ class YodaCrypter(BaseGUI):
         self.release_input()
         timeout = self.EXTRA_LONG_TIMEOUT
         input_path = Path(input_file_path)
-        check_interval = self.LONG_TIMEOUT
+        check_interval = self.CHECK_INTERVAL
 
-        required_stable_checks = 5
         stable_count = 0
 
         print("\n[INFO] Waiting for packing to complete...")
         print(f"[INFO] Watching: {input_path}")
-        print(
-            f"[INFO] Stability Requirement: {required_stable_checks} consecutive unlocked checks"
-        )
         print(f"[INFO] Interval: {check_interval}s | Timeout: {timeout}s")
 
         start_time = time.time()
@@ -76,10 +73,10 @@ class YodaCrypter(BaseGUI):
                 else:
                     stable_count += 1
                     print(
-                        f"  [{elapsed}s] File unlocked. Verification {stable_count}/{required_stable_checks}..."
+                        f"  [{elapsed}s] File unlocked. Verification {stable_count}..."
                     )
 
-                    if stable_count >= required_stable_checks:
+                    if self.is_done(input_path, stable_count):
                         print(
                             f"\n[SUCCESS] Packing complete and verified stable! ({elapsed}s)"
                         )
@@ -90,6 +87,8 @@ class YodaCrypter(BaseGUI):
                 print(f"  [{elapsed}s] File not found, waiting...")
                 stable_count = 0
 
+            if self.is_stuck():
+                return None
             time.sleep(check_interval)
 
         print(
@@ -141,7 +140,7 @@ class YodaCrypter(BaseGUI):
             time.sleep(0.3)
             self.center_window_on_monitor(monitor_number=1)
 
-            # Step 5: Open file dialog via Tab then Enter
+            # Step 5: Open file dialog
             if not file_path:
                 print("[ERROR] No file path provided")
                 self.close_application()
@@ -150,11 +149,7 @@ class YodaCrypter(BaseGUI):
             input_file = Path(file_path).resolve()
             print(f"\n[INFO] Opening file dialog for: {input_file}")
 
-            activate_window(self.window)
-            time.sleep(0.3)
-            pyautogui.press("tab")
-            time.sleep(0.2)
-            pyautogui.press("enter")
+            self.click_button("...")
             print("[INFO] File open dialog triggered!")
 
             # Step 6: Navigate to directory and paste filename
@@ -207,9 +202,7 @@ class YodaCrypter(BaseGUI):
                 done_win = self.find_own_window(title_substring=":)", timeout=2)
                 if done_win:
                     print(f"\n[SUCCESS] Completion dialog found! ({elapsed}s)")
-                    activate_window(done_win)
-                    time.sleep(0.3)
-                    pyautogui.press("enter")
+                    self.press_enter(done_win)
                     time.sleep(0.5)
                     print("[SUCCESS] Completion dialog dismissed!")
                     dialog_dismissed = True
@@ -217,6 +210,8 @@ class YodaCrypter(BaseGUI):
                 if self.process and self.process.poll() is not None:
                     print(f"\n[ERROR] Yoda's Crypter exited unexpectedly (code {self.process.returncode})")
                     self.last_error = f"Yoda's Crypter exited with code {self.process.returncode}"
+                    break
+                if self.is_stuck():
                     break
                 print(f"  [{elapsed}s] Waiting for completion dialog...")
 

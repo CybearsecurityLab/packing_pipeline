@@ -4,8 +4,7 @@ Shrinker (Shrink32) GUI Automation Wrapper - Using Base GUI Wrapper
 
 import time
 from pathlib import Path
-from base_gui import BaseGUI, _sha256_file, activate_window
-import pyautogui
+from base_gui import BaseGUI, _sha256_file
 import traceback
 
 
@@ -16,6 +15,8 @@ class Shrinker(BaseGUI):
     Shrinker is a legacy packer by Blink Inc.
     Output behavior is in-place (modifies the input file directly).
     """
+
+    DIRECT = True
 
     def __init__(self, yaml_path, main_dir):
         """Initialize Shrinker wrapper"""
@@ -29,8 +30,7 @@ class Shrinker(BaseGUI):
         """Dismiss the modal welcome box and take the main form as window."""
         welcome = self.find_process_window("TAboutBox", timeout=self.LONG_TIMEOUT)
         if welcome:
-            activate_window(welcome)
-            pyautogui.press("enter")
+            self.press_enter(welcome)
             time.sleep(0.5)
         self.window = self.find_process_window(
             "TMainForm", timeout=self.LONG_TIMEOUT
@@ -68,16 +68,12 @@ class Shrinker(BaseGUI):
         self.release_input()
         timeout = self.EXTRA_LONG_TIMEOUT
         input_path = Path(input_file_path)
-        check_interval = self.LONG_TIMEOUT
+        check_interval = self.CHECK_INTERVAL
 
-        required_stable_checks = 5
         stable_count = 0
 
         print("\n[INFO] Waiting for packing to complete...")
         print(f"[INFO] Watching: {input_path}")
-        print(
-            f"[INFO] Stability Requirement: {required_stable_checks} consecutive unlocked checks"
-        )
         print(f"[INFO] Interval: {check_interval}s | Timeout: {timeout}s")
 
         start_time = time.time()
@@ -101,10 +97,10 @@ class Shrinker(BaseGUI):
                 else:
                     stable_count += 1
                     print(
-                        f"  [{elapsed}s] File unlocked. Verification {stable_count}/{required_stable_checks}..."
+                        f"  [{elapsed}s] File unlocked. Verification {stable_count}..."
                     )
 
-                    if stable_count >= required_stable_checks:
+                    if self.is_done(input_path, stable_count):
                         print(
                             f"\n[SUCCESS] Packing complete and verified stable! ({elapsed}s)"
                         )
@@ -115,6 +111,8 @@ class Shrinker(BaseGUI):
                 print(f"  [{elapsed}s] File not found, waiting...")
                 stable_count = 0
 
+            if self.is_stuck():
+                return None
             time.sleep(check_interval)
 
         print(f"\n[ERROR] Timeout after {timeout}s waiting for stable packing completion")
@@ -180,8 +178,7 @@ class Shrinker(BaseGUI):
             if not warning:
                 print("[ERROR] Shrinker did not ask to overwrite the file")
                 return False
-            activate_window(warning)
-            pyautogui.press("enter")
+            self.press_enter(warning)
             print("[INFO] Overwrite confirmation sent")
             time.sleep(1)
             if self.refused(file_path, sha_before):

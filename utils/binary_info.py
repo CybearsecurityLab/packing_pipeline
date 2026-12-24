@@ -8,8 +8,8 @@ def get_sha256(filepath):
     """Calculates SHA256 hash of the file efficiently."""
     sha256_hash = hashlib.sha256()
     with open(filepath, "rb") as f:
-        # Read in 4K chunks to handle large files without using too much RAM
-        for byte_block in iter(lambda: f.read(4096), b""):
+        # Large chunks: with small ones the packer threads of one process spend their time waiting for the GIL.
+        for byte_block in iter(lambda: f.read(1 << 20), b""):
             sha256_hash.update(byte_block)
     return sha256_hash.hexdigest()
 

@@ -193,9 +193,7 @@ class ThemidaGUI(BaseGUI):
         dialog = self.find_own_window(title_substring="Warning", timeout=timeout)
         if dialog:
             print(f"[SUCCESS] Found Warning dialog: '{dialog.title}'")
-            activate_window(dialog)
-            time.sleep(0.3)
-            pyautogui.press("enter")
+            self.press_enter(dialog)
             time.sleep(0.3)
             print("[ACTION] Warning dialog dismissed (Enter)")
             return True

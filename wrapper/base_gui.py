@@ -15,8 +15,11 @@ from pathlib import Path
 from abc import ABC, abstractmethod
 import subprocess
 import pygetwindow as gw
+import win32api
+import win32event
 import win32gui
 import win32process
+import win32service
 import win32file
 import pywintypes
 from screeninfo import get_monitors
@@ -36,6 +39,62 @@ import win32con
 # enter their watch loop. It is an RLock so a single worker re-acquiring is safe;
 # it must only ever be released by the worker thread that holds it.
 _INPUT_LOCK = threading.RLock()
+
+
+def enum_windows(callback):
+    """EnumWindows of this thread's desktop. It fails when a window closes meanwhile; callers look again anyway."""
+    try:
+        win32gui.EnumWindows(callback, None)
+    except pywintypes.error:
+        pass
+
+
+# --- HIDDEN DESKTOPS ---
+# A wrapper with DIRECT = True sends its clicks and texts as messages to its own windows. It needs neither the mouse nor
+# the focus, so its packer gets a desktop of its own, where no other window can disturb it or be disturbed by it.
+_thread_desktop = threading.local()
+
+
+def use_desktop(name):
+    """Windows calls of this thread see only the windows of this desktop from now on."""
+    if getattr(_thread_desktop, "name", "default") == name:
+        return
+    if name == "default":
+        desktop = win32service.OpenDesktop(name, 0, False, win32con.GENERIC_ALL)
+    else:
+        desktop = win32service.CreateDesktop(name, 0, win32con.GENERIC_ALL, None)
+    desktop.SetThreadDesktop()
+    _thread_desktop.name, _thread_desktop.handle = name, desktop
+
+
+class DesktopProcess:
+    """A process on a given desktop, with the methods of Popen that the wrappers use."""
+
+    def __init__(self, exe, desktop):
+        info = win32process.STARTUPINFO()
+        info.lpDesktop = "winsta0\\" + desktop
+        self._handle, thread, self.pid, _ = win32process.CreateProcess(
+            None, f'"{exe}"', None, None, False, 0, None, str(Path(exe).parent), info
+        )
+        thread.Close()
+        self.returncode = None
+
+    def poll(self):
+        if self.returncode is None and win32event.WaitForSingleObject(self._handle, 0) == win32event.WAIT_OBJECT_0:
+            self.returncode = win32process.GetExitCodeProcess(self._handle)
+        return self.returncode
+
+    def wait(self, timeout=None):
+        win32event.WaitForSingleObject(self._handle, win32event.INFINITE if timeout is None else int(timeout * 1000))
+        if self.poll() is None:
+            raise subprocess.TimeoutExpired(str(self.pid), timeout)
+        return self.returncode
+
+    def terminate(self):
+        if self.poll() is None:
+            win32process.TerminateProcess(self._handle, 1)
+
+    kill = terminate
 
 
 # --- ACTIVE WRAPPER REGISTRY ---
@@ -261,7 +320,11 @@ class BaseGUI(ABC):
 
     SHORT_TIMEOUT = 5
     LONG_TIMEOUT = 10
-    EXTRA_LONG_TIMEOUT = 500
+    # Longest time for one file. A last pass over the files that failed can raise it.
+    EXTRA_LONG_TIMEOUT = int(os.environ.get("PACK_GUI_TIMEOUT", 500))
+    CHECK_INTERVAL = 3
+    IDLE_LIMIT = 60  # a packer that neither computes, reads nor writes for so long is not working any more
+    DIRECT = False  # clicks and texts go as messages to the windows; see HIDDEN DESKTOPS
 
     def __init__(self, yaml_path, main_dir):
         """
@@ -280,6 +343,9 @@ class BaseGUI(ABC):
         self.last_error = None
         # Whether this instance currently holds the global input lock.
         self._holds_input = False
+        self._launched_at = 0
+        self._input_state = None  # size and time of the input before packing
+        self._usage = None  # (time, processor seconds, bytes) of the packer when it last did something
 
     # ========== INPUT SERIALIZATION ==========
 
@@ -289,6 +355,10 @@ class BaseGUI(ABC):
         Idempotent per instance: calling it again while already held is a no-op,
         so re-entrant interaction steps don't stack acquisitions.
         """
+        if self.DIRECT:
+            use_desktop("pack_" + self.get_packer_name())
+            return
+        use_desktop("default")
         if not self._holds_input:
             _INPUT_LOCK.acquire()
             self._holds_input = True
@@ -464,7 +534,12 @@ class BaseGUI(ABC):
 
         # Launch GUI application without capturing output
         # This prevents issues with Windows GUI apps
-        self.process = subprocess.Popen(str(exe_path), cwd=exe_path.parent, shell=shell)
+        self.kill_leftover_processes()  # an earlier file may have ended with its window open
+        self._launched_at = time.time()
+        if self.DIRECT:
+            self.process = DesktopProcess(exe_path, _thread_desktop.name)
+        else:
+            self.process = subprocess.Popen(str(exe_path), cwd=exe_path.parent, shell=shell)
 
         # Register so a Ctrl+C sweep can find and close this window even if the
         # wrapper is aborted mid-interaction before it reaches close_application.
@@ -479,9 +554,12 @@ class BaseGUI(ABC):
 
     def launch_detached(self, wait_seconds=4):
         """Launch via 'cmd /c start' while still acquiring the input lock and registering."""
+        if self.DIRECT:
+            return self.launch_application()
         self.acquire_input()
         exe_path = self.get_exe_path()
         print(f"\n[INFO] Launching application via cmd start: {exe_path}")
+        self._launched_at = time.time()
         self.process = subprocess.Popen(
             f'cmd /c start "" "{exe_path}"',
             cwd=str(exe_path.parent),
@@ -510,6 +588,182 @@ class BaseGUI(ABC):
             except Exception:
                 pass
         return pids
+
+    # ========== IS THE PACKER WORKING? ==========
+
+    def _read_usage(self):
+        cpu = data = faults = 0
+        for pid in self.own_pids():
+            try:
+                handle = win32api.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+                times = win32process.GetProcessTimes(handle)
+                io = win32process.GetProcessIoCounters(handle)
+                faults += win32process.GetProcessMemoryInfo(handle)["PageFaultCount"]
+                handle.Close()
+            except pywintypes.error:
+                continue
+            cpu += (times["KernelTime"] + times["UserTime"]) / 1e7
+            data += io["ReadTransferCount"] + io["WriteTransferCount"]
+        return cpu, data, faults
+
+    def idle_seconds(self):
+        """Seconds since the packer last computed (over 3% of a CPU), read or wrote. Call it at every check.
+
+        Page faults count as well: some packers map their files into memory, which shows in no I/O counter.
+        """
+        now, (cpu, data, faults) = time.time(), self._read_usage()
+        last = self._usage
+        if (last is None or data != last[2] or abs(cpu - last[1]) > 0.03 * (now - last[0])
+                or abs(faults - last[3]) > 20 * (now - last[0])):
+            self._usage = now, cpu, data, faults
+        return now - self._usage[0]
+
+    @staticmethod
+    def _state(path):
+        info = os.stat(path)
+        return info.st_size, info.st_mtime_ns
+
+    def is_done(self, path, unlocked_checks):
+        """The unlocked output is complete: written since the launch and the packer at rest, or nothing happens at all."""
+        idle = self.idle_seconds()
+        if idle >= self.IDLE_LIMIT:
+            return True
+        written = os.path.getmtime(path) > self._launched_at or self._input_state not in (None, self._state(path))
+        return written and unlocked_checks >= 3 and idle >= 4 * self.CHECK_INTERVAL
+
+    def _print_windows(self):
+        pids = self.own_pids()
+
+        def show(hwnd, _):
+            if win32gui.IsWindowVisible(hwnd) and win32process.GetWindowThreadProcessId(hwnd)[1] in pids:
+                texts = [t for t in map(win32gui.GetWindowText, self._children(hwnd)) if t]
+                print(f"[INFO] Open window: {win32gui.GetWindowText(hwnd)!r} {texts[:12]}")
+            return True
+
+        enum_windows(show)
+
+    def is_stuck(self):
+        if self.idle_seconds() < self.IDLE_LIMIT:
+            return False
+        print(f"\n[ERROR] The packer has done nothing for {self.IDLE_LIMIT}s; giving up.")
+        self.last_error = f"packer hung: idle for {self.IDLE_LIMIT}s"
+        self._print_windows()
+        return True
+
+    # ========== MESSAGES TO THE PACKER'S WINDOWS ==========
+
+    @staticmethod
+    def _command(button):
+        """Press a button the way Windows reports it to the dialog."""
+        parent = win32gui.GetParent(button)
+        win32gui.PostMessage(parent, win32con.WM_COMMAND, win32gui.GetDlgCtrlID(button) & 0xFFFF, button)
+
+    def _children(self, hwnd):
+        found = []
+
+        def collect(child, _):
+            if win32gui.IsWindowVisible(child):
+                found.append(child)
+            return True
+
+        try:
+            win32gui.EnumChildWindows(hwnd, collect, None)
+        except pywintypes.error:
+            pass
+        return found
+
+    def _click_message(self, x, y):
+        """Click at client coordinates of the window: the smallest control there, frames left out."""
+        window = self.window._hWnd
+        point = win32gui.ClientToScreen(window, (x, y))
+        best = None
+        for child in self._children(window):
+            left, top, right, bottom = win32gui.GetWindowRect(child)
+            button = "button" in win32gui.GetClassName(child).lower()
+            if button and win32gui.GetWindowLong(child, win32con.GWL_STYLE) & 0xF == win32con.BS_GROUPBOX:
+                continue
+            if left <= point[0] < right and top <= point[1] < bottom:
+                area = (right - left) * (bottom - top)
+                if best is None or area < best[0]:
+                    best = area, child, button
+        if best and best[2]:
+            self._command(best[1])
+            return
+        target = best[1] if best else window
+        place = win32api.MAKELONG(*win32gui.ScreenToClient(target, point))
+        win32gui.PostMessage(target, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, place)
+        win32gui.PostMessage(target, win32con.WM_LBUTTONUP, 0, place)
+
+    def click_button(self, text, description=""):
+        """DIRECT only: press the button with this text ('&' ignored)."""
+        deadline = time.time() + self.LONG_TIMEOUT
+        while time.time() < deadline:
+            for child in self._children(self.window._hWnd):
+                if win32gui.GetWindowText(child).replace("&", "") == text:
+                    print(f"\n[ACTION] Pressing button '{text}' {description}")
+                    self._command(child)
+                    return True
+            time.sleep(0.2)
+        print(f"[ERROR] No button '{text}'")
+        return False
+
+    def set_text(self, control, text):
+        """DIRECT only: put a text into an edit field and read it back."""
+        if os.path.isfile(text):
+            self._input_state = self._state(text)
+        deadline = time.time() + self.IDLE_LIMIT
+        while time.time() < deadline:  # a dialog that is still loading does not answer
+            try:
+                win32gui.SendMessageTimeout(control, win32con.WM_SETTEXT, 0, text, win32con.SMTO_NORMAL, 20000)
+                if win32gui.SendMessageTimeout(control, win32con.WM_GETTEXTLENGTH, 0, 0, win32con.SMTO_NORMAL, 20000)[1] == len(text):
+                    return True
+            except pywintypes.error:
+                pass
+            time.sleep(0.5)
+        return False
+
+    def press_enter(self, window):
+        """Accept a dialog: its default button."""
+        hwnd = window._hWnd
+        if self.DIRECT:
+            for child in self._children(hwnd):
+                if win32gui.GetWindowText(child).replace("&", "").lower() in ("ok", "yes"):
+                    self._command(child)
+                    return
+            reply = win32gui.SendMessageTimeout(hwnd, win32con.DM_GETDEFID, 0, 0, win32con.SMTO_NORMAL, 20000)[1]
+            button = reply & 0xFFFF if reply >> 16 & 0xFFFF == win32con.DC_HASDEFID else win32con.IDOK
+            win32gui.PostMessage(hwnd, win32con.WM_COMMAND, button, 0)
+            return
+        import pyautogui
+
+        activate_window(window)
+        time.sleep(0.2)
+        pyautogui.press("enter")
+
+    def _choose_file_message(self, file_path):
+        picker = self.find_file_picker_window(timeout=self.IDLE_LIMIT)  # slow when many packers open one at once
+        if not picker:
+            self._print_windows()
+            return False
+        hwnd = picker._hWnd
+        # File name field: 1148 in the current dialog, 1152 in the old one.
+        fields = [
+            c for c in self._children(hwnd)
+            if win32gui.GetClassName(c) == "Edit" and win32gui.GetDlgCtrlID(c) in (1148, 1152, 1001)
+        ]
+        full_path = str(Path(file_path).resolve())
+        if not fields or not self.set_text(fields[0], full_path):
+            print("[ERROR] The file name field does not take the path")
+            return False
+        win32gui.PostMessage(hwnd, win32con.WM_COMMAND, win32con.IDOK, 0)
+        deadline = time.time() + self.IDLE_LIMIT
+        while time.time() < deadline:
+            if not win32gui.IsWindow(hwnd) or not win32gui.IsWindowVisible(hwnd):
+                print("[SUCCESS] File chosen")
+                return True
+            time.sleep(0.2)
+        print("[ERROR] The file dialog does not close")
+        return False
 
     def find_own_window(
         self, title_substring=None, class_name=None, exact_title=None, timeout=SHORT_TIMEOUT
@@ -546,7 +800,7 @@ class BaseGUI(ABC):
                     pass
                 return True
 
-            win32gui.EnumWindows(collect, None)
+            enum_windows(collect)
             if found:
                 return gw.Win32Window(found[0])
             if time.time() >= deadline:
@@ -557,6 +811,8 @@ class BaseGUI(ABC):
         """
         Move and center the window on a specific monitor.
         """
+        if self.DIRECT:
+            return True
         try:
             if not self.window:
                 print("[ERROR] No window available")
@@ -637,7 +893,7 @@ class BaseGUI(ABC):
                                 results.append((hwnd, title))
                     return True
 
-                win32gui.EnumWindows(enum_windows_callback, windows)
+                enum_windows(lambda h, _: enum_windows_callback(h, windows))
 
                 # Process found windows
                 for hwnd, title in windows:
@@ -682,7 +938,7 @@ class BaseGUI(ABC):
                     found.append(hwnd)
                 return True
 
-            win32gui.EnumWindows(collect, None)
+            enum_windows(collect)
             if found:
                 return gw.Win32Window(found[0])
             if time.time() >= deadline:
@@ -709,13 +965,17 @@ class BaseGUI(ABC):
         import pyautogui
 
         try:
-            activate_window(self.window)
+            if not self.DIRECT:
+                activate_window(self.window)
             control = self.find_control(control_id)
             if not control:
                 print(f"[ERROR] Control {control_id} not found: {description}")
                 return False
             left, top, right, bottom = win32gui.GetWindowRect(control)
             print(f"\n[ACTION] Clicking control {control_id}: {description}")
+            if self.DIRECT:
+                self._command(control)
+                return True
             pyautogui.click((left + right) // 2, (top + bottom) // 2)
             time.sleep(0.1)
             return True
@@ -837,7 +1097,7 @@ class BaseGUI(ABC):
             return True
 
         try:
-            win32gui.EnumWindows(_collect, None)
+            enum_windows(_collect)
         except Exception:
             pass
         return matches[0] if matches else None
@@ -952,6 +1212,16 @@ class BaseGUI(ABC):
             print("[ERROR] No window found")
             return False
 
+        if self.DIRECT:
+            try:
+                width, height, _ = self._get_client_area_info(self.window._hWnd)
+                print(f"\n[ACTION] Clicking: {description} ({x_percent:.0%}, {y_percent:.0%})")
+                self._click_message(int(width * x_percent), int(height * y_percent))
+                return True
+            except (TypeError, pywintypes.error) as e:
+                print(f"[ERROR] Click failed: {e}")
+                return False
+
         try:
             activate_window(self.window)
         except RuntimeError:
@@ -1052,7 +1322,7 @@ class BaseGUI(ABC):
                         pass
                     return True
 
-                win32gui.EnumWindows(_collect, None)
+                enum_windows(_collect)
                 if own_dialogs:
                     hwnd, title = own_dialogs[0]
                     print(f"[SUCCESS] Found file picker: '{title}'")
@@ -1093,6 +1363,8 @@ class BaseGUI(ABC):
         Returns:
             bool: True if successful
         """
+        if self.DIRECT:
+            return self._choose_file_message(file_path)
         try:
             import pyautogui
             import pyperclip
