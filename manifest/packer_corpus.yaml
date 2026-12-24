@@ -153,14 +153,15 @@ definitions:
     dependencies: []
     tags: ["GUI", "Protector", "Anti-Debug", "Commercial"]
     binary_path: "./packers/armadillo/Armadillo.exe"
-    binary_sha256: ""
+    binary_sha256: "f983acabf7ed478f98e339438975e0cc10f556583fb6a893f86a777ffc3e1ba3"
     source_url: "https://www.siliconrealms.com"
-    license: "Commercial (discontinued)"
-    notes: "Armadillo by Silicon Realms Toolworks (predecessor to Software Passport). A widely studied PE protector from the 2000s with nanomite protection, code splitting, and debugger detection. Discontinued. BINARY NOT ACQUIRED — locate from RE community archives."
-    size_kb: ""
+    license: "Commercial (discontinued, trial)"
+    notes: "Armadillo v2.52b2 by Silicon Realms Toolworks (predecessor to Software Passport). A widely studied PE protector from the 2000s with nanomite protection, code splitting, and debugger detection."
+    size_kb: "800"
     output_behavior: "explicit"
     type: "TYPE_IV"
     known_issues:
+      - "Automation: GUI-only; trial edition shows startup dialogs."
 
   - &asm_guard_v294
     packer_family: "asm_guard"
@@ -485,11 +486,11 @@ definitions:
     dependencies: []
     tags: ["CLI", "Virtualizer", "Protector"]
     binary_path: "./packers/molebox/MxbPack.exe"
-    binary_sha256: ""
+    binary_sha256: "a4da2297d2bb52fa343d86be9c3c4f2871bd3da644cebcebb994baac7b1d607d"
     source_url: "https://www.github.com/sudachen/molebox"
     license: "Freeware"
     notes: "MoleBox Virtualization Solution 4.6 by sudachen. A PE virtualizer/protector that wraps executables in a virtual filesystem environment. Uses MxbPack.exe as its CLI packing tool."
-    size_kb: ""
+    size_kb: "496"
     output_behavior: "explicit"
     type: "TYPE_VI-F"
     known_issues:
@@ -567,15 +568,15 @@ definitions:
     dependencies: []
     tags: ["GUI", "Compressor"]
     binary_path: "./packers/nspack/nSpack.exe"
-    binary_sha256: ""
+    binary_sha256: "cfc6a89a44443b62a7a7242414e0c1a1f2433d95c0e3e209c31c18658926bd4e"
     source_url: "https://webscene.ir/tools/show/NsPack-and-crack-3.7"
     license: "Freeware"
-    notes: "NsPack v3.7 by North Star (Liu Xingping). A lightweight CLI PE compressor supporting EXE, DLL, OCX, SCR for both 32-bit and 64-bit PE files. CLI: NSPack.exe <input_file>. BINARY NOT YET ACQUIRED — download from source_url, extract to ./packers/nspack/, then run binary_info.py to populate sha256 and size_kb."
-    size_kb: ""
+    notes: "NsPack v3.7 by North Star (Liu Xingping). A lightweight PE compressor supporting EXE, DLL, OCX, SCR for 32-bit and 64-bit PE files. Automated via wrapper/nspack.py."
+    size_kb: "864"
     output_behavior: "in_place"
     type: "TYPE_IV"
     known_issues:
-      - "Binary not yet downloaded. See notes for source_url."
+      - "Automation: driven through GUI wrapper."
 
   - &obsidium_v152
     packer_family: "obsidium"
@@ -2199,15 +2200,14 @@ definitions:
     dependencies: []
     tags: ["GUI", "Protector", "Anti-Debug", "Commercial"]
     binary_path: "./packers/zprotect/ZProtect.exe"
-    binary_sha256: ""
+    binary_sha256: "9b338dc7304f2d03b1318773ac3de3a8b21cabdcbe410481d872ad3affc49ce5"
     source_url: ""
     license: "Commercial (discontinued)"
-    notes: "ZProtect by Licho. A commercial PE protector with code encryption and anti-debugging. Now discontinued. BINARY NOT ACQUIRED — no official download; may be found in RE community archives."
-    size_kb: ""
+    notes: "ZProtect v1.4.2.0 by Licho. A commercial PE protector with code encryption and anti-debugging. Automated via wrapper/zprotect_gui.py."
+    size_kb: "436"
     output_behavior: "explicit"
     type: "TYPE_VI-F"
     known_issues:
-      - "Binary not acquired. Software is discontinued; no official download."
       - "Automation: GUI-only."
 
 not_supported_messages:

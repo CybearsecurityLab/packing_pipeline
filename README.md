@@ -226,7 +226,40 @@ Output goes to `packed_sources/<packer>_<version>/` (e.g. `packed_sources/mew_1.
 uv run python main.py pack-all --workers 16 --gui-workers 4 --wsl-workers 1 --mem-budget-mb 24000
 ```
 
-This runs every CLI packer in parallel, then distinct GUI packers in parallel (with UI clicks serialized and watch phases overlapping). A failing file or packer does not stop the rest. Stop it with Ctrl+C and run the same command again to continue: existing samples and jobs the gate already rejected (or packers refused) in this run are skipped, failed jobs are retried. The summary per packer is printed and written to `packed_sources/_audit/pack_all_summary.json`, and every failure reason is logged in `packed_sources/_audit/failures.jsonl`. It counts `Rejected` (the packer wrote a file, the SHA gate refused it) and `Not supported` (the packer itself refused the file) apart from `Failed` (the packer produced nothing usable). Failures and rejections make the exit code 1.
+This runs every CLI packer in parallel, then distinct GUI packers in parallel (with UI clicks serialized and watch phases overlapping). A failing file or packer does not stop the rest. Stop it with Ctrl+C and run the same command again to continue: existing samples and jobs the gate already rejected (or packers refused) in this run are skipped, failed jobs are retried. The summary per packer is printed and written to `packed_sources/_audit/pack_all_summary.json`, every failure reason is logged in `packed_sources/_audit/failures.jsonl`, and every size/memory-budget skip is logged with its reason in `packed_sources/_audit/skipped.jsonl`. `--min-free-gb` (default `100`) stops both stages cleanly if free disk space on `--packed-root` drops below the guard. It counts `Rejected` (the packer wrote a file, the SHA gate refused it) and `Not supported` (the packer itself refused the file) apart from `Failed` (the packer produced nothing usable). Failures and rejections make the exit code 1.
+
+To run the CLI and GUI stages **at the same time** on one corpus (sharing `full_run.json` and the SHA gate lock), launch them separately:
+
+```powershell
+# CLI stage (can run headless or as a background Scheduled Task)
+uv run python main.py pack-all --stage cli --benign-dir benign_sources/x86_216 --packed-root "C:\packed_disk\benign_packed_v2" --workers 10 --wsl-workers 1 --wsl-mem-budget-mb 16000 --mem-budget-mb 24000 --min-free-gb 100
+
+# GUI stage (must run in an active interactive Windows desktop session)
+uv run python main.py pack-all --stage gui --benign-dir benign_sources/x86_216 --packed-root "C:\packed_disk\benign_packed_v2" --gui-workers 4 --min-free-gb 100
+```
+
+### Checking status and resuming a run
+
+All live state lives under `<packed_root>/_audit/`:
+
+- `published_shas.jsonl` — one line per published output (count lines for total published samples so far).
+- `report_cli.json` and `report_gui.json` — updated after each packer finishes; `"complete": true` marks a finished stage.
+- `pack_all_summary.json` — combined summary written when a stage exits (`"complete": true` only when both stages finished).
+- `failures.jsonl`, `not_supported.jsonl`, `skipped.jsonl` — append-only per-file reasons for every failure, packer refusal, and size/memory skip.
+- `gui_logs/<packer>.log` — per-packer GUI wrapper logs when `--gui-workers > 1`.
+
+Quick status one-liner on Windows (PowerShell):
+
+```powershell
+$A = "C:\packed_disk\benign_packed_v2\_audit"
+"published: $((Get-Content $A\published_shas.jsonl -EA 0 | Measure-Object -Line).Lines)"
+"not_supported: $((Get-Content $A\not_supported.jsonl -EA 0 | Measure-Object -Line).Lines)"
+"skipped: $((Get-Content $A\skipped.jsonl -EA 0 | Measure-Object -Line).Lines)"
+"failures: $((Get-Content $A\failures.jsonl -EA 0 | Measure-Object -Line).Lines)"
+Get-ScheduledTask -TaskName pp_repack_* -EA 0 | Format-Table TaskName,State -AutoSize
+```
+
+To **resume** after Ctrl+C, logoff, low-disk pause, or reboot: re-run the **exact same command** (or start the same Scheduled Tasks again). `full_run.json` keeps `"complete": false` until both stages finish, so the resumed run reuses its original start timestamp, skips existing files plus jobs already rejected or refused in this run, and retries only unfinished or failed jobs.
 
 To pack another set of originals into another folder or disk, add `--benign-dir` and `--packed-root`. Working files stay on the disk of `--packed-root`. The disk may be mounted in a folder instead of a drive letter; WSL cannot open such a folder, so WSL packers then work in `_temp_build/` of the project and the gate copies their output over and checks its SHA-256.
 
