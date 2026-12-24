@@ -281,24 +281,27 @@ class UpxScramblerBase(BaseGUI):
             # Step 6: Load the UPX-packed file via browse button and file picker
             print(f"\n[INFO] Loading UPX-packed file: {upx_packed_file}")
 
-            # Click the browse/open button to open file picker
+            # Click the browse/open button ("...", control ID 3333) to open file picker
             time.sleep(0.5)
-            self.click_at_percent(0.90, 0.50, "Browse/Open button")
+            if not self.click_control(3333, "Browse/Open button"):
+                self.click_at_percent(0.90, 0.50, "Browse/Open button")
             time.sleep(1.0)
 
             # Use the file picker to navigate and select the file
             app_name = self.extract_app_name(upx_packed_file)
             if not self.paste_file_path_in_picker(upx_packed_file, app_name):
                 print("[ERROR] Failed to select file in picker")
+                self.last_error = "UPX Scrambler file picker not found"
                 self.close_application()
                 return False
 
             time.sleep(0.5)
             print("[SUCCESS] File loaded!")
 
-            # Step 7: Click the "Scramble!" button
+            # Step 7: Click the "&Scramble" button (control ID 1)
             time.sleep(0.5)
-            self.click_at_percent(0.80, 0.75, "Scramble! button")
+            if not self.click_control(1, "Scramble! button"):
+                self.click_at_percent(0.80, 0.75, "Scramble! button")
 
             print("[INFO] Scrambling process initiated!")
 
