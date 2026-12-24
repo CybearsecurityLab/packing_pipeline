@@ -25,6 +25,8 @@ import sandbox  # noqa: E402
 PROBE = Path(__file__).resolve().parent / "build/start_probe.exe"
 BATCH_FILES, BATCH_BYTES = 48, 160 << 20
 BAD_EXE_FORMAT = 193
+# Codes about the file itself. Others, such as 14001 (side-by-side), can depend on the guest.
+FILE_DEFECT = {11, 191, 192, BAD_EXE_FORMAT, 216}
 PROBE_ERROR = 0x20000000
 _LOCK = threading.Lock()
 
