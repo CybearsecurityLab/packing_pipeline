@@ -384,15 +384,18 @@ class AlienyzeProtector(BaseGUI):
                 print("[ERROR] Failed to launch application")
                 return False
 
-            # Step 3: Find the window by title
-            # Try to find by process first, then by partial title match
-            if not self.find_window(window_title="alienyze"):
-                print(
-                    "[WARNING] Could not find window by exact title, trying process search..."
-                )
-                if not self.find_window():
-                    print("[ERROR] Could not find Alienyze window")
-                    return False
+            # Step 3: Find the real main window ('alienyze v1.4 [demo]').
+            # Never match plain 'alienyze.exe', which is an anti-debug/error dialog.
+            if not self.find_window(window_title="alienyze v1.4", timeout=15):
+                err_box = self.find_own_window(exact_title="alienyze.exe", timeout=1)
+                if err_box:
+                    self.last_error = "Alienyze startup dialog ('alienyze.exe', e.g. anti-debug check)"
+                    print(f"[ERROR] {self.last_error}")
+                else:
+                    self.last_error = "Could not find Alienyze v1.4 main window"
+                    print(f"[ERROR] {self.last_error}")
+                self.close_alienyze()
+                return False
 
             print("\n[SUCCESS] Alienyze launched successfully!")
 

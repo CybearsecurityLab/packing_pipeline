@@ -167,6 +167,13 @@ PACKER_DEFAULT_STATES: Dict[str, Dict[str, bool]] = {
 DEFAULT_PACKER = "all"
 DEFAULT_GUI_WORKERS = 4
 
+# Packers that must run alone (not alongside other GUI packers):
+# - armadillo uses the Windows debugging API (DebugActiveProcess), which
+#   triggers anti-debug checks in other GUI packers (e.g. Alienyze).
+# - alienyze_protector runs an aggressive anti-debug scan on launch and aborts
+#   if another protector/debugger process is active.
+EXCLUSIVE_GUI_PACKERS = frozenset({"armadillo", "alienyze_protector"})
+
 _THREAD_STATE = threading.local()
 _cancel_event = threading.Event()
 _low_disk_stopped = threading.Event()
@@ -2472,6 +2479,8 @@ def _run(args, sha_gate, packers_to_run, source_dir, output_dir, main_dir, yaml_
                         log_handle.close()
 
             order = {p: idx for idx, p in enumerate(all_packers)}
+            parallel_packers = [p for p in all_packers if p not in EXCLUSIVE_GUI_PACKERS]
+            exclusive_packers = [p for p in all_packers if p in EXCLUSIVE_GUI_PACKERS]
             packer_bar = tqdm(
                 total=len(all_packers),
                 unit="packer",
@@ -2488,29 +2497,37 @@ def _run(args, sha_gate, packers_to_run, source_dir, output_dir, main_dir, yaml_
                             any_failed = True
                         packer_bar.update(1)
                 else:
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=lanes) as executor:
-                        running = {
-                            executor.submit(_run_packer_lane, p): p for p in all_packers
-                        }
-                        try:
-                            for future in concurrent.futures.as_completed(running):
-                                packer_name = running[future]
-                                try:
-                                    ok = future.result()
-                                except Exception as e:
-                                    tqdm.write(
-                                        f"[ERROR] {packer_name} aborted: {type(e).__name__}: {e}",
-                                        file=real_stdout,
-                                    )
-                                    ok = False
-                                if not ok:
-                                    any_failed = True
-                                packer_bar.set_postfix_str(packer_name)
-                                packer_bar.update(1)
-                        except KeyboardInterrupt:
-                            _cancel_event.set()
-                            executor.shutdown(wait=False, cancel_futures=True)
-                            raise
+                    if parallel_packers:
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=lanes) as executor:
+                            running = {
+                                executor.submit(_run_packer_lane, p): p for p in parallel_packers
+                            }
+                            try:
+                                for future in concurrent.futures.as_completed(running):
+                                    packer_name = running[future]
+                                    try:
+                                        ok = future.result()
+                                    except Exception as e:
+                                        tqdm.write(
+                                            f"[ERROR] {packer_name} aborted: {type(e).__name__}: {e}",
+                                            file=real_stdout,
+                                        )
+                                        ok = False
+                                    if not ok:
+                                        any_failed = True
+                                    packer_bar.set_postfix_str(packer_name)
+                                    packer_bar.update(1)
+                            except KeyboardInterrupt:
+                                _cancel_event.set()
+                                executor.shutdown(wait=False, cancel_futures=True)
+                                raise
+                    for packer_name in exclusive_packers:
+                        if _cancel_event.is_set():
+                            break
+                        packer_bar.set_postfix_str(f"{packer_name} (exclusive)")
+                        if not _run_packer_lane(packer_name):
+                            any_failed = True
+                        packer_bar.update(1)
             finally:
                 if router is not None:
                     sys.stdout = real_stdout

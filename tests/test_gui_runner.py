@@ -186,3 +186,66 @@ def test_gui_disk_guard_stops_cleanly(gui, runner, tmp_path, monkeypatch):
     finally:
         gui._cancel_event.clear()
         gui._low_disk_stopped.clear()
+
+
+def test_exclusive_gui_packers_never_overlap_with_other_packers(gui, tmp_path, monkeypatch):
+    import threading
+    import time
+
+    (tmp_path / "manifest.yaml").write_text(
+        'definitions:\n'
+        '- {packer_name: "mew", version: "1"}\n'
+        '- {packer_name: "armadillo", version: "1"}\n'
+        '- {packer_name: "alienyze_protector", version: "1"}\n'
+    )
+    (tmp_path / "src").mkdir()
+    _add(tmp_path, "a.exe", b"payload-a")
+    monkeypatch.setattr(gui.BaseGUI, "is_file_locked", lambda *_a: False)
+
+    active = set()
+    overlapped_exclusive = []
+    lock = threading.Lock()
+
+    def make_run(tag):
+        def _run(self, file_path=None, output_dir=None, **_):
+            with lock:
+                if tag in gui.EXCLUSIVE_GUI_PACKERS and active:
+                    overlapped_exclusive.append((tag, set(active)))
+                if any(a in gui.EXCLUSIVE_GUI_PACKERS for a in active):
+                    overlapped_exclusive.append((tag, set(active)))
+                active.add(tag)
+            time.sleep(0.1)
+            try:
+                temp = Path(file_path)
+                temp.write_bytes(temp.read_bytes() + tag.encode())
+                self.move_protected_file_to_output(file_path, output_dir)
+                return True
+            finally:
+                with lock:
+                    active.discard(tag)
+        return _run
+
+    monkeypatch.setattr(gui.Mew, "run", make_run("mew"))
+    monkeypatch.setattr(gui.Armadillo, "run", make_run("armadillo"))
+    monkeypatch.setattr(gui.AlienyzeProtector, "run", make_run("alienyze_protector"))
+
+    report = tmp_path / "gui_rep.json"
+    args = type("Args", (), {
+        "packer": ["armadillo", "alienyze_protector", "mew"],
+        "workers": 3,
+        "min_free_gb": 0,
+        "file": None,
+        "recursive": False,
+        "dry_run": False,
+        "limit": None,
+        "no_skip": False,
+        "packed_root": str(tmp_path / "packed_sources"),
+        "report_json": str(report),
+        "verbose": False,
+    })()
+    gate = gui.ShaGate(tmp_path / "packed_sources", pipeline="gui")
+    assert gui._run(
+        args, gate, ["armadillo", "alienyze_protector", "mew"],
+        tmp_path / "src", None, tmp_path, tmp_path / "manifest.yaml",
+    ) == 0
+    assert overlapped_exclusive == []
