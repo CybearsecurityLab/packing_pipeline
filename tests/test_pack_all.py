@@ -63,14 +63,14 @@ def _since(call):
     return call[1][call[1].index("--skip-rejected-since") + 1]
 
 
-def test_cli_runs_in_parallel_then_gui_serially(project):
+def test_cli_runs_in_parallel_then_gui_in_parallel(project):
     code, calls = project.run(
         {"rows": [row("upx", 2), row("upx", 1, 3)]}, {"rows": [row("mew", 1)]})
     assert code == 0
     assert [c[0] for c in calls] == ["CLI", "GUI"]
     assert calls[0][1][:3] == ["all", "--workers", "3"]
     assert "--mem-budget-mb" in calls[0][1]
-    assert calls[1][1][:2] == ["--packer", "all"] and "--workers" not in calls[1][1]
+    assert calls[1][1][:4] == ["--packer", "all", "--workers", "4"]
     assert [(p["packer"], p["packed"], p["skipped"]) for p in project.summary()["packers"]] == [
         ("upx", 3, 3), ("mew", 1, 0)]
 
@@ -203,9 +203,10 @@ def test_single_runs_and_pack_all_have_the_same_defaults(monkeypatch):
             settings(packer), packer_runner.DEFAULT_WORKERS)[0]
 
 
-def test_the_gui_stage_gets_no_worker_option(project):
-    _code, calls = project.run({"rows": [row("upx", 1)]}, {"rows": [row("mew", 1)]})
-    assert "--workers" in calls[0][1] and "--workers" not in calls[1][1]
+def test_the_gui_stage_gets_the_gui_workers_option(project):
+    _code, calls = project.run({"rows": [row("upx", 1)]}, {"rows": [row("mew", 1)]}, "--gui-workers", "2")
+    assert "--workers" in calls[0][1]
+    assert calls[1][1][calls[1][1].index("--workers") + 1] == "2"
 
 
 def test_the_stages_can_run_apart_and_share_one_run(project, capsys):

@@ -3,9 +3,13 @@ GUI Wrapper Runner
 Scans benign_sources/x86 directory and runs appropriate GUI packers on compatible files
 """
 
+import concurrent.futures
+import json
 import sys
 import re
 import shutil
+import threading
+import time
 from pathlib import Path
 from typing import List, Dict, Optional, Set
 import argparse
@@ -21,6 +25,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 try:
     from utils.binary_info import get_sha256
+    from utils.cli_args import positive_int
     from utils.packer_runner import (
         assign_output_names,
         sanitize_filename,
@@ -29,6 +34,7 @@ try:
     from utils.sha_gate import GateError, ShaGate, file_lock, iter_samples
 except ImportError:
     from binary_info import get_sha256
+    from cli_args import positive_int
     from packer_runner import (
         assign_output_names,
         sanitize_filename,
@@ -159,6 +165,40 @@ PACKER_DEFAULT_STATES: Dict[str, Dict[str, bool]] = {
 
 # Default packer to use
 DEFAULT_PACKER = "all"
+DEFAULT_GUI_WORKERS = 4
+
+_THREAD_STATE = threading.local()
+_cancel_event = threading.Event()
+
+
+class _StdoutRouter:
+    """Route each worker thread's print() output to its own log file."""
+
+    def __init__(self, fallback):
+        self._fallback = fallback
+        self._local = threading.local()
+
+    def set_target(self, stream):
+        self._local.target = stream
+
+    def reset(self):
+        self._local.target = None
+
+    def _stream(self):
+        return getattr(self._local, "target", None) or self._fallback
+
+    def write(self, data):
+        return self._stream().write(data)
+
+    def flush(self):
+        return self._stream().flush()
+
+    def isatty(self):
+        return self._stream().isatty()
+
+    @property
+    def encoding(self):
+        return getattr(self._stream(), "encoding", "utf-8")
 
 
 class GUIWrapperRunner:
@@ -187,7 +227,10 @@ class GUIWrapperRunner:
         self.packed_root = Path(packed_root or self.main_dir / "packed_sources").resolve()
         self.yaml_path = Path(yaml_path).resolve()
         self.sha_gate = sha_gate
-        self.last_job_rejected = False
+        self._report_lock = threading.Lock()
+        self._failure_lock = threading.Lock()
+        self._parallel = False
+        self._real_stdout = sys.stdout
 
         # One row per packer batch, accumulated across the whole run (including
         # partial rows recorded on Ctrl+C) and printed by print_final_report.
@@ -208,6 +251,41 @@ class GUIWrapperRunner:
             name = defn.get("packer_name", "").lower()
             version = defn.get("version", "unknown")
             self._version_map[name] = version
+
+    @property
+    def last_job_rejected(self) -> bool:
+        return bool(getattr(_THREAD_STATE, "last_job_rejected", False))
+
+    @last_job_rejected.setter
+    def last_job_rejected(self, value: bool) -> None:
+        _THREAD_STATE.last_job_rejected = bool(value)
+
+    @property
+    def last_job_error(self) -> Optional[str]:
+        return getattr(_THREAD_STATE, "last_job_error", None)
+
+    @last_job_error.setter
+    def last_job_error(self, value: Optional[str]) -> None:
+        _THREAD_STATE.last_job_error = value
+
+    def _record_failure(self, packer_name: str, app: str, reason: str) -> None:
+        """Append one GUI failure record to <packed_root>/_audit/failures.jsonl."""
+        audit_dir = self.packed_root / "_audit"
+        try:
+            audit_dir.mkdir(parents=True, exist_ok=True)
+            row = {
+                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()),
+                "pipeline": "gui",
+                "packer_dir": self.get_packer_directory_name(packer_name),
+                "test_case": "",
+                "app": app,
+                "reason": str(reason).strip()[:500],
+            }
+            with self._failure_lock:
+                with (audit_dir / "failures.jsonl").open("a", encoding="utf-8") as f:
+                    f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
 
     def get_supported_extensions(self, packer_name: str) -> List[str]:
         """Get list of supported file extensions for a packer"""
@@ -1453,43 +1531,45 @@ class GUIWrapperRunner:
         The input file is first copied to a temp directory inside the output
         directory, and the packer operates on that copy.
         """
-        packer_methods = {
-            "acprotect_std": self.run_acprotect,
-            "alienyze_protector": self.run_alienyze_protector,
-            "armadillo": self.run_armadillo,
-            "asm_guard": self.run_asm_guard,
-            "jdpack_v1.00": self.run_jdpack,
-            "mew": self.run_mew,
-            "npack_v1.1": self.run_npack,
-            "nspack_v3.7": self.run_nspack,
-            "packman": self.run_packman,
-            "pe_diminisher": self.run_pe_diminisher,
-            "pelock_v2.40": self.run_pelock,
-            "rlpack": self.run_rlpack,
-            "shrinker_v3.4_demo": self.run_shrinker,
-            "telock_v0.98": self.run_telock,
-            "themida_v3.2.4.34": self.run_themida,
-            "upx_scrambler": self.run_upx_scrambler,
-            "upx_scrambler_306": self.run_upx_scrambler_306,
-            "upx_scrambler_rc1": self.run_upx_scrambler_rc1,
-            "upx_scrambler_rc103": self.run_upx_scrambler_rc103,
-            "upx_scrambler_rc105": self.run_upx_scrambler_rc105,
-            "upx_scrambler_rc1b10": self.run_upx_scrambler_rc1b10,
-            "winupack": self.run_winupack,
-            "yoda_crypter_v1.2": self.run_yoda_crypter_v12,
-            "yoda_crypter_v1.3": self.run_yoda_crypter,
-            "yoda_protector_v1.0": self.run_yoda_protector_v10,
-            "yoda_protector_v1.01.2": self.run_yoda_protector_v1012,
-            "yoda_protector_v1.02": self.run_yoda_protector_v102,
-            "yoda_protector_v1.03.2": self.run_yoda_protector_v1032,
-            "yoda_protector_v1.03.3": self.run_yoda_protector_v1033,
-            "zprotect": self.run_zprotect,
+        packer_specs = {
+            "acprotect_std": (ACProtect, None),
+            "alienyze_protector": (AlienyzeProtector, None),
+            "armadillo": (Armadillo, "none"),
+            "asm_guard": (AsmGuard, None),
+            "jdpack_v1.00": (JDPack, None),
+            "mew": (Mew, None),
+            "npack_v1.1": (NPack, None),
+            "nspack_v3.7": (NSpack, None),
+            "packman": (Packman, None),
+            "pe_diminisher": (PEDiminisher, None),
+            "pelock_v2.40": (PELock, None),
+            "rlpack": (RLPack, None),
+            "shrinker_v3.4_demo": (Shrinker, None),
+            "telock_v0.98": (Telock, None),
+            "themida_v3.2.4.34": (ThemidaGUI, "none"),
+            "upx_scrambler": (UpxScrambler304, None),
+            "upx_scrambler_306": (UpxScrambler306, None),
+            "upx_scrambler_rc1": (UpxScramblerRC1, None),
+            "upx_scrambler_rc103": (UpxScramblerRC103, None),
+            "upx_scrambler_rc105": (UpxScramblerRC105, None),
+            "upx_scrambler_rc1b10": (UpxScramblerRC1b10, None),
+            "winupack": (WinUpack, None),
+            "yoda_crypter_v1.2": (YodaCrypterV12, None),
+            "yoda_crypter_v1.3": (YodaCrypter, None),
+            "yoda_protector_v1.0": (YodaProtectorV10, None),
+            "yoda_protector_v1.01.2": (YodaProtectorV1012, None),
+            "yoda_protector_v1.02": (YodaProtectorV102, None),
+            "yoda_protector_v1.03.2": (YodaProtectorV1032, None),
+            "yoda_protector_v1.03.3": (YodaProtectorV1033, None),
+            "zprotect": (ZProtectGUI, None),
         }
 
         self.last_job_rejected = False
-        if packer_name not in packer_methods:
+        self.last_job_error = None
+        if packer_name not in packer_specs:
             print(f"[ERROR] Unknown packer: {packer_name}")
-            print(f"[INFO] Available packers: {list(packer_methods.keys())}")
+            print(f"[INFO] Available packers: {list(packer_specs.keys())}")
+            self.last_job_error = f"Unknown packer: {packer_name}"
             return False
 
         if output_dir is None:
@@ -1502,8 +1582,20 @@ class GUIWrapperRunner:
         staged_sha = get_sha256(temp_file)
         if staged_sha != input_sha:
             print(f"[ERROR] Working copy is not the payload: {temp_file}")
+            self.last_job_error = "Working copy SHA-256 differs from payload"
+            self._record_failure(packer_name, temp_file.name, self.last_job_error)
             return False
         samples_before = set(iter_samples(output_dir.resolve()))
+
+        wrapper_cls, fixed_mode = packer_specs[packer_name]
+        wrapper = wrapper_cls(str(self.yaml_path), str(self.main_dir))
+        click_mode = fixed_mode if fixed_mode is not None else (
+            packer_config if packer_config else "all"
+        )
+        print(f"\n{'=' * 60}")
+        print(f"PROCESSING: {temp_file.name}")
+        print(f"{'=' * 60}")
+        print(f"[INFO] Output directory: {output_dir}")
 
         try:
             with PublishJob(
@@ -1513,18 +1605,32 @@ class GUIWrapperRunner:
                 input_sha256=input_sha,
                 staged_sha256=staged_sha,
             ) as job:
-                packer_methods[packer_name](
-                    temp_file,
-                    packer_config=packer_config,
-                    output_dir=output_dir,
-                )
+                try:
+                    wrapper.run(
+                        click_mode=click_mode,
+                        file_path=str(temp_file.resolve()),
+                        output_dir=str(output_dir),
+                    )
+                except Exception as e:
+                    wrapper.last_error = f"{type(e).__name__}: {e}"
+                    print(f"[ERROR] Failed to process {temp_file.name}: {e}")
+                    import traceback
+                    traceback.print_exc()
         finally:
-            close_all_windows()
+            try:
+                wrapper.close_application()
+            except Exception as e:
+                print(f"[WARNING] Failed to close {wrapper.__class__.__name__}: {e}")
             for path in self.sha_gate.quarantine_ungated(output_dir, samples_before):
                 print(f"[WARNING] File bypassed the gate, quarantined or flagged: {path}")
 
         self.last_job_rejected = job.result is not None and not job.result.accepted
-        return job.result is not None and job.result.accepted
+        accepted = job.result is not None and job.result.accepted
+        if not accepted and not self.last_job_rejected:
+            reason = wrapper.last_error or "packer finished without producing a valid output"
+            self.last_job_error = reason
+            self._record_failure(packer_name, temp_file.name, reason)
+        return accepted
 
     def run_single(
         self,
@@ -1644,7 +1750,7 @@ class GUIWrapperRunner:
         if not files:
             print("[INFO] All files already packed! Nothing to do.")
             self._record_report_row(
-                packer_name, {}, skipped_files, note="all files already packed"
+                packer_name, {}, skipped_files, note=""
             )
             return {}
 
@@ -1683,9 +1789,12 @@ class GUIWrapperRunner:
             desc=f"[{packer_name}] Files",
             position=1,
             leave=False,
+            disable=self._parallel,
         )
         try:
             for i, file_path in enumerate(file_bar, 1):
+                if _cancel_event.is_set():
+                    break
                 file_bar.set_postfix_str(file_path.name)
 
                 try:
@@ -1698,16 +1807,22 @@ class GUIWrapperRunner:
                     )
                 except Exception as e:
                     print(f"[ERROR] {file_path.name}: {type(e).__name__}: {e}")
-                    close_all_windows()
+                    self._record_failure(
+                        packer_name, output_names[file_path], f"{type(e).__name__}: {e}"
+                    )
                     success = False
                 results[output_names[file_path]] = success
                 if self.last_job_rejected:
                     rejected.append(output_names[file_path])
+                elif not success and self._parallel:
+                    reason = self.last_job_error or "failed"
+                    tqdm.write(
+                        f"[-] {packer_name} {output_names[file_path]}: {reason}",
+                        file=self._real_stdout,
+                    )
 
                 # Brief pause between files
-                if i < len(files):
-                    import time
-
+                if i < len(files) and not _cancel_event.is_set():
                     time.sleep(2)
         finally:
             file_bar.close()
@@ -1791,18 +1906,19 @@ class GUIWrapperRunner:
         failed = sum(1 for v in results.values() if v is False) - rejected
         already = len(skipped_files) if skipped_files else 0
         processed = sum(1 for v in results.values() if v is not None)
-        self.report_rows.append(
-            {
-                "packer": packer_name,
-                "packed": successful,
-                "rejected": rejected,
-                "failed": failed,
-                "skipped": already,
-                "total": processed + already,
-                "note": note,
-            }
-        )
-        write_json_report(self.report_json, self.report_rows, complete=False)
+        with self._report_lock:
+            self.report_rows.append(
+                {
+                    "packer": packer_name,
+                    "packed": successful,
+                    "rejected": rejected,
+                    "failed": failed,
+                    "skipped": already,
+                    "total": processed + already,
+                    "note": note,
+                }
+            )
+            write_json_report(self.report_json, self.report_rows, complete=False)
 
     def print_final_report(self):
         """Print an aggregated summary of every packer batch and write it to file.
@@ -2081,12 +2197,25 @@ Examples:
     )
 
     parser.add_argument(
+        "--workers",
+        type=positive_int,
+        default=DEFAULT_GUI_WORKERS,
+        help=f"Different GUI packers that run side by side (default: {DEFAULT_GUI_WORKERS}). "
+        "UI interaction is serialized while packing/watch phases overlap.",
+    )
+    parser.add_argument(
         "--skip-rejected-since",
         metavar="UTC_TIMESTAMP",
         help="Do not repeat jobs the SHA gate rejected since this time.",
     )
     parser.add_argument(
         "--report-json", metavar="PATH", help="Also write the results as JSON."
+    )
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Print wrapper logs directly to the console even when running packers in parallel.",
     )
 
     # Add packer-specific options for default packer
@@ -2237,60 +2366,127 @@ def _run(args, sha_gate, packers_to_run, source_dir, output_dir, main_dir, yaml_
                 uncheck_options=getattr(args, "uncheck", None),
             )
 
-        # Multi-packer mode — run each packer in sequence.
+        # Multi-packer mode — run distinct GUI packers side by side (up to --workers).
         if multi_run:
             all_packers = packers_to_run
             any_failed = False
+            lanes = min(getattr(args, "workers", DEFAULT_GUI_WORKERS), len(all_packers))
+            _cancel_event.clear()
 
+            if args.file:
+                file_path = Path(args.file).resolve()
+                if not file_path.exists():
+                    print(f"[ERROR] File not found: {file_path}")
+                    return 1
+            else:
+                file_path = None
+
+            real_stdout = sys.stdout
+            router = None
+            log_dir = runner.packed_root / "_audit" / "gui_logs"
+            if lanes > 1:
+                runner._parallel = True
+                runner._real_stdout = real_stdout
+                print(
+                    f"[*] Running {len(all_packers)} GUI packers with {lanes} parallel lane(s) "
+                    "(UI clicks serialized; watch phases overlap)"
+                )
+                if not getattr(args, "verbose", False):
+                    log_dir.mkdir(parents=True, exist_ok=True)
+                    router = _StdoutRouter(real_stdout)
+                    sys.stdout = router
+
+            def _run_packer_lane(packer_name: str) -> bool:
+                if _cancel_event.is_set():
+                    return True
+                log_handle = None
+                try:
+                    if router is not None:
+                        log_handle = (log_dir / f"{packer_name}.log").open(
+                            "a", encoding="utf-8", errors="replace"
+                        )
+                        router.set_target(log_handle)
+                    else:
+                        tqdm.write(f"\n{'#' * 60}", file=real_stdout)
+                        tqdm.write(f"PACKER: {packer_name}", file=real_stdout)
+                        tqdm.write(f"{'#' * 60}", file=real_stdout)
+                    if file_path is not None:
+                        return runner.run_single(packer_name, file_path)
+                    results = runner.run_batch(
+                        packer_name=packer_name,
+                        packer_config=None,
+                        output_dir=None,
+                        recursive=args.recursive,
+                        dry_run=args.dry_run,
+                        limit=args.limit,
+                        skip_existing=not args.no_skip,
+                    )
+                    return not any(v is False for v in results.values())
+                except Exception as e:
+                    tqdm.write(
+                        f"[ERROR] {packer_name} aborted: {type(e).__name__}: {e}",
+                        file=real_stdout,
+                    )
+                    runner._record_failure(
+                        packer_name, "-", f"aborted: {type(e).__name__}: {e}"
+                    )
+                    runner._record_report_row(
+                        packer_name, {}, [], note=f"aborted: {type(e).__name__}: {e}"
+                    )
+                    return False
+                finally:
+                    if router is not None:
+                        router.reset()
+                    if log_handle is not None:
+                        log_handle.close()
+
+            order = {p: idx for idx, p in enumerate(all_packers)}
             packer_bar = tqdm(
-                all_packers,
                 total=len(all_packers),
                 unit="packer",
                 desc="Packers completed",
                 position=0,
                 leave=True,
+                file=real_stdout,
             )
+            try:
+                if lanes == 1:
+                    for packer_name in all_packers:
+                        packer_bar.set_postfix_str(packer_name)
+                        if not _run_packer_lane(packer_name):
+                            any_failed = True
+                        packer_bar.update(1)
+                else:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=lanes) as executor:
+                        running = {
+                            executor.submit(_run_packer_lane, p): p for p in all_packers
+                        }
+                        try:
+                            for future in concurrent.futures.as_completed(running):
+                                packer_name = running[future]
+                                try:
+                                    ok = future.result()
+                                except Exception as e:
+                                    tqdm.write(
+                                        f"[ERROR] {packer_name} aborted: {type(e).__name__}: {e}",
+                                        file=real_stdout,
+                                    )
+                                    ok = False
+                                if not ok:
+                                    any_failed = True
+                                packer_bar.set_postfix_str(packer_name)
+                                packer_bar.update(1)
+                        except KeyboardInterrupt:
+                            _cancel_event.set()
+                            executor.shutdown(wait=False, cancel_futures=True)
+                            raise
+            finally:
+                if router is not None:
+                    sys.stdout = real_stdout
+                packer_bar.close()
 
-            if args.file:
-                file_path = Path(args.file).resolve()
-                if not file_path.exists():
-                    packer_bar.close()
-                    print(f"[ERROR] File not found: {file_path}")
-                    return 1
-                for packer_name in packer_bar:
-                    packer_bar.set_postfix_str(packer_name)
-                    tqdm.write(f"\n{'#' * 60}")
-                    tqdm.write(f"PACKER: {packer_name}")
-                    tqdm.write(f"{'#' * 60}")
-                    success = runner.run_single(packer_name, file_path)
-                    if not success:
-                       any_failed = True
-            else:
-                for packer_name in packer_bar:
-                    packer_bar.set_postfix_str(packer_name)
-                    tqdm.write(f"\n{'#' * 60}")
-                    tqdm.write(f"PACKER: {packer_name}")
-                    tqdm.write(f"{'#' * 60}")
-                    try:
-                        results = runner.run_batch(
-                            packer_name=packer_name,
-                            packer_config=None,
-                            output_dir=None,
-                            recursive=args.recursive,
-                            dry_run=args.dry_run,
-                            limit=args.limit,
-                            skip_existing=not args.no_skip,
-                        )
-                    except Exception as e:
-                        print(f"[ERROR] {packer_name} aborted: {type(e).__name__}: {e}")
-                        runner._record_report_row(
-                            packer_name, {}, [], note=f"aborted: {type(e).__name__}: {e}"
-                        )
-                        results = {packer_name: False}
-                    if any(v is False for v in results.values()):
-                        any_failed = True
-
-            packer_bar.close()
+            with runner._report_lock:
+                runner.report_rows.sort(key=lambda r: order.get(r["packer"], 999))
             write_json_report(args.report_json, runner.report_rows, complete=True)
             return 1 if any_failed else 0
 

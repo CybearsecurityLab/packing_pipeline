@@ -141,11 +141,17 @@ def _pack_all(args: argparse.Namespace, audit_dir: Path, names: list[str]) -> in
     cli += ["--packed-root", str(args.packed_root), "--benign-dir", str(args.benign_dir)]
     gui = [
         sys.executable, str(ROOT / "wrapper" / "gui_runner.py"), "--packer", "all",
+        "--workers", str(args.gui_workers),
         "--skip-rejected-since", started, "--report-json", str(reports["GUI"]),
         "--packed-root", str(args.packed_root), "--source-dir", str(args.benign_dir),
     ]
 
-    commands = {"CLI": ("CLI packers", cli), "GUI": ("GUI packers, one at a time", gui)}
+    gui_label = (
+        f"GUI packers ({args.gui_workers} parallel)"
+        if args.gui_workers > 1
+        else "GUI packers, one at a time"
+    )
+    commands = {"CLI": ("CLI packers", cli), "GUI": (gui_label, gui)}
     stages = {}
     for name in names:
         stages[name] = _run_stage(*commands[name], reports[name])
@@ -167,6 +173,7 @@ def _pack_all(args: argparse.Namespace, audit_dir: Path, names: list[str]) -> in
                    ensure_ascii=False, indent=1),
         encoding="utf-8")
     print(f"Summary: {summary_path}")
+    _print_failure_summary(audit_dir, started)
     if complete or args.stage == "all":
         _report_sizes(audit_dir, args.packed_root, args.benign_dir)
     if not complete and all(stages[n]["complete"] for n in names if n in stages) and (
@@ -179,6 +186,33 @@ def _pack_all(args: argparse.Namespace, audit_dir: Path, names: list[str]) -> in
     (audit_dir / "full_run.json").write_text(
         json.dumps({"started": started, "complete": True}), encoding="utf-8")
     return 1 if any(r["failed"] or r["rejected"] or r["notes"] for r in rows) else 0
+
+
+def _print_failure_summary(audit_dir: Path, started: str) -> None:
+    """Summarize recorded failure reasons from _audit/failures.jsonl since ``started``."""
+    failure_log = audit_dir / "failures.jsonl"
+    if not failure_log.is_file():
+        return
+    counts: dict[tuple[str, str], int] = {}
+    total = 0
+    try:
+        for line in failure_log.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if row.get("timestamp", "") < started:
+                continue
+            total += 1
+            key = (row.get("packer_dir", "?"), (row.get("reason") or "unknown")[:120])
+            counts[key] = counts.get(key, 0) + 1
+    except OSError:
+        return
+    if not total:
+        return
+    print(f"\nFailure reasons ({total} recorded in {failure_log}):")
+    for (packer, reason), n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])):
+        print(f"  {n:4d}x  {packer}: {reason}")
 
 
 def _report_sizes(audit_dir: Path, packed_root: Path, benign_dir: Path) -> None:
@@ -226,8 +260,11 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     p = commands.add_parser(
         "pack-all",
-        help="Run all CLI packers in parallel, then all GUI packers one at a time.")
+        help="Run all CLI packers in parallel, then all GUI packers in parallel.")
     p.add_argument("--workers", type=positive_int, default=4)
+    p.add_argument(
+        "--gui-workers", type=positive_int, default=4,
+        help="Different GUI packers that run side by side (default: 4). UI clicks are serialized.")
     p.add_argument("--wsl-workers", type=positive_int, default=1)
     p.add_argument(
         "--mem-budget-mb", type=positive_int, default=6500,

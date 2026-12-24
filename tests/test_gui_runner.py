@@ -99,3 +99,74 @@ def test_resume_skips_jobs_rejected_in_this_run(gui, runner, tmp_path):
     runner.sha_gate = gui.ShaGate(
         tmp_path / "packed_sources", pipeline="gui", skip_rejected_since="2000")
     assert runner.run_batch("mew") == {}
+
+
+def test_parallel_gui_lanes_overlap_and_log_failures(gui, tmp_path, monkeypatch):
+    import threading
+    import time
+
+    (tmp_path / "manifest.yaml").write_text(
+        'definitions:\n'
+        '- {packer_name: "mew", version: "1"}\n'
+        '- {packer_name: "packman", version: "1"}\n'
+        '- {packer_name: "rlpack", version: "1"}\n'
+    )
+    (tmp_path / "src").mkdir()
+    _add(tmp_path, "a.exe", b"payload-a")
+    monkeypatch.setattr(gui.BaseGUI, "is_file_locked", lambda *_a: False)
+
+    active = set()
+    peak = [0]
+    lock = threading.Lock()
+
+    def make_run(tag, fail=False):
+        def _run(self, file_path=None, output_dir=None, **_):
+            with lock:
+                active.add(tag)
+                peak[0] = max(peak[0], len(active))
+            time.sleep(0.15)
+            try:
+                if fail:
+                    self.last_error = f"{tag} refused input"
+                    return False
+                temp = Path(file_path)
+                temp.write_bytes(temp.read_bytes() + tag.encode())
+                self.move_protected_file_to_output(file_path, output_dir)
+                return True
+            finally:
+                with lock:
+                    active.discard(tag)
+        return _run
+
+    monkeypatch.setattr(gui.Mew, "run", make_run("mew"))
+    monkeypatch.setattr(gui.Packman, "run", make_run("packman"))
+    monkeypatch.setattr(gui.RLPack, "run", make_run("rlpack", fail=True))
+
+    report = tmp_path / "gui_report.json"
+    args = type("Args", (), {
+        "packer": ["mew", "packman", "rlpack"],
+        "workers": 3,
+        "file": None,
+        "recursive": False,
+        "dry_run": False,
+        "limit": None,
+        "no_skip": False,
+        "packed_root": str(tmp_path / "packed_sources"),
+        "report_json": str(report),
+        "verbose": False,
+    })()
+    gate = gui.ShaGate(tmp_path / "packed_sources", pipeline="gui")
+    rc = gui._run(
+        args, gate, ["mew", "packman", "rlpack"],
+        tmp_path / "src", None, tmp_path, tmp_path / "manifest.yaml",
+    )
+    assert rc == 1
+    assert peak[0] >= 2
+    data = json.loads(report.read_text())
+    assert data["complete"] is True
+    assert [(r["packer"], r["packed"], r["failed"]) for r in data["rows"]] == [
+        ("mew", 1, 0), ("packman", 1, 0), ("rlpack", 0, 1),
+    ]
+    flog = tmp_path / "packed_sources" / "_audit" / "failures.jsonl"
+    frows = [json.loads(line) for line in flog.read_text().splitlines()]
+    assert len(frows) == 1 and "rlpack refused input" in frows[0]["reason"]
