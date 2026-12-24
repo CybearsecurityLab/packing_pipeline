@@ -103,6 +103,29 @@ _job_slots = None
 _shared_memory = None
 _side_by_side = False
 _not_supported = NotSupported()
+_failure_log_lock = threading.Lock()
+
+
+def _record_failure(output_dir, packer_dir, test_case, app, reason):
+    """Append one failure record to <packed_root>/_audit/failures.jsonl."""
+    if not PACKED_OUTPUT_DIR:
+        return
+    audit_dir = os.path.join(PACKED_OUTPUT_DIR, "_audit")
+    try:
+        os.makedirs(audit_dir, exist_ok=True)
+        row = {
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()),
+            "pipeline": "cli",
+            "packer_dir": packer_dir,
+            "test_case": test_case,
+            "app": app,
+            "reason": str(reason).strip()[:500],
+        }
+        with _failure_log_lock:
+            with open(os.path.join(audit_dir, "failures.jsonl"), "a", encoding="utf-8") as f:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
 
 # --- DIALOG KILLER (Windows only) ---
 if os.name == "nt":
@@ -701,14 +724,16 @@ def pack_single_file(args):
         ok, message = _pack(args[:11], names, sha_gate.publish, sha_gate)
         if ok or message.startswith(("Skipped", "Cancelled", REJECTED_PREFIX, UNSUPPORTED_PREFIX)):
             return ok, message
-        reason = _not_supported.reason(args[10], message)
-        if not reason:
-            return ok, message
         output_dir = os.path.normpath(args[1])
-        _not_supported.record(
-            names[0] if names else os.path.basename(output_dir), os.path.basename(output_dir),
-            names[1] if len(names) > 1 else sanitize_filename(os.path.basename(args[0])), reason)
-        return False, UNSUPPORTED_PREFIX + reason
+        packer_dir = names[0] if names else os.path.basename(output_dir)
+        test_case = os.path.basename(output_dir)
+        app = names[1] if len(names) > 1 else sanitize_filename(os.path.basename(args[0]))
+        reason = _not_supported.reason(args[10], message)
+        if reason:
+            _not_supported.record(packer_dir, test_case, app, reason)
+            return False, UNSUPPORTED_PREFIX + reason
+        _record_failure(output_dir, packer_dir, test_case, app, message)
+        return ok, message
 
 
 def pack_intermediate(args):
@@ -1117,12 +1142,23 @@ def _pack(args, names, publish, sha_gate):
             None,
         )
 
-        if produced:
-            return deliver(produced, "Packed")
-
         combined_output = (
             f"STDOUT: {result.stdout.strip()} | STDERR: {result.stderr.strip()}"
         )
+        if produced:
+            # Some in-place packers (e.g. Upack) print an error and exit 0
+            # without modifying the file. Check for a listed refusal message
+            # before handing the untouched file to the SHA gate.
+            if (
+                output_behavior == "in_place"
+                and staged_pre_hash
+                and os.path.abspath(produced) == os.path.abspath(staging_out)
+                and _not_supported.reason(packer_name, combined_output)
+                and get_sha256(produced) == staged_pre_hash
+            ):
+                return False, f"Failed (Unchanged) - {combined_output}"
+            return deliver(produced, "Packed")
+
         return (
             False,
             f"Failed (No Output) - Behavior: {output_behavior} | {combined_output}",

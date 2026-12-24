@@ -2215,6 +2215,8 @@ not_supported_messages:
     - 'upx: .*: (CantPackException|NotCompressibleException).*'
   "hackupx":
     - 'upx: .*: (CantPackException|NotCompressibleException).*'
+  "astral_pe":
+    - 'DotNET files are not supported.*'
   "petite_v2.[23]":
     - "Sorry, Petite can't compress this file!.*"
   "petite_v2.4":
@@ -2224,8 +2226,13 @@ not_supported_messages:
     - 'Exit Code 3221225477'
   "mpress_*":
     - 'MPRESS: Compression increases file size'
+  "mpress_v1.27":
+    - 'MPRESS: Internal error while processing file'
+  "upack":
+    - 'Error:\[\d+\] .*'
   "enigma_protector_v7.80":
     - 'ERROR: Unexpect.*'
+    - 'File entropy : 1\.00'
   "hyperion_v1.2":
     - 'FASM returned an error'
   "hyperion_v2.3.1":
@@ -2358,6 +2365,7 @@ test_cases:
       allow_x86_switch: false
 
   - id: "KKRUNCHY_002_BEST"
+    slow: true
     <<: *kkrunchy_v023
     command_label: "Best Compression (Slow)"
     cli_template: "{bin} --best --out {out} {in}"
@@ -2945,6 +2953,7 @@ test_cases:
       allow_x64_switch: false
 
   - id: "MPRESS_002_LZMA_BEST"
+    slow: true
     <<: *mpress_v219
     command_label: "Best LZMA Parameters (Slow)"
     cli_template: "{bin} -s {out}"

@@ -131,6 +131,10 @@ def test_the_dialog_closer_touches_only_its_own_packer(pid, expected):
     ("upx_v0.62", "Exit Code 1 - STDOUT: x | STDERR: upx: C:\\t\\a.exe: CantPackException: bad", True),
     ("upx_v5.1.0", "STDERR: upx: C:\\t\\a.exe: NotCompressibleException", True),
     ("upx_v5.1.0", "STDERR: upx: C:\\t\\a.exe: IOException: can't open file", False),
+    ("astral_pe", "Exit Code 1 - STDOUT: [!] DotNET files are not supported in this version.", True),
+    ("enigma_protector_v7.80", "Exit Code 1 - STDOUT: [00:01:52] File entropy : 1.00 | STDERR:", True),
+    ("mpress_v1.27", "Exit Code 65545 - STDOUT: MPRESS | STDERR: MPRESS: Internal error while processing file.", True),
+    ("upack", "Failed (Unchanged) - STDOUT: Error:[2103] Can't compress data | STDERR:", True),
     ("petite_v2.2", "\nSorry, Petite can't compress this file! (2) | STDERR:", True),
     ("petite_v2.4", "Exit Code 1 - STDOUT: Petite 2.4", False),
     ("kkrunchy_v0.23a2", "\n - ERROR: files with exports or tls data are not supported", True),
@@ -139,3 +143,35 @@ def test_the_dialog_closer_touches_only_its_own_packer(pid, expected):
 def test_the_rules_of_the_manifest(packer, message, expected):
     corpus = pr.load_yaml(pr.YAML_CONFIG_FILE)
     assert bool(NotSupported(corpus["not_supported_messages"]).reason(packer, message)) == expected
+
+
+INPLACE_UPACK = """
+data = open(sys.argv[1], 'rb').read()
+if b'BBBB' in data:
+    print("Error:[2103] Can't compress data")
+    sys.exit(0)
+open(sys.argv[1], 'wb').write(data + b'packed')
+"""
+
+
+def test_inplace_exit_zero_refusal_is_not_supported_and_failures_are_logged(tmp_path, monkeypatch):
+    log = tmp_path / "ns.jsonl"
+    monkeypatch.setattr(pr, "_not_supported", NotSupported({"fake": [r"Error:\[\d+\] .*"]}, log))
+    src_b = tmp_path / "b.exe"
+    src_b.write_bytes(pe(b"BBBB"))
+    (ok, msg), _ = outputs._pack(
+        tmp_path, INPLACE_UPACK, src=src_b,
+        behavior="in_place", template="{python} {bin} {in}",
+    )
+    assert not ok and msg.startswith(PREFIX)
+    logged = json.loads(log.read_text())
+    assert logged["app"] == "b.exe" and "Error:[2103]" in logged["reason"]
+
+    # Real failures write a reason row to _audit/failures.jsonl.
+    froot = tmp_path / "f"
+    froot.mkdir()
+    row2, _ = outputs._run_all(froot, monkeypatch, REFUSES_B, {"c.exe": pe(b"CCCC")})
+    assert row2["failed"] == 1
+    flog = froot / "packed" / "_audit" / "failures.jsonl"
+    frow = json.loads(flog.read_text().splitlines()[0])
+    assert frow["app"] == "c.exe" and "crash" in frow["reason"]
