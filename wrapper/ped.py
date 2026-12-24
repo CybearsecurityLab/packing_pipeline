@@ -6,7 +6,6 @@ import time
 from pathlib import Path
 from base_gui import BaseGUI, activate_window
 import pyautogui
-import pyperclip
 import pygetwindow as gw
 import subprocess
 import traceback
@@ -220,8 +219,6 @@ class PEDiminisher(BaseGUI):
             # Step 6: Navigate file picker using file_path
             if file_path:
                 input_path = Path(file_path).resolve()
-                directory_path = str(input_path.parent)
-                file_name = input_path.name
 
                 # Wait for Explorer dialog to appear
                 picker_window = self.find_file_picker_window(timeout=self.LONG_TIMEOUT)
@@ -229,28 +226,9 @@ class PEDiminisher(BaseGUI):
                     print("[ERROR] File picker window did not appear")
                     return False
 
-                activate_window(picker_window)
-                time.sleep(0.3)
-
-                # Ctrl+L to focus address bar, type directory path
-                print(f"[INFO] Navigating to directory: {directory_path}")
-                pyautogui.hotkey("ctrl", "l")
-                time.sleep(0.3)
-                pyperclip.copy(directory_path)
-                pyautogui.hotkey("ctrl", "v")
-                time.sleep(0.2)
-                pyautogui.press("enter")
-                time.sleep(0.5)
-
-                # Ctrl+E to jump to file name field, type filename
-                print(f"[INFO] Entering file name: {file_name}")
-                pyautogui.hotkey("alt", "n")
-                time.sleep(0.3)
-                pyperclip.copy(file_name)
-                pyautogui.hotkey("ctrl", "v")
-                time.sleep(0.2)
-                pyautogui.press("enter")
-                time.sleep(0.5)
+                # Never through the address bar: Enter there starts the file.
+                if not self.paste_file_path_in_picker(str(input_path), input_path.name):
+                    return False
 
                 print("[SUCCESS] File selected in picker")
             else:

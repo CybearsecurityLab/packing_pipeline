@@ -6,8 +6,6 @@ import time
 import traceback
 from pathlib import Path
 from base_gui import BaseGUI
-import pyautogui
-import pyperclip
 import win32gui
 import win32process
 import pygetwindow as gw
@@ -183,26 +181,10 @@ class NSpack(BaseGUI):
             self.click_at_percent(0.9, 0.95, "Open button")
             time.sleep(1)
 
-            # Step 4: Select file via picker (direct keystrokes — no title matching needed)
-            print(f"[INFO] Navigating to directory: {input_file.parent}")
-            pyautogui.hotkey("ctrl", "l")
-            time.sleep(0.3)
-            pyperclip.copy(str(input_file.parent))
-            pyautogui.hotkey("ctrl", "v")
-            time.sleep(0.3)
-            pyautogui.press("enter")
-            time.sleep(1)
-
-            print(f"[INFO] Entering filename: {input_file.name}")
-            pyautogui.hotkey("alt", "n")
-            time.sleep(0.3)
-            pyperclip.copy(input_file.name)
-            pyautogui.hotkey("ctrl", "v")
-            time.sleep(0.3)
-            pyautogui.press("enter")
-            time.sleep(1)
-
-            print("[SUCCESS] File selected!")
+            # Step 4: Select file via picker. Never through the address bar: Enter there starts the file.
+            if not self.paste_file_path_in_picker(str(input_file), input_file.name):
+                self.close_application()
+                return False
 
             # Step 5: Click Compress button
             self.click_at_percent(0.1, 0.95, "Compress button")

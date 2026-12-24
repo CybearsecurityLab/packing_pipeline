@@ -6,7 +6,6 @@ import time
 from pathlib import Path
 from base_gui import BaseGUI, activate_window
 import pyautogui
-import pyperclip
 import traceback
 import win32gui
 import win32process
@@ -175,35 +174,10 @@ class RLPack(BaseGUI):
             # Step 8: Paste file path into the file picker
             if file_path:
                 input_file = Path(file_path).resolve()
-                directory = str(input_file.parent)
-                filename = input_file.name
-
-                # Ctrl+L to focus the address bar
-                print(f"[INFO] Navigating to directory: {directory}")
-                pyautogui.hotkey("ctrl", "l")
-                time.sleep(0.3)
-
-                # Type the directory path and press Enter
-                pyperclip.copy(directory)
-                pyautogui.hotkey("ctrl", "v")
-                time.sleep(0.3)
-                pyautogui.press("enter")
-                time.sleep(1)
-
-                # Alt+N to jump to the "File name:" box
-                print("[INFO] Jumping to filename box...")
-                pyautogui.hotkey("alt", "n")
-                time.sleep(0.3)
-
-                # Type the filename and press Enter (OK)
-                print(f"[INFO] Entering filename: {filename}")
-                pyperclip.copy(filename)
-                pyautogui.hotkey("ctrl", "v")
-                time.sleep(0.3)
-                pyautogui.press("enter")
-                time.sleep(0.5)
-
-                print("[SUCCESS] File selected!")
+                # Never through the address bar: Enter there starts the file.
+                if not self.paste_file_path_in_picker(str(input_file), input_file.name):
+                    self.close_application()
+                    return False
 
                 # Step 9: Tab 14 times to reach the Pack button
                 print("\n[INFO] Navigating to Pack button (Tab x14)...")
