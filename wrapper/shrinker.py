@@ -3,6 +3,7 @@ Shrinker (Shrink32) GUI Automation Wrapper - Using Base GUI Wrapper
 """
 
 import time
+import win32gui
 from pathlib import Path
 from base_gui import BaseGUI, _sha256_file
 import traceback
@@ -41,6 +42,17 @@ class Shrinker(BaseGUI):
         self._record_window_pid(self.window._hWnd)
         print(f"[SUCCESS] Shrinker ready: {self.window.title}")
         return True
+
+    def refusal(self):
+        """A box with OK alone is a refusal, for example 1012 "Unable to compress"; one with Cancel asks to overwrite the file."""
+        box = self.find_process_window("TMessageForm", timeout=0)
+        if not box:
+            return None
+        if "Cancel" in map(win32gui.GetWindowText, self._children(box._hWnd)):
+            print("[INFO] Shrinker asks to overwrite the file: OK")
+            self.press_enter(box)
+            return None
+        return "Shrinker shows a warning, for example 1011 (savings not significant) or 1012 (unable to compress)"
 
     def refused(self, file_path, sha_before):
         """True when a warning box is open and the file did not change."""
@@ -174,7 +186,7 @@ class Shrinker(BaseGUI):
             self.click_at_percent(0.40, 0.05, "Compress button")
             print("[INFO] Compression initiated!")
 
-            warning = self.find_process_window("TMessageForm")
+            warning = self.find_process_window("TMessageForm", timeout=self.IDLE_LIMIT)
             if not warning:
                 print("[ERROR] Shrinker did not ask to overwrite the file")
                 return False

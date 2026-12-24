@@ -310,6 +310,7 @@ class BaseGUI(ABC):
         "Choose File",
     ]
 
+    REFUSALS = ("already packed", "error while acces", "already running")  # in small letters
     NOT_A_PICKER = ()  # titles of other dialogs of the packer that can be open at that time
 
     ERROR_DIALOG_PATTERNS = [
@@ -644,7 +645,26 @@ class BaseGUI(ABC):
 
         enum_windows(show)
 
+    def refusal(self):
+        """Text of an open box in which the packer refuses the file, or None."""
+        pids, found = self.own_pids(), []
+
+        def look(hwnd, _):
+            if win32gui.IsWindowVisible(hwnd) and win32process.GetWindowThreadProcessId(hwnd)[1] in pids:
+                texts = [win32gui.GetWindowText(h) for h in (hwnd, *self._children(hwnd))]
+                found.extend(t for t in texts if any(r in t.lower() for r in self.REFUSALS))
+            return True
+
+        enum_windows(look)
+        return found[0] if found else None
+
     def is_stuck(self):
+        """The packer refused the file or does nothing any more. Call it at every check."""
+        refused = self.refusal()
+        if refused:
+            self.last_error = f"packer refused the file: {refused}"
+            print(f"\n[ERROR] {self.last_error}")
+            return True
         if self.idle_seconds() < self.IDLE_LIMIT:
             return False
         print(f"\n[ERROR] The packer has done nothing for {self.IDLE_LIMIT}s; giving up.")

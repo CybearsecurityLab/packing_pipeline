@@ -1771,6 +1771,7 @@ class GUIWrapperRunner:
                     print(f"  ... and {len(skipped_files) - 10} more")
 
             files = files_to_process
+        files = sorted(files, key=lambda f: f.stat().st_size)  # a huge file must not hold up the lane
 
         if limit:
             files = files[:limit]

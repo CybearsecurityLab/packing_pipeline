@@ -331,3 +331,30 @@ def test_pelock_releases_input_lock_and_stops_when_process_exits_unchanged(gui, 
     sha = base._sha256_file(target)
     assert wrapper.wait_for_protection_complete(target, sha) is None
     assert released == [True] and wrapper.last_error is not None
+
+
+def test_a_refusal_box_ends_the_wait_with_its_text(gui, base, monkeypatch, tmp_path):
+    texts = {1: "[Error]", 2: "Selected file is already packed with RLPack or some other packer!", 3: "RLPack - BasicEdition"}
+    windows = [3]
+    monkeypatch.setattr(base, "enum_windows", lambda callback: [callback(h, None) for h in windows])
+    monkeypatch.setattr(base, "win32process", SimpleNamespace(GetWindowThreadProcessId=lambda _h: (0, 42)))
+    monkeypatch.setattr(base, "win32gui", SimpleNamespace(IsWindowVisible=lambda _h: True, GetWindowText=texts.get))
+    wrapper = gui.RLPack("m.yaml", str(tmp_path))
+    monkeypatch.setattr(wrapper, "own_pids", lambda: {42})
+    monkeypatch.setattr(wrapper, "idle_seconds", lambda: 0)
+    monkeypatch.setattr(wrapper, "_children", lambda h: [2] if h == 1 else [])
+    assert not wrapper.is_stuck()
+    windows.append(1)
+    assert wrapper.is_stuck() and "already packed" in wrapper.last_error
+
+
+@pytest.mark.parametrize("buttons, refuses", [(["OK"], True), (["OK", "Cancel"], False)])
+def test_shrinker_question_is_answered_and_a_warning_is_a_refusal(gui, monkeypatch, tmp_path, buttons, refuses):
+    shrinker = sys.modules["shrinker"]
+    wrapper = gui.Shrinker("m.yaml", str(tmp_path))
+    pressed = []
+    monkeypatch.setattr(wrapper, "find_process_window", lambda *_a, **_k: SimpleNamespace(_hWnd=7))
+    monkeypatch.setattr(wrapper, "_children", lambda _h: range(len(buttons)))
+    monkeypatch.setattr(shrinker, "win32gui", SimpleNamespace(GetWindowText=lambda i: buttons[i]))
+    monkeypatch.setattr(wrapper, "press_enter", pressed.append)
+    assert bool(wrapper.refusal()) == refuses and bool(pressed) != refuses
