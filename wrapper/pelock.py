@@ -62,7 +62,7 @@ class PELock(BaseGUI):
         enum_windows(collect)
         return found[0] if found else None
 
-    def wait_until_usable(self, timeout=60):
+    def wait_until_usable(self, timeout=120):
         """Wait for the main window to accept clicks.
 
         A modal demo box keeps it disabled at first. Keys go only to a window of
@@ -87,6 +87,7 @@ class PELock(BaseGUI):
                 self._record_window_pid(main)
                 return True
             time.sleep(0.5)
+        self._print_windows()
         return False
 
     def wait_for_protection_complete(self, input_file: Path, sha_before: str) -> str | None:

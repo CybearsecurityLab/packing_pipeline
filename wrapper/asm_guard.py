@@ -347,7 +347,7 @@ class AsmGuard(BaseGUI):
                 return False
 
             # Step 3: Find main window (skip the splash titled plain "ASM Guard")
-            if not self.find_window(window_title="ASM Guard 2.", timeout=30):
+            if not self.find_window(window_title="ASM Guard 2.", timeout=self.LONG_TIMEOUT):
                 print("[ERROR] Could not find ASM Guard main window within timeout")
                 self.last_error = "ASM Guard main window did not open"
                 self.close_application()
@@ -393,6 +393,10 @@ class AsmGuard(BaseGUI):
 
             # Step 9: Paste the ACTUAL file path into the file picker
             print(f"\n[INFO] Preparing to paste file path...")
+            for _ in range(3):  # a click before the program has finished loading is lost
+                if self.find_file_picker_window(timeout=15):
+                    break
+                self.click_folder_finder()
             if not self.paste_file_path_in_picker(str(input_file), app_name):
                 print("[ERROR] Failed to select file in picker")
                 self.last_error = "ASM Guard file picker not found or failed"

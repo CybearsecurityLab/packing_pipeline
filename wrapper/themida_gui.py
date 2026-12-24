@@ -181,7 +181,7 @@ class ThemidaGUI(BaseGUI):
     #  Dismiss DEMO Warning dialog                                         #
     # ------------------------------------------------------------------ #
 
-    def dismiss_warning_dialog(self, timeout: int = 15) -> bool:
+    def dismiss_warning_dialog(self, timeout: int = 60) -> bool:
         """
         Wait for the Themida DEMO 'Warning' dialog and dismiss it via Enter.
 
@@ -325,7 +325,7 @@ class ThemidaGUI(BaseGUI):
                 return False
 
             self.dismiss_warning_dialog()
-            if not self.find_process_window("TfrmProtect", timeout=30):
+            if not self.find_process_window("TfrmProtect", timeout=self.LONG_TIMEOUT):
                 print("[ERROR] Themida did not open its Protect window")
                 self.cleanup_on_failure(str(input_path))
                 return False

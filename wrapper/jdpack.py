@@ -203,6 +203,11 @@ class JDPack(BaseGUI):
             print(f"[INFO] JDPack window found: '{self.window.title}'")
             time.sleep(0.5)
 
+            late_error = self.find_own_window(exact_title="Error", timeout=2)  # the start-up box can come after the window
+            if late_error:
+                self.press_enter(late_error)
+                time.sleep(1)
+
             # Step 3: Click Open button → launches Windows Explorer file picker
             self.click_at_percent(0.9, 0.37, "Open button")
             time.sleep(1)

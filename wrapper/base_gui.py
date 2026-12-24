@@ -336,7 +336,7 @@ class BaseGUI(ABC):
     ]
 
     SHORT_TIMEOUT = 5
-    LONG_TIMEOUT = 10
+    LONG_TIMEOUT = 60  # for a window to open; slow when many packers start at once
     # Longest time for one file. A last pass over the files that failed can raise it.
     EXTRA_LONG_TIMEOUT = int(os.environ.get("PACK_GUI_TIMEOUT", 500))
     CHECK_INTERVAL = 3
