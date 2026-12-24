@@ -5,7 +5,9 @@ This abstract class provides common functionality for automating
 GUI-based packer applications on Windows.
 """
 
+import copy
 import ctypes
+import functools
 import os
 import yaml
 import time
@@ -251,16 +253,28 @@ def _process_image(pid):
         kernel32.CloseHandle(handle)
 
 
+@functools.lru_cache(maxsize=None)
+def _real_path(path):
+    """Asked for every process several times a second by every lane, so the answer is kept."""
+    return os.path.normcase(os.path.realpath(path))
+
+
+@functools.lru_cache(maxsize=None)
+def _packer_definitions(yaml_path, _mtime_ns):
+    with open(yaml_path, "r", encoding="utf-8") as f:
+        return yaml.safe_load(f).get("definitions", [])
+
+
 def processes_running_from(directory, recursive=True):
     """PIDs whose executable lies in `directory` (or below it when recursive)."""
-    root_dir = os.path.normcase(os.path.realpath(directory))
+    root_dir = _real_path(str(directory))
     root = root_dir + os.sep
     found = []
     for pid in win32process.EnumProcesses():
         image = _process_image(pid) if pid else None
         if not image:
             continue
-        real_image = os.path.normcase(os.path.realpath(image))
+        real_image = _real_path(image)
         if recursive:
             if real_image.startswith(root):
                 found.append(pid)
@@ -435,12 +449,9 @@ class BaseGUI(ABC):
         packer_name = self.get_packer_name()
         print(f"[INFO] Loading packer configuration for '{packer_name}' from YAML...")
 
-        with open(self.yaml_path, "r", encoding="utf-8") as f:
-            data = yaml.safe_load(f)
-
-        for packer in data.get("definitions", []):
+        for packer in _packer_definitions(str(self.yaml_path), os.stat(self.yaml_path).st_mtime_ns):
             if packer.get("packer_name") == packer_name:
-                self.packer_info = packer
+                self.packer_info = copy.deepcopy(packer)
                 print(
                     f"[SUCCESS] Found {packer_name} v{packer.get('version', 'unknown')}"
                 )
