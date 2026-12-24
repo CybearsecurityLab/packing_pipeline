@@ -10,7 +10,8 @@ def pe_launchability(path: Path) -> tuple[str, str]:
     """("launchable", ...) or ("suspect", why). Only a hint: start_test.py asks Windows itself.
 
     Headers are read where they are: Armadillo and others put them far beyond the first 64 KB.
-    Windows compares the file size with the end of the last section in the table only. In the lab
+    Windows compares the file size with the end of the last section in the table only, and not if that
+    section has no bytes in the file. In the lab
     3 of 722 files with an earlier section beyond the end of the file ran, and none of the 438
     tried whose last section was cut off.
     """
@@ -47,7 +48,8 @@ def pe_launchability(path: Path) -> tuple[str, str]:
             (struct.unpack_from("<II", table, 40 * index + 16) for index in range(count)) if raw]
     if ends and max(ends) > 0xffffffff:
         return "suspect", "section_size_overflow"
-    if count and sum(struct.unpack_from("<II", table, 40 * count - 24)) > size:
+    raw, pointer = struct.unpack_from("<II", table, 40 * count - 24) if count else (0, 0)
+    if raw and raw + pointer > size:
         return "suspect", "truncated_image"
     if ends and max(ends) > size:
         return "suspect", "earlier_section_cut_off"

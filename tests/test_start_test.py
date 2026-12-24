@@ -46,6 +46,7 @@ class HeaderTests(unittest.TestCase):
         cases = {
             "last cut off": ([(512, 1024), (9000, 1536)], "truncated_image"),
             "earlier cut off, last empty": ([(135692, 1024), (0, 1024)], "earlier_section_cut_off"),
+            "last empty, pointing past the end": ([(135692, 1024), (0, 136716)], "earlier_section_cut_off"),
             "earlier cut off, last without pointer": ([(0xFF010000, 4096), (4096, 0)], "earlier_section_cut_off"),
             "sum over 32 bits": ([(512, 1024), (0xFFFFA2E8, 0x8F000)], "section_size_overflow"),
         }
