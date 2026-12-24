@@ -2213,8 +2213,10 @@ definitions:
 not_supported_messages:
   "upx_*":
     - 'upx: .*: (CantPackException|NotCompressibleException).*'
+    - 'upx: .*: IOException: file is too large.*'
   "hackupx":
     - 'upx: .*: (CantPackException|NotCompressibleException).*'
+    - 'upx: .*: IOException: file is too large.*'
   "astral_pe":
     - 'DotNET files are not supported.*'
   "petite_v2.[23]":
@@ -2226,8 +2228,11 @@ not_supported_messages:
     - 'Exit Code 3221225477'
   "mpress_*":
     - 'MPRESS: Compression increases file size'
+    - 'MPRESS: (Could not map view of file|Not enough memory).*'
   "mpress_v1.27":
     - 'MPRESS: Internal error while processing file'
+  "xcomp":
+    - 'Exit Code 3221225477'
   "upack":
     - 'Error:\[\d+\] .*'
   "enigma_protector_v7.80":
