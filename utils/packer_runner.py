@@ -104,6 +104,61 @@ _shared_memory = None
 _side_by_side = False
 _not_supported = NotSupported()
 _failure_log_lock = threading.Lock()
+_skipped_log_lock = threading.Lock()
+_min_free_gb = 0
+_low_disk_stopped = threading.Event()
+
+
+def _disk_free_gb(path):
+    target = path if os.path.exists(path) else os.path.dirname(os.path.abspath(path))
+    while target and not os.path.exists(target):
+        parent = os.path.dirname(target)
+        if parent == target:
+            break
+        target = parent
+    return shutil.disk_usage(target or ".").free / (1024 ** 3)
+
+
+def _check_disk_space(path):
+    """Stop cleanly if free space on the output volume drops below ``_min_free_gb``."""
+    if _min_free_gb <= 0:
+        return True
+    try:
+        free_gb = _disk_free_gb(path)
+    except OSError:
+        return True
+    if free_gb < _min_free_gb:
+        if not _low_disk_stopped.is_set():
+            _low_disk_stopped.set()
+            _cancel_event.set()
+            tqdm.write(
+                f"[!] Low disk space on {path}: {free_gb:.1f} GB free "
+                f"(< {_min_free_gb} GB guard) — stopping cleanly."
+            )
+        return False
+    return True
+
+
+def _record_skipped(packer_dir, test_case, app, reason):
+    """Append one size/budget skip record to <packed_root>/_audit/skipped.jsonl."""
+    if not PACKED_OUTPUT_DIR:
+        return
+    audit_dir = os.path.join(PACKED_OUTPUT_DIR, "_audit")
+    try:
+        os.makedirs(audit_dir, exist_ok=True)
+        row = {
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()),
+            "pipeline": "cli",
+            "packer_dir": packer_dir,
+            "test_case": test_case,
+            "app": app,
+            "reason": str(reason).strip()[:500],
+        }
+        with _skipped_log_lock:
+            with open(os.path.join(audit_dir, "skipped.jsonl"), "a", encoding="utf-8") as f:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
 
 
 def _record_failure(output_dir, packer_dir, test_case, app, reason):
@@ -777,7 +832,11 @@ def _pack(args, names, publish, sha_gate):
     if max_size_kb > 0:
         file_size_kb = os.path.getsize(src_path) / 1024
         if file_size_kb > max_size_kb:
-            return False, f"Skipped (Too large: {file_size_kb:.1f} KB)"
+            reason = f"Too large for --max-size-kb: {file_size_kb:.1f} KB > {max_size_kb} KB"
+            if sha_gate is not None:
+                test_id = os.path.basename(os.path.normpath(output_dir))
+                _record_skipped(packer_dir_name, test_id, safe_filename, reason)
+            return False, f"Skipped ({reason})"
 
     if os.path.exists(dst_path):
         return False, "Skipped (Exists)"
@@ -792,18 +851,24 @@ def _pack(args, names, publish, sha_gate):
             return False, UNSUPPORTED_PREFIX + reason
 
     # Estimate this job's peak RAM (for packers with a memory gate). Inputs whose
-    # estimate alone exceeds the whole budget can't run on this VM -> skip them.
+    # estimate alone exceeds the whole budget can't run on this VM -> record and skip.
     gate = _mem_gates.get(packer_name.lower())
     est_mb = 0.0
     if gate is not None:
         est_mb = gate.estimate_mb(os.path.getsize(src_path))
         if not gate.fits(est_mb):
             size_mb = os.path.getsize(src_path) / 1048576.0
-            return (
-                False,
-                f"Skipped (Too large for memory budget: {size_mb:.0f} MB input "
-                f"-> ~{est_mb:.0f} MB RAM > {gate.budget_mb:.0f} MB budget)",
+            reason = (
+                f"Too large for memory budget: {size_mb:.1f} MB input "
+                f"-> ~{est_mb:.0f} MB RAM > {gate.budget_mb:.0f} MB budget"
             )
+            if sha_gate is not None:
+                test_id = os.path.basename(os.path.normpath(output_dir))
+                _record_skipped(packer_dir_name, test_id, safe_filename, reason)
+            return False, f"Skipped ({reason})"
+
+    if not _check_disk_space(PACKED_OUTPUT_DIR or output_dir):
+        return False, "Cancelled"
 
     # Short, ASCII-safe, per-job-unique stem. Short names keep legacy packers
     # happy; the unique suffix means a packer that drops output into its own CWD
@@ -1678,6 +1743,12 @@ def main():
         help="Folder with the originals (default: benign_sources/x86).",
     )
     parser.add_argument(
+        "--min-free-gb",
+        type=int,
+        default=100,
+        help="Stop cleanly when free disk space on --packed-root drops below GB (default: 100, 0 to disable).",
+    )
+    parser.add_argument(
         "--skip-rejected-since",
         metavar="UTC_TIMESTAMP",
         help="Do not repeat jobs the SHA gate rejected since this time.",
@@ -1755,9 +1826,11 @@ def main():
         print(f"[!] SHA gate failed to open, nothing was packed: {type(e).__name__}: {e}")
         sys.exit(2)
 
-    global _job_slots, _shared_memory, _side_by_side, _not_supported
+    global _job_slots, _shared_memory, _side_by_side, _not_supported, _min_free_gb
     lanes = min(args.packers_at_once or args.workers, args.workers, len(packers))
     _side_by_side = lanes > 1
+    _min_free_gb = max(0, int(args.min_free_gb))
+    _low_disk_stopped.clear()
     _job_slots = threading.BoundedSemaphore(min(args.workers, cpu_count() or args.workers))
     if args.mem_budget_mb:
         _shared_memory = MemoryGate(args.mem_budget_mb, 0, 0, skip_oversize=False)
@@ -1805,8 +1878,11 @@ def main():
             tqdm.write("\n[!] Interrupted, waiting for the running jobs to stop...")
             raise
     packer_bar.close()
-    write_json_report(args.report_json, all_results, complete=True)
+    stopped_low_disk = _low_disk_stopped.is_set()
+    write_json_report(args.report_json, all_results, complete=not stopped_low_disk)
     print_final_report(all_results)
+    if stopped_low_disk:
+        sys.exit(3)
 
     # Post-packing verification
     if args.verify or args.verify_dry_run:

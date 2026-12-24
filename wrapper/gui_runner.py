@@ -169,6 +169,7 @@ DEFAULT_GUI_WORKERS = 4
 
 _THREAD_STATE = threading.local()
 _cancel_event = threading.Event()
+_low_disk_stopped = threading.Event()
 
 
 class _StdoutRouter:
@@ -231,6 +232,7 @@ class GUIWrapperRunner:
         self._failure_lock = threading.Lock()
         self._parallel = False
         self._real_stdout = sys.stdout
+        self.min_free_gb = 0
 
         # One row per packer batch, accumulated across the whole run (including
         # partial rows recorded on Ctrl+C) and printed by print_final_report.
@@ -267,6 +269,26 @@ class GUIWrapperRunner:
     @last_job_error.setter
     def last_job_error(self, value: Optional[str]) -> None:
         _THREAD_STATE.last_job_error = value
+
+    def _check_disk_space(self) -> bool:
+        """Stop cleanly if free space on packed_root drops below min_free_gb."""
+        if self.min_free_gb <= 0:
+            return True
+        try:
+            free_gb = shutil.disk_usage(self.packed_root).free / (1024 ** 3)
+        except OSError:
+            return True
+        if free_gb < self.min_free_gb:
+            if not _low_disk_stopped.is_set():
+                _low_disk_stopped.set()
+                _cancel_event.set()
+                tqdm.write(
+                    f"[!] Low disk space on {self.packed_root}: {free_gb:.1f} GB free "
+                    f"(< {self.min_free_gb} GB guard) — stopping cleanly.",
+                    file=self._real_stdout,
+                )
+            return False
+        return True
 
     def _record_failure(self, packer_name: str, app: str, reason: str) -> None:
         """Append one GUI failure record to <packed_root>/_audit/failures.jsonl."""
@@ -1793,7 +1815,7 @@ class GUIWrapperRunner:
         )
         try:
             for i, file_path in enumerate(file_bar, 1):
-                if _cancel_event.is_set():
+                if _cancel_event.is_set() or not self._check_disk_space():
                     break
                 file_bar.set_postfix_str(file_path.name)
 
@@ -2204,6 +2226,12 @@ Examples:
         "UI interaction is serialized while packing/watch phases overlap.",
     )
     parser.add_argument(
+        "--min-free-gb",
+        type=int,
+        default=100,
+        help="Stop cleanly when free disk space on --packed-root drops below GB (default: 100, 0 to disable).",
+    )
+    parser.add_argument(
         "--skip-rejected-since",
         metavar="UTC_TIMESTAMP",
         help="Do not repeat jobs the SHA gate rejected since this time.",
@@ -2355,6 +2383,9 @@ def _run(args, sha_gate, packers_to_run, source_dir, output_dir, main_dir, yaml_
             packed_root=args.packed_root,
         )
         runner.report_json = args.report_json
+        runner.min_free_gb = max(0, int(getattr(args, "min_free_gb", 0)))
+        _cancel_event.clear()
+        _low_disk_stopped.clear()
 
         # Build packer-specific config from args. Per-packer options only
         # make sense for a single packer; a multi-packer run uses defaults.
@@ -2487,7 +2518,10 @@ def _run(args, sha_gate, packers_to_run, source_dir, output_dir, main_dir, yaml_
 
             with runner._report_lock:
                 runner.report_rows.sort(key=lambda r: order.get(r["packer"], 999))
-            write_json_report(args.report_json, runner.report_rows, complete=True)
+            stopped_low_disk = _low_disk_stopped.is_set()
+            write_json_report(args.report_json, runner.report_rows, complete=not stopped_low_disk)
+            if stopped_low_disk:
+                return 3
             return 1 if any_failed else 0
 
         # Single-packer mode

@@ -132,6 +132,7 @@ def _pack_all(args: argparse.Namespace, audit_dir: Path, names: list[str]) -> in
         sys.executable, str(ROOT / "utils" / "packer_runner.py"), "all",
         "--workers", str(args.workers), "--wsl-workers", str(args.wsl_workers),
         "--mem-budget-mb", str(args.mem_budget_mb),
+        "--min-free-gb", str(args.min_free_gb),
         "--skip-rejected-since", started, "--report-json", str(reports["CLI"]),
     ]
     for option, value in (("--wsl-mem-budget-mb", args.wsl_mem_budget_mb),
@@ -142,6 +143,7 @@ def _pack_all(args: argparse.Namespace, audit_dir: Path, names: list[str]) -> in
     gui = [
         sys.executable, str(ROOT / "wrapper" / "gui_runner.py"), "--packer", "all",
         "--workers", str(args.gui_workers),
+        "--min-free-gb", str(args.min_free_gb),
         "--skip-rejected-since", started, "--report-json", str(reports["GUI"]),
         "--packed-root", str(args.packed_root), "--source-dir", str(args.benign_dir),
     ]
@@ -174,6 +176,7 @@ def _pack_all(args: argparse.Namespace, audit_dir: Path, names: list[str]) -> in
         encoding="utf-8")
     print(f"Summary: {summary_path}")
     _print_failure_summary(audit_dir, started)
+    _print_skipped_summary(audit_dir, started)
     if complete or args.stage == "all":
         _report_sizes(audit_dir, args.packed_root, args.benign_dir)
     if not complete and all(stages[n]["complete"] for n in names if n in stages) and (
@@ -213,6 +216,32 @@ def _print_failure_summary(audit_dir: Path, started: str) -> None:
     print(f"\nFailure reasons ({total} recorded in {failure_log}):")
     for (packer, reason), n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])):
         print(f"  {n:4d}x  {packer}: {reason}")
+
+
+def _print_skipped_summary(audit_dir: Path, started: str) -> None:
+    """Summarize size/memory-budget skips from _audit/skipped.jsonl since ``started``."""
+    skipped_log = audit_dir / "skipped.jsonl"
+    if not skipped_log.is_file():
+        return
+    rows = []
+    try:
+        for line in skipped_log.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if row.get("timestamp", "") >= started:
+                rows.append(row)
+    except OSError:
+        return
+    if not rows:
+        return
+    print(f"\nSize/memory skips ({len(rows)} recorded in {skipped_log}):")
+    for row in rows[:30]:
+        print(f"  {row.get('packer_dir', '?')} / {row.get('test_case', '')} / "
+              f"{row.get('app', '?')}: {row.get('reason', '')}")
+    if len(rows) > 30:
+        print(f"  ... {len(rows) - 30} more in {skipped_log}")
 
 
 def _report_sizes(audit_dir: Path, packed_root: Path, benign_dir: Path) -> None:
@@ -270,6 +299,9 @@ def main(argv: list[str] | None = None) -> int:
         "--mem-budget-mb", type=positive_int, default=6500,
         help="Estimated RAM all parallel CLI jobs may use together.")
     p.add_argument("--wsl-mem-budget-mb", type=positive_int, help="RAM for PEzor jobs.")
+    p.add_argument(
+        "--min-free-gb", type=int, default=100,
+        help="Stop cleanly when free disk space on --packed-root drops below GB (default: 100, 0 to disable).")
     p.add_argument("--packers-at-once", type=positive_int,
                    help="CLI packers that run side by side (default: as many as --workers).")
     p.add_argument("--stage", choices=("all", "cli", "gui"), default="all",

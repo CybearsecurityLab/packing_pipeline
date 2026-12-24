@@ -84,7 +84,7 @@ def test_packers_side_by_side_share_the_job_limit_and_the_memory(tmp_path, monke
     monkeypatch.setattr(pr.sys, "argv", [
         "packer_runner.py", "all", "--workers", "3", "--packed-root", str(tmp_path / "packed"),
         "--benign-dir", str(src), "--report-json", str(tmp_path / "r.json"),
-        "--mem-budget-mb", "100"])
+        "--mem-budget-mb", "100", "--min-free-gb", "0"])
     for name in ("BENIGN_SOURCE_DIR", "ARCH_MAP", "_job_slots", "_shared_memory",
                  "_side_by_side", "_not_supported"):
         value = getattr(pr, name)
@@ -179,3 +179,33 @@ def test_inplace_exit_zero_refusal_is_not_supported_and_failures_are_logged(tmp_
     flog = froot / "packed" / "_audit" / "failures.jsonl"
     frow = json.loads(flog.read_text().splitlines()[0])
     assert frow["app"] == "c.exe" and "crash" in frow["reason"]
+
+
+def test_memory_budget_skip_writes_row_and_disk_guard_stops_cleanly(tmp_path, monkeypatch):
+    packed_root = tmp_path / "packed"
+    monkeypatch.setattr(pr, "PACKED_OUTPUT_DIR", str(packed_root))
+    src = tmp_path / "big.exe"
+    src.write_bytes(pe(b"X" * 2048))
+    monkeypatch.setitem(pr._mem_gates, "fake", pr.MemoryGate(budget_mb=10, floor_mb=20, per_input_mb=1))
+    (ok, msg), _ = outputs._pack(
+        tmp_path, "open(sys.argv[2],'wb').write(open(sys.argv[1],'rb').read()+b'x')", src=src
+    )
+    assert not ok and "Too large for memory budget" in msg
+    srow = json.loads((packed_root / "_audit" / "skipped.jsonl").read_text().splitlines()[0])
+    assert srow["app"] == "big.exe" and "memory budget" in srow["reason"]
+
+    # Disk guard stops cleanly when free space is below _min_free_gb.
+    monkeypatch.setitem(pr._mem_gates, "fake", None)
+    monkeypatch.setattr(pr, "_min_free_gb", 100)
+    monkeypatch.setattr(pr, "_disk_free_gb", lambda _p: 50.0)
+    pr._cancel_event.clear()
+    pr._low_disk_stopped.clear()
+    try:
+        (ok2, msg2), _ = outputs._pack(
+            tmp_path / "d", "open(sys.argv[2],'wb').write(open(sys.argv[1],'rb').read()+b'x')", src=src
+        )
+        assert not ok2 and msg2 == "Cancelled"
+        assert pr._low_disk_stopped.is_set()
+    finally:
+        pr._cancel_event.clear()
+        pr._low_disk_stopped.clear()

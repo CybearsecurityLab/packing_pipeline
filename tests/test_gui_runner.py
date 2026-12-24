@@ -146,6 +146,7 @@ def test_parallel_gui_lanes_overlap_and_log_failures(gui, tmp_path, monkeypatch)
     args = type("Args", (), {
         "packer": ["mew", "packman", "rlpack"],
         "workers": 3,
+        "min_free_gb": 0,
         "file": None,
         "recursive": False,
         "dry_run": False,
@@ -170,3 +171,18 @@ def test_parallel_gui_lanes_overlap_and_log_failures(gui, tmp_path, monkeypatch)
     flog = tmp_path / "packed_sources" / "_audit" / "failures.jsonl"
     frows = [json.loads(line) for line in flog.read_text().splitlines()]
     assert len(frows) == 1 and "rlpack refused input" in frows[0]["reason"]
+
+
+def test_gui_disk_guard_stops_cleanly(gui, runner, tmp_path, monkeypatch):
+    _add(tmp_path, "a.exe", b"1")
+    runner.min_free_gb = 100
+    usage = type("U", (), {"free": 50 * (1024 ** 3)})()
+    monkeypatch.setattr(gui.shutil, "disk_usage", lambda _p: usage)
+    gui._cancel_event.clear()
+    gui._low_disk_stopped.clear()
+    try:
+        assert runner.run_batch("mew") == {}
+        assert gui._low_disk_stopped.is_set()
+    finally:
+        gui._cancel_event.clear()
+        gui._low_disk_stopped.clear()
