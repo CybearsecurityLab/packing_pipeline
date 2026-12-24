@@ -78,11 +78,11 @@ def use_desktop(name):
 class DesktopProcess:
     """A process on a given desktop, with the methods of Popen that the wrappers use."""
 
-    def __init__(self, exe, desktop):
+    def __init__(self, exe, desktop, arguments=()):
         info = win32process.STARTUPINFO()
         info.lpDesktop = "winsta0\\" + desktop
         self._handle, thread, self.pid, _ = win32process.CreateProcess(
-            None, f'"{exe}"', None, None, False, WINDOW_PACKER_PRIORITY, None, str(Path(exe).parent), info
+            None, subprocess.list2cmdline([str(exe), *map(str, arguments)]), None, None, False, WINDOW_PACKER_PRIORITY, None, str(Path(exe).parent), info
         )
         thread.Close()
         self.returncode = None
@@ -532,12 +532,13 @@ class BaseGUI(ABC):
 
     # ========== WINDOW MANAGEMENT ==========
 
-    def launch_application(self, shell=False):
+    def launch_application(self, shell=False, arguments=()):
         """
         Launch the packer GUI application.
 
         Args:
             shell (bool): Whether to use the shell as the executable program. Defaults to False.
+            arguments: Command line arguments, DIRECT only.
 
         Returns:
             bool: True if launched successfully
@@ -558,7 +559,7 @@ class BaseGUI(ABC):
         self.kill_leftover_processes()  # an earlier file may have ended with its window open
         self._launched_at = time.time()
         if self.DIRECT:
-            self.process = DesktopProcess(exe_path, _thread_desktop.name)
+            self.process = DesktopProcess(exe_path, _thread_desktop.name, arguments)
         else:
             self.process = subprocess.Popen(
                 str(exe_path), cwd=exe_path.parent, shell=shell, creationflags=WINDOW_PACKER_PRIORITY)
@@ -721,13 +722,20 @@ class BaseGUI(ABC):
             ctypes.c_void_p(hwnd), win32con.WM_GETTEXT, ctypes.c_size_t(length + 1), buffer, win32con.SMTO_NORMAL, 20000, None)
         return buffer.value
 
-    def _press(self, control, x=0.5, y=0.5):
-        """Mouse click as messages to exactly this control, at a share of its size."""
+    def _press(self, control, x=0.5, y=0.5, hold=0):
+        """Mouse click as messages to exactly this control, at a share of its size.
+
+        hold: seconds between press and release. Themida's toolbar drops a held button, because the real mouse is
+        elsewhere; ASM Guard ignores a click without a pause.
+        """
         left, top, right, bottom = win32gui.GetWindowRect(control)
         point = win32api.MAKELONG(int((right - left) * x), int((bottom - top) * y))
         for message, keys in ((win32con.WM_MOUSEMOVE, 0), (win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON)):
-            win32gui.SendMessageTimeout(control, message, keys, point, win32con.SMTO_NORMAL, 20000)
-        time.sleep(0.3)  # some programs ignore a press without a pause before the release
+            if hold:
+                win32gui.SendMessageTimeout(control, message, keys, point, win32con.SMTO_NORMAL, 20000)
+            else:
+                win32gui.PostMessage(control, message, keys, point)
+        time.sleep(hold)
         win32gui.PostMessage(control, win32con.WM_LBUTTONUP, 0, point)  # may open a dialog, so do not wait
 
     def wait_until(self, check, timeout):

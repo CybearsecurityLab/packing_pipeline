@@ -268,7 +268,7 @@ class AsmGuard(BaseGUI):
         before = self._text(log)
         for attempt in range(1, 11):
             try:
-                self._press(button)
+                self._press(button, hold=0.3)
             except pywintypes.error:
                 pass  # too busy to answer; the log shows whether the press arrived
             print(f"[ACTION] PROTECT THE APPLICATION pressed ({attempt})")
