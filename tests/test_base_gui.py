@@ -235,8 +235,9 @@ def test_pelock_waits_for_the_demo_box_and_never_types_blindly(
     monkeypatch.setattr(pelock, "win32process", SimpleNamespace(
         GetWindowThreadProcessId=lambda h: (0, 99 if h == 7 else 42)))
     monkeypatch.setattr(pelock, "win32gui", SimpleNamespace(
-        IsWindowVisible=lambda h: True, GetWindowText=titles.get, EnumWindows=enum,
+        IsWindowVisible=lambda h: True, GetWindowText=titles.get,
         IsWindowEnabled=lambda h: 6 not in windows))
+    monkeypatch.setattr(pelock, "enum_windows", lambda callback: enum(callback, None))
     monkeypatch.setattr(pelock, "gw", SimpleNamespace(Win32Window=lambda h: h))
     typed = []
     monkeypatch.setitem(sys.modules, "pyautogui", SimpleNamespace(press=typed.append))
@@ -283,7 +284,8 @@ def test_program_manager_is_excluded_and_jdpack_ignores_other_windows(gui, base,
 
     monkeypatch.setattr(jdpack, "time", base.time)
     monkeypatch.setattr(jdpack, "win32gui", SimpleNamespace(
-        IsWindowVisible=lambda _h: True, GetWindowText=titles.get, EnumWindows=enum))
+        IsWindowVisible=lambda _h: True, GetWindowText=titles.get))
+    monkeypatch.setattr(jdpack, "enum_windows", lambda callback: enum(callback, None))
     monkeypatch.setattr(jdpack, "win32process", SimpleNamespace(
         GetWindowThreadProcessId=lambda h: (0, pids[h])))
     monkeypatch.setitem(sys.modules, "pygetwindow", SimpleNamespace(
@@ -300,19 +302,20 @@ def test_telock_confirms_high_entrypoint_dialog_and_closes_error_without_focus(g
     monkeypatch.setattr(telock, "time", base.time)
     wrapper = gui.Telock("m.yaml", str(tmp_path))
     pressed = []
-    monkeypatch.setattr(telock, "pyautogui", SimpleNamespace(press=pressed.append))
-    monkeypatch.setattr(telock, "activate_window", lambda _w: None)
+    monkeypatch.setattr(wrapper, "press_enter", lambda window: pressed.append(window._hWnd))
+    monkeypatch.setattr(wrapper, "_children", lambda _h: [1])
+    monkeypatch.setattr(telock, "win32gui", SimpleNamespace(GetWindowText=lambda _h: "Not enough room"))
     monkeypatch.setattr(
         wrapper, "find_own_window",
         lambda exact_title=None, **_k: SimpleNamespace(_hWnd=77, title=exact_title)
         if exact_title in ("Confirm", "Error") else None,
     )
     assert wrapper.confirm_continue_dialog(timeout=1) is True
-    assert pressed == ["enter"]
+    assert pressed == [77]
     dismissed = []
     monkeypatch.setattr(wrapper, "dismiss_dialog", dismissed.append)
     assert wrapper.check_for_error_dialog() is True
-    assert dismissed == [77]
+    assert dismissed == [77] and "Not enough room" in wrapper.last_error
 
 
 def test_pelock_releases_input_lock_and_stops_when_process_exits_unchanged(gui, base, monkeypatch, tmp_path):

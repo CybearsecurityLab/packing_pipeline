@@ -310,6 +310,8 @@ class BaseGUI(ABC):
         "Choose File",
     ]
 
+    NOT_A_PICKER = ()  # titles of other dialogs of the packer that can be open at that time
+
     ERROR_DIALOG_PATTERNS = [
         "access violation",
         "fatal",
@@ -1033,6 +1035,11 @@ class BaseGUI(ABC):
                 subprocess.run(
                     ["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True
                 )
+            deadline = time.time() + 30  # some packers refuse to start while an old instance is still ending
+            while time.time() < deadline and processes_running_from(
+                self.get_exe_path().parent, recursive=self.KILL_SUBDIRS
+            ):
+                time.sleep(0.2)
         except Exception as e:
             print(f"[WARNING] Could not end leftover packer processes: {e}")
 
@@ -1272,7 +1279,7 @@ class BaseGUI(ABC):
 
     # ========== FILE PICKER AUTOMATION ==========
 
-    def find_file_picker_window(self, timeout=SHORT_TIMEOUT):
+    def find_file_picker_window(self, timeout=IDLE_LIMIT):
         """
         Find the Windows Explorer/File Picker window.
 
@@ -1301,7 +1308,7 @@ class BaseGUI(ABC):
                         if win32gui.GetClassName(hwnd) != "#32770":
                             return True
                         title = win32gui.GetWindowText(hwnd)
-                        if not title:
+                        if not title or title in self.NOT_A_PICKER:
                             return True
                         _, pid = win32process.GetWindowThreadProcessId(hwnd)
                         matches_pat = any(

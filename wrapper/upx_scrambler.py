@@ -47,10 +47,6 @@ class UpxScramblerBase(BaseGUI):
         """Return the packer name for YAML lookup"""
         return self._packer_name
 
-    def find_file_picker_window(self, timeout=10):
-        """Find the file picker dialog owned by this UPX Scrambler process."""
-        return super().find_file_picker_window(timeout=timeout)
-
     def upx_input(self, config):
         """UPX binary and command that make the input of this scrambler.
 

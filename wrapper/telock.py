@@ -3,6 +3,7 @@ tElock GUI Automation Wrapper - Using Base GUI Wrapper
 """
 
 import time
+import win32gui
 from pathlib import Path
 from base_gui import BaseGUI
 import traceback
@@ -32,10 +33,6 @@ class Telock(BaseGUI):
         """Return the packer name for YAML lookup"""
         return "telock_v0.98"
 
-    def find_file_picker_window(self, timeout=10):
-        """Find tElock's file picker dialog (owned #32770 dialog, never main window)."""
-        return super().find_file_picker_window(timeout=timeout)
-
     def confirm_continue_dialog(self, timeout=3):
         """Accept tElock's 'Confirm' dialog (e.g. high entrypoint RVA warning).
 
@@ -59,7 +56,8 @@ class Telock(BaseGUI):
         win = self.find_own_window(exact_title="Error", timeout=0)
         if win:
             print(f"[WARNING] Error dialog detected: '{win.title}'")
-            self.last_error = "tElock showed an Error dialog"
+            text = " ".join(t for t in map(win32gui.GetWindowText, self._children(win._hWnd)) if len(t) > 6)
+            self.last_error = f"tElock showed an Error dialog: {text}"
             self.dismiss_dialog(win._hWnd)
             return True
         return False

@@ -30,6 +30,7 @@ class PELock(BaseGUI):
 
     DIRECT = True
 
+    NOT_A_PICKER = (DEMO_BOX,)
     DEMO_BOX_SECONDS = 8  # the box normally closes by itself
 
     # Extra file picker patterns PELock may use
@@ -87,10 +88,6 @@ class PELock(BaseGUI):
                 return True
             time.sleep(0.5)
         return False
-
-    def find_file_picker_window(self, timeout=10):
-        """Find PELock's file picker dialog (preferring its own process)."""
-        return super().find_file_picker_window(timeout=timeout)
 
     def wait_for_protection_complete(self, input_file: Path, sha_before: str) -> str | None:
         """Release the input lock and watch until PELock modifies and releases the file."""

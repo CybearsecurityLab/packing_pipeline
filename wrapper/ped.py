@@ -220,7 +220,7 @@ class PEDiminisher(BaseGUI):
                 input_path = Path(file_path).resolve()
 
                 # Wait for Explorer dialog to appear
-                picker_window = self.find_file_picker_window(timeout=self.LONG_TIMEOUT)
+                picker_window = self.find_file_picker_window()
                 if not picker_window:
                     print("[ERROR] File picker window did not appear")
                     return False

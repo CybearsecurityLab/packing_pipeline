@@ -12,7 +12,7 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 GUI_MODULES = (
     "pyautogui", "pyperclip", "pygetwindow", "win32gui", "win32con", "win32api",
-    "win32process", "win32file", "pywintypes", "winerror", "win32clipboard",
+    "win32process", "win32service", "win32event", "win32file", "pywintypes", "winerror", "win32clipboard",
     "win32event", "win32ui", "screeninfo", "pywinauto",
     "pywinauto.application", "pywinauto.keyboard",
 )
