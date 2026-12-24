@@ -116,7 +116,7 @@ class AsmGuard(BaseGUI):
             activate_window(self.window)
             time.sleep(0.2)
 
-            client_info = self._get_client_area_info(self.window.title)
+            client_info = self._get_client_area_info(self.window._hWnd)
             if not client_info:
                 return False
 
@@ -346,22 +346,16 @@ class AsmGuard(BaseGUI):
             if not self.launch_application():
                 return False
 
-            # Step 3: Find window
-            if not self.find_window():
-                print("[ERROR] Could not find window within timeout")
+            # Step 3: Find main window (skip the splash titled plain "ASM Guard")
+            if not self.find_window(window_title="ASM Guard 2.", timeout=30):
+                print("[ERROR] Could not find ASM Guard main window within timeout")
+                self.last_error = "ASM Guard main window did not open"
                 self.close_application()
                 return False
 
             # Step 4: Wait for window to fully load
             print("\n[INFO] Waiting for window to fully load...")
             time.sleep(2)
-
-            try:
-                import pygetwindow as gw
-
-                self.window = gw.getWindowsWithTitle(self.window.title)[0]
-            except Exception:
-                pass
 
             # Step 5: Get dimensions
             self.get_window_dimensions()
@@ -377,7 +371,10 @@ class AsmGuard(BaseGUI):
             # Step 7: Click the file finder
             print("\n[INFO] Clicking file finder...")
             if not self.click_folder_finder():
-                print("[WARNING] File finder click may have failed")
+                print("[ERROR] Failed to click file finder")
+                self.last_error = "ASM Guard file finder click failed"
+                self.close_application()
+                return False
 
             # Step 8: Handle file path - ALWAYS USE ABSOLUTE PATH
             if file_path is None:
@@ -397,7 +394,10 @@ class AsmGuard(BaseGUI):
             # Step 9: Paste the ACTUAL file path into the file picker
             print(f"\n[INFO] Preparing to paste file path...")
             if not self.paste_file_path_in_picker(str(input_file), app_name):
-                print("[WARNING] File path pasting may have failed")
+                print("[ERROR] Failed to select file in picker")
+                self.last_error = "ASM Guard file picker not found or failed"
+                self.cleanup_on_failure(str(input_file))
+                return False
 
             time.sleep(0.5)
 
@@ -545,6 +545,10 @@ class AsmGuard(BaseGUI):
                         print(f"[INFO] Final size: {current_size:,} bytes")
                         return str(protected_path)
             else:
+                if not self.own_pids():
+                    print(f"\n[ERROR] ASM Guard exited before creating {protected_path.name}")
+                    self.last_error = "ASM Guard exited without producing output"
+                    return None
                 # File hasn't been created yet
                 print(
                     f"  [{elapsed}s] Processing (waiting for file creation)...",

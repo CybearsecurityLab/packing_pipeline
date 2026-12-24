@@ -8,7 +8,7 @@ from pathlib import Path
 import pygetwindow as gw
 import win32gui
 import win32process
-from base_gui import BaseGUI, activate_window
+from base_gui import BaseGUI, _sha256_file, activate_window
 
 
 MAIN_WINDOW = "PELock Demo"
@@ -90,32 +90,44 @@ class PELock(BaseGUI):
         return False
 
     def find_file_picker_window(self, timeout=10):
-        """Override to debug-print all visible window titles when picker not found."""
-        print("\n[INFO] Searching for file picker window...")
-        start_time = time.time()
+        """Find PELock's file picker dialog (preferring its own process)."""
+        return super().find_file_picker_window(timeout=timeout)
 
-        patterns = self.FILE_PICKER_PATTERNS
-
-        while time.time() - start_time < timeout:
-            try:
-                all_titles = [t for t in gw.getAllTitles() if t.strip()]
-                for title in all_titles:
-                    if any(p.lower() in title.lower() for p in patterns):
-                        print(f"[SUCCESS] Found file picker: '{title}'")
-                        return gw.getWindowsWithTitle(title)[0]
-            except Exception as e:
-                print(f"[DEBUG] Error during search: {e}")
-            time.sleep(0.3)
-
-        print("[DEBUG] All visible window titles at timeout:")
-        try:
-            for title in gw.getAllTitles():
-                if title.strip():
-                    print(f"  - '{title}'")
-        except Exception:
-            pass
-
-        print("[ERROR] File picker window not found within timeout")
+    def wait_for_protection_complete(self, input_file: Path, sha_before: str) -> str | None:
+        """Release the input lock and watch until PELock modifies and releases the file."""
+        self.release_input()
+        deadline = time.time() + max(self.WAIT_DURATION, self.EXTRA_LONG_TIMEOUT)
+        check_interval = 3
+        required_stable = 3
+        stable = 0
+        changed = False
+        start = time.time()
+        time.sleep(5)
+        while time.time() < deadline:
+            elapsed = int(time.time() - start)
+            if input_file.exists() and not self.is_file_locked(str(input_file)):
+                if not changed:
+                    try:
+                        changed = _sha256_file(input_file) != sha_before
+                    except OSError:
+                        changed = False
+                if changed:
+                    stable += 1
+                    print(f"  [{elapsed}s] Output changed & unlocked ({stable}/{required_stable})")
+                    if stable >= required_stable:
+                        return str(input_file)
+                elif self.process and self.process.poll() is not None:
+                    print(f"  [{elapsed}s] PELock exited without modifying the file")
+                    self.last_error = "PELock exited without modifying the file"
+                    return None
+                elif elapsed >= self.WAIT_DURATION:
+                    print(f"  [{elapsed}s] File unchanged after {self.WAIT_DURATION}s")
+                    self.last_error = f"PELock left file unchanged after {self.WAIT_DURATION}s"
+                    return None
+            else:
+                stable = 0
+            time.sleep(check_interval)
+        self.last_error = f"PELock timed out after {int(time.time() - start)}s"
         return None
 
     def run(self, click_mode="all", file_path=None, output_dir=None):
@@ -195,22 +207,21 @@ class PELock(BaseGUI):
             print("[SUCCESS] File loaded!")
 
             # Step 8: Click "Protect File" button at (0.25, 0.85)
+            sha_before = _sha256_file(input_file)
             time.sleep(0.5)
             self.click_at_percent(0.25, 0.85, "Protect File button")
             print("[INFO] Protection initiated!")
 
-            # Step 9: Wait 60 seconds for processing
-            print(f"\n[INFO] Waiting {self.WAIT_DURATION} seconds...")
-            for elapsed in range(0, self.WAIT_DURATION, 10):
-                remaining = self.WAIT_DURATION - elapsed
-                print(f"  [{elapsed}s elapsed] {remaining}s remaining...")
-                time.sleep(min(10, remaining))
-            print(f"[INFO] Wait complete ({self.WAIT_DURATION}s elapsed)")
+            # Step 9: Release input lock and wait for PELock to modify & unlock the file
+            packed_file = self.wait_for_protection_complete(input_file, sha_before)
+            if not packed_file:
+                self.close_application()
+                return False
 
             # Step 10: Move output if specified
             if output_dir:
                 final_path = self.move_protected_file_to_output(
-                    str(input_file), output_dir
+                    packed_file, output_dir
                 )
                 if final_path:
                     print(f"\n{'=' * 60}")

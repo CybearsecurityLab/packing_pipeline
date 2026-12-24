@@ -34,72 +34,37 @@ class Telock(BaseGUI):
         return "telock_v0.98"
 
     def find_file_picker_window(self, timeout=10):
+        """Find tElock's file picker dialog (owned #32770 dialog, never main window)."""
+        return super().find_file_picker_window(timeout=timeout)
+
+    def confirm_continue_dialog(self, timeout=3):
+        """Accept tElock's 'Confirm' dialog (e.g. high entrypoint RVA warning).
+
+        Called right after clicking 'tElock it!' while holding the input lock.
+        The 'Yes' button is focused by default, so Enter accepts it.
         """
-        Find the file picker window opened by tElock.
-
-        Overrides base class to log all visible window titles for debugging
-        and use a broader set of patterns to catch tElock's dialog.
-        """
-        print("\n[INFO] Searching for file picker window...")
-        start_time = time.time()
-
-        # Broader patterns including the base ones
-        patterns = self.FILE_PICKER_PATTERNS + [
-            "telock",
-            "Ouvrir",  # French
-            "Abrir",  # Spanish
-            "Öffnen",  # German
-            "Save",
-            "File",
-        ]
-
-        while time.time() - start_time < timeout:
-            try:
-                all_titles = [t for t in gw.getAllTitles() if t.strip()]
-
-                for title in all_titles:
-                    if any(p.lower() in title.lower() for p in patterns):
-                        print(f"[SUCCESS] Found file picker: '{title}'")
-                        return gw.getWindowsWithTitle(title)[0]
-
-            except Exception as e:
-                print(f"[DEBUG] Error during file picker search: {e}")
-
-            time.sleep(0.3)
-
-        # If we get here, print all titles for debugging
-        print("[DEBUG] All visible window titles:")
-        try:
-            for title in gw.getAllTitles():
-                if title.strip():
-                    print(f"  - '{title}'")
-        except Exception:
-            pass
-
-        print("[ERROR] File picker window not found within timeout")
-        return None
+        dialog = self.find_own_window(exact_title="Confirm", timeout=timeout)
+        if not dialog:
+            return False
+        print(f"[INFO] Confirming tElock prompt: '{dialog.title}'")
+        activate_window(dialog)
+        time.sleep(0.2)
+        pyautogui.press("enter")
+        time.sleep(0.3)
+        return True
 
     def check_for_error_dialog(self):
-        """
-        Check if tElock has opened an error dialog (title exactly "Error").
+        """Check if tElock opened an error dialog owned by its own process.
 
-        Returns:
-            bool: True if an error dialog is detected
+        Closes it via WM_CLOSE without stealing keyboard focus (safe after
+        release_input under parallel GUI execution).
         """
-        try:
-            for win in gw.getAllWindows():
-                if win.title.strip() == "Error" and win.visible:
-                    print(f"[WARNING] Error dialog detected: '{win.title}'")
-                    try:
-                        activate_window(win)
-                        time.sleep(0.2)
-                        pyautogui.press("enter")
-                        time.sleep(0.2)
-                    except Exception:
-                        pass
-                    return True
-        except Exception as e:
-            print(f"[DEBUG] Error dialog check failed: {e}")
+        win = self.find_own_window(exact_title="Error", timeout=0)
+        if win:
+            print(f"[WARNING] Error dialog detected: '{win.title}'")
+            self.last_error = "tElock showed an Error dialog"
+            self.dismiss_dialog(win._hWnd)
+            return True
         return False
 
     def wait_for_packing_complete(self, input_file_path):
@@ -249,6 +214,7 @@ class Telock(BaseGUI):
             # Step 6: Click the "tElock it!" button
             time.sleep(0.5)
             self.click_at_percent(0.50, 0.85, "tElock it! button")
+            self.confirm_continue_dialog(timeout=3)
 
             print("[INFO] Packing process initiated!")
 

@@ -28,12 +28,8 @@ class YodaProtectorV101Base(BaseGUI):
         raise NotImplementedError("Subclasses must override get_packer_name()")
 
     def _close_yoda_window(self):
-        """Close the yoda window by title, since self.process is the cmd shell."""
-        if self.find_window(window_title="yoda", timeout=3) and self.window:
-            import win32gui
-            win32gui.PostMessage(self.window._hWnd, 0x0010, 0, 0)  # WM_CLOSE
-            time.sleep(1)
-            print("[INFO] Yoda's Protector window closed.")
+        """Close only this Yoda's Protector instance."""
+        self.close_application()
 
     def wait_for_packing_complete(self, input_file_path):
         """
@@ -126,22 +122,19 @@ class YodaProtectorV101Base(BaseGUI):
                 print("[ERROR] Failed to load packer info from YAML")
                 return False
 
-            # Step 2: Launch application via 'cmd /c start' to fully isolate
-            # the old binary from our Python process.
-            exe_path = self.get_exe_path()
-            print(f"\n[INFO] Launching application via cmd start: {exe_path}")
-            subprocess.Popen(
-                f'cmd /c start "" "{exe_path}"',
-                cwd=str(exe_path.parent),
-                shell=True,
-            )
-            print("[INFO] Waiting for GUI window to appear...")
-            time.sleep(4)
-
-            # Step 3: Find the window by title (no PID with cmd start)
-            if not self.find_window(window_title="yoda"):
-                print("[ERROR] Could not find Yoda's Protector window")
+            # Step 2: Launch application via 'cmd /c start' (acquires input lock)
+            if not self.launch_detached(wait_seconds=4):
+                print("[ERROR] Failed to launch application")
                 return False
+
+            # Step 3: Find the window owned by this version
+            own = self.find_own_window(title_substring="yoda", timeout=self.LONG_TIMEOUT)
+            if not own:
+                print("[ERROR] Could not find Yoda's Protector window")
+                self.close_application()
+                return False
+            self.window = own
+            self._record_window_pid(own._hWnd)
 
             print("\n[SUCCESS] Yoda's Protector launched successfully!")
             print(f"[INFO] Window title: {self.window.title}")
@@ -182,8 +175,11 @@ class YodaProtectorV101Base(BaseGUI):
 
             # Step 9: Handle optional warning dialog
             time.sleep(1.0)
-            if self.find_window(window_title="Warning", timeout=3):
+            warn_win = self.find_own_window(title_substring="Warning", timeout=3)
+            if warn_win:
                 print("[INFO] Warning dialog detected — clicking Yes...")
+                activate_window(warn_win)
+                time.sleep(0.2)
                 pyautogui.press("enter")
                 time.sleep(0.5)
                 print("[INFO] Warning dialog dismissed!")
@@ -198,15 +194,10 @@ class YodaProtectorV101Base(BaseGUI):
 
             while time.time() < deadline:
                 elapsed = int(time.time() - (deadline - self.EXTRA_LONG_TIMEOUT))
-                # Check if the packer process crashed
-                if self.process and self.process.poll() is not None:
-                    print(
-                        f"\n[ERROR] Packer process exited unexpectedly (exit code: {self.process.returncode})"
-                    )
-                    return False
-                if self.find_window(window_title=":)", timeout=2) and self.window:
+                done_win = self.find_own_window(title_substring=":)", timeout=2)
+                if done_win:
                     print(f"\n[SUCCESS] Completion dialog found! ({elapsed}s)")
-                    activate_window(self.window)
+                    activate_window(done_win)
                     time.sleep(0.3)
                     pyautogui.press("enter")
                     time.sleep(0.5)

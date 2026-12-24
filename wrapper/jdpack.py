@@ -5,9 +5,10 @@ JDPack GUI Automation Wrapper
 import time
 import traceback
 from pathlib import Path
-from base_gui import BaseGUI
+from base_gui import BaseGUI, activate_window
 import pyautogui
 import win32gui
+import win32process
 
 
 class JDPack(BaseGUI):
@@ -49,6 +50,7 @@ class JDPack(BaseGUI):
         error_dismissed = False
 
         while time.time() - start_time < timeout:
+            pids = self.own_pids()
             found = [None]
 
             def _check(hwnd, _):
@@ -59,6 +61,9 @@ class JDPack(BaseGUI):
                     return True
                 if any(p in title.lower() for p in self.EXCLUDE_WINDOW_PATTERNS):
                     return True
+                _, pid = win32process.GetWindowThreadProcessId(hwnd)
+                if pids and pid not in pids and "jdpack" not in title.lower():
+                    return True
                 found[0] = (hwnd, title)
                 return False  # stop on first match
 
@@ -68,8 +73,10 @@ class JDPack(BaseGUI):
                 hwnd, title = found[0]
 
                 if title.lower() == "error" and not error_dismissed:
+                    import pygetwindow as gw
+
                     print(f"[INFO] Dismissing error dialog: '{title}'")
-                    win32gui.SetForegroundWindow(hwnd)
+                    activate_window(gw.Win32Window(hwnd))
                     time.sleep(0.3)
                     pyautogui.press("enter")
                     error_dismissed = True

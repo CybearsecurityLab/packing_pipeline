@@ -117,10 +117,11 @@ class ACProtect(BaseGUI):
         return False
 
     def dismiss_error_popup(self):
-        """Dismiss error popup by pressing Enter."""
-        time.sleep(0.2)
-        pyautogui.press("enter")
-        time.sleep(0.3)
+        """Close ACProtect's own error popup via WM_CLOSE without stealing focus."""
+        win = self.find_own_window(exact_title="Acprotect", timeout=0)
+        if win:
+            self.dismiss_dialog(win._hWnd)
+        self.last_error = "ACProtect showed an error popup"
         print("[INFO] Dismissed error popup")
 
     def wait_for_protection_complete(self, file_path):
@@ -280,25 +281,14 @@ class ACProtect(BaseGUI):
         return False
 
     def ensure_acprotect_closed(self):
-        """
-        Ensure no ACProtect instance is running before starting.
-        """
-        windows = self.get_acprotect_windows()
-
-        if windows:
-            print(
-                f"\n[WARNING] Found {len(windows)} existing ACProtect window(s), closing..."
-            )
-            self.force_close_acprotect()
-        else:
-            print("[INFO] No existing ACProtect instance found")
+        """Ensure no ACProtect instance is running before starting (without Alt+F4)."""
+        self.kill_leftover_processes()
 
     def close_acprotect(self):
-        """
-        Close ACProtect application and verify it's closed.
-        """
+        """Close ACProtect cleanly via process termination (safe under parallelism)."""
         print("\n[INFO] Closing ACProtect...")
-        return self.force_close_acprotect()
+        self.close_application()
+        return True
 
     def run(self, click_mode="all", file_path=None, output_dir=None):
         """

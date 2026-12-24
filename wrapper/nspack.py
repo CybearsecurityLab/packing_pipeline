@@ -9,6 +9,7 @@ from base_gui import BaseGUI
 import pyautogui
 import pyperclip
 import win32gui
+import win32process
 import pygetwindow as gw
 
 
@@ -39,6 +40,7 @@ class NSpack(BaseGUI):
         start_time = time.time()
 
         while time.time() - start_time < timeout:
+            pids = self.own_pids()
             found = [None]
 
             def _check(hwnd, _):
@@ -48,6 +50,9 @@ class NSpack(BaseGUI):
                 if not title:
                     return True
                 if any(p in title.lower() for p in self.EXCLUDE_WINDOW_PATTERNS):
+                    return True
+                _, pid = win32process.GetWindowThreadProcessId(hwnd)
+                if pids and pid not in pids and "nspack" not in title.lower():
                     return True
                 found[0] = (hwnd, title)
                 return False  # stop on first match

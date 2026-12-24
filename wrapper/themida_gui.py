@@ -189,25 +189,16 @@ class ThemidaGUI(BaseGUI):
             'This application will be protected with some DEMO restrictions'
         The OK button is the default focused control, so pressing Enter suffices.
         """
-        import pygetwindow as gw
-
         print("\n[INFO] Waiting for Warning dialog...")
-        start = time.time()
-        while time.time() - start < timeout:
-            try:
-                matches = gw.getWindowsWithTitle("Warning")
-                if matches:
-                    dialog = matches[0]
-                    print(f"[SUCCESS] Found Warning dialog: '{dialog.title}'")
-                    activate_window(dialog)
-                    time.sleep(0.3)
-                    pyautogui.press("enter")
-                    time.sleep(0.3)
-                    print("[ACTION] Warning dialog dismissed (Enter)")
-                    return True
-            except Exception:
-                pass
+        dialog = self.find_own_window(title_substring="Warning", timeout=timeout)
+        if dialog:
+            print(f"[SUCCESS] Found Warning dialog: '{dialog.title}'")
+            activate_window(dialog)
             time.sleep(0.3)
+            pyautogui.press("enter")
+            time.sleep(0.3)
+            print("[ACTION] Warning dialog dismissed (Enter)")
+            return True
 
         print("[WARNING] Warning dialog not found within timeout — continuing anyway")
         return False

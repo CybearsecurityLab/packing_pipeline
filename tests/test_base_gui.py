@@ -257,3 +257,74 @@ def test_each_upx_scrambler_gets_the_upx_version_it_was_made_for(gui):
     assert rc103["binary_path"].endswith("/v3.95/upx.exe")
     assert rc105["binary_path"].endswith("/v1.22/upx.exe") and "--force" in rc105["cli_template"]
     assert {"{bin}", "{in}", "{out}"} <= set(rc105["cli_template"].split())
+
+
+def test_non_recursive_process_scan_leaves_sibling_versions_alone(base, monkeypatch, tmp_path):
+    upxs = tmp_path / "packers" / "upx_scrambler"
+    _process_table(base, monkeypatch, {
+        11: str(upxs / "upxs304.exe"),
+        12: str(upxs / "v306" / "upxs306.exe"),
+        13: str(upxs / "vrc105" / "upxsrc105.exe"),
+    })
+    assert base.processes_running_from(upxs, recursive=False) == [11]
+    assert base.processes_running_from(upxs, recursive=True) == [11, 12, 13]
+
+
+def test_program_manager_is_excluded_and_jdpack_ignores_other_windows(gui, base, monkeypatch, tmp_path):
+    assert "program manager" in base.BaseGUI.EXCLUDE_WINDOW_PATTERNS
+    jdpack = sys.modules["jdpack"]
+    titles = {1: "Program Manager", 2: "Other Packer", 3: "Jdpack 1.01 - Unregistered"}
+    pids = {1: 100, 2: 200, 3: 300}
+
+    def enum(cb, extra):
+        for hwnd in (1, 2, 3):
+            if cb(hwnd, extra) is False:
+                break
+
+    monkeypatch.setattr(jdpack, "time", base.time)
+    monkeypatch.setattr(jdpack, "win32gui", SimpleNamespace(
+        IsWindowVisible=lambda _h: True, GetWindowText=titles.get, EnumWindows=enum))
+    monkeypatch.setattr(jdpack, "win32process", SimpleNamespace(
+        GetWindowThreadProcessId=lambda h: (0, pids[h])))
+    monkeypatch.setitem(sys.modules, "pygetwindow", SimpleNamespace(
+        Win32Window=lambda h: SimpleNamespace(_hWnd=h, title=titles[h])))
+    wrapper = gui.JDPack("m.yaml", str(tmp_path))
+    wrapper.process = SimpleNamespace(pid=300)
+    monkeypatch.setattr(wrapper, "_record_window_pid", lambda _h: None)
+    assert wrapper._dismiss_error_and_find_main(timeout=5)
+    assert wrapper.window._hWnd == 3
+
+
+def test_telock_confirms_high_entrypoint_dialog_and_closes_error_without_focus(gui, base, monkeypatch, tmp_path):
+    telock = sys.modules["telock"]
+    monkeypatch.setattr(telock, "time", base.time)
+    wrapper = gui.Telock("m.yaml", str(tmp_path))
+    pressed = []
+    monkeypatch.setattr(telock, "pyautogui", SimpleNamespace(press=pressed.append))
+    monkeypatch.setattr(telock, "activate_window", lambda _w: None)
+    monkeypatch.setattr(
+        wrapper, "find_own_window",
+        lambda exact_title=None, **_k: SimpleNamespace(_hWnd=77, title=exact_title)
+        if exact_title in ("Confirm", "Error") else None,
+    )
+    assert wrapper.confirm_continue_dialog(timeout=1) is True
+    assert pressed == ["enter"]
+    dismissed = []
+    monkeypatch.setattr(wrapper, "dismiss_dialog", dismissed.append)
+    assert wrapper.check_for_error_dialog() is True
+    assert dismissed == [77]
+
+
+def test_pelock_releases_input_lock_and_stops_when_process_exits_unchanged(gui, base, monkeypatch, tmp_path):
+    pelock = sys.modules["pelock"]
+    monkeypatch.setattr(pelock, "time", base.time)
+    wrapper = gui.PELock("m.yaml", str(tmp_path))
+    released = []
+    monkeypatch.setattr(wrapper, "release_input", lambda: released.append(True))
+    monkeypatch.setattr(wrapper, "is_file_locked", lambda _p: False)
+    wrapper.process = SimpleNamespace(poll=lambda: 0)
+    target = tmp_path / "app.exe"
+    target.write_bytes(b"MZ")
+    sha = base._sha256_file(target)
+    assert wrapper.wait_for_protection_complete(target, sha) is None
+    assert released == [True] and wrapper.last_error is not None

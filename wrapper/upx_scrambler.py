@@ -38,6 +38,8 @@ class UpxScramblerBase(BaseGUI):
         6. Move scrambled file to output directory
     """
 
+    KILL_SUBDIRS = False
+
     def __init__(self, yaml_path, main_dir, packer_name="UPX_Scrambler"):
         super().__init__(yaml_path, main_dir)
         self._packer_name = packer_name
@@ -47,51 +49,8 @@ class UpxScramblerBase(BaseGUI):
         return self._packer_name
 
     def find_file_picker_window(self, timeout=10):
-        """
-        Find the file picker window opened by UPX Scrambler.
-
-        Overrides base class to use broader patterns and log all visible
-        window titles for debugging when the picker isn't found.
-        """
-        print("\n[INFO] Searching for file picker window...")
-        start_time = time.time()
-
-        patterns = self.FILE_PICKER_PATTERNS + [
-            "UPX",
-            "Scrambler",
-            "upxs",
-            "Ouvrir",
-            "Abrir",
-            "Öffnen",
-            "Save",
-            "File",
-        ]
-
-        while time.time() - start_time < timeout:
-            try:
-                all_titles = [t for t in gw.getAllTitles() if t.strip()]
-
-                for title in all_titles:
-                    if any(p.lower() in title.lower() for p in patterns):
-                        print(f"[SUCCESS] Found file picker: '{title}'")
-                        return gw.getWindowsWithTitle(title)[0]
-
-            except Exception as e:
-                print(f"[DEBUG] Error during file picker search: {e}")
-
-            time.sleep(0.3)
-
-        # Print all titles for debugging
-        print("[DEBUG] All visible window titles:")
-        try:
-            for title in gw.getAllTitles():
-                if title.strip():
-                    print(f"  - '{title}'")
-        except Exception:
-            pass
-
-        print("[ERROR] File picker window not found within timeout")
-        return None
+        """Find the file picker dialog owned by this UPX Scrambler process."""
+        return super().find_file_picker_window(timeout=timeout)
 
     def upx_input(self, config):
         """UPX binary and command that make the input of this scrambler.
@@ -176,6 +135,7 @@ class UpxScramblerBase(BaseGUI):
             return str(upx_packed)
 
         print(f"[ERROR] UPX packing failed: {msg}")
+        self.last_error = f"UPX pre-pack failed: {msg}"
         return None
 
     def wait_for_scramble_complete(self, input_file_path):

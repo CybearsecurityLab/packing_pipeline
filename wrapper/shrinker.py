@@ -189,6 +189,7 @@ class Shrinker(BaseGUI):
                     "[ERROR] Shrinker showed a warning and left the file "
                     "unchanged, for example 1011: savings were not significant"
                 )
+                self.last_error = "Shrinker warning: file not compressed (e.g. 1011 savings not significant)"
                 self.close_application()
                 return False
 

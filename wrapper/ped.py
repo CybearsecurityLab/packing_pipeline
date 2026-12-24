@@ -86,65 +86,14 @@ class PEDiminisher(BaseGUI):
             return False
 
     def ensure_ped_closed(self):
-        """Ensure no PED instance is running before starting."""
-        windows = self.get_ped_windows()
-        if windows:
-            print(
-                f"\n[WARNING] Found {len(windows)} existing PED window(s), closing..."
-            )
-            self.force_close_ped()
-        else:
-            print("[INFO] No existing PED instance found")
-
-    def force_close_ped(self, max_attempts=5, wait_between=1):
-        """Force close PED and verify it's actually closed."""
-        for attempt in range(max_attempts):
-            windows = self.get_ped_windows()
-            if not windows:
-                print("[SUCCESS] PED is closed")
-                return True
-
-            print(
-                f"[INFO] Close attempt {attempt + 1}/{max_attempts} - Found {len(windows)} window(s)"
-            )
-
-            try:
-                for win in windows:
-                    try:
-                        activate_window(win)
-                        time.sleep(0.2)
-                    except Exception:
-                        pass
-
-                pyautogui.hotkey("alt", "F4")
-                time.sleep(0.5)
-
-                if not self.get_ped_windows():
-                    print("[SUCCESS] PED closed via Alt+F4")
-                    return True
-
-                print("[INFO] Trying taskkill...")
-                subprocess.run(
-                    ["taskkill", "/IM", "ped.exe", "/F"],
-                    capture_output=True,
-                    timeout=5,
-                )
-                time.sleep(wait_between)
-
-            except Exception as e:
-                print(f"[WARNING] Close attempt failed: {e}")
-                time.sleep(wait_between)
-
-        if not self.get_ped_windows():
-            return True
-
-        print(f"[ERROR] Failed to close PED after {max_attempts} attempts")
-        return False
+        """Ensure no PED instance is running before starting (without Alt+F4)."""
+        self.kill_leftover_processes()
 
     def close_ped(self):
-        """Close PED application and verify it's closed."""
+        """Close PED cleanly via process termination (safe under parallelism)."""
         print("\n[INFO] Closing PED...")
-        return self.force_close_ped()
+        self.close_application()
+        return True
 
     def wait_for_packing_complete(self, input_file_path):
         """

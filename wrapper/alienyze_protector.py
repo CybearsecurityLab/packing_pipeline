@@ -71,11 +71,12 @@ class AlienyzeProtector(BaseGUI):
         # Wait for dialog to fully open
         time.sleep(0.5)
 
-        settings_window = None
-        for win in gw.getAllWindows():
-            if win.title and "settings" in win.title.lower():
-                settings_window = win
-                break
+        settings_window = self.find_own_window(title_substring="settings", timeout=3)
+        if not settings_window:
+            for win in gw.getAllWindows():
+                if win.title and "settings" in win.title.lower():
+                    settings_window = win
+                    break
 
         if not settings_window:
             print("[WARNING] Settings dialog not found, using main window coordinates")
@@ -227,6 +228,7 @@ class AlienyzeProtector(BaseGUI):
             missing = 0 if control else missing + 1
             if missing > self.CLOSED_AFTER:
                 print(f"[ERROR] Alienyze closed itself, last status: {status!r}")
+                self.last_error = f"Alienyze closed itself (status: {status!r})"
                 return None
             current = win32gui.GetWindowText(control).strip() if control else ""
             if current != status:
@@ -234,6 +236,7 @@ class AlienyzeProtector(BaseGUI):
                 print(f"[INFO] Alienyze: {status}")
             if status.lower().startswith("error"):
                 print(f"[ERROR] Alienyze refused the file: {status}")
+                self.last_error = f"Alienyze refused: {status}"
                 return None
             if status.startswith("Finished") and output.exists():
                 if not self.is_file_locked(str(output)):
@@ -333,25 +336,14 @@ class AlienyzeProtector(BaseGUI):
         return False
 
     def ensure_alienyze_closed(self):
-        """
-        Ensure no Alienyze instance is running before starting.
-        """
-        windows = self.get_alienyze_windows()
-
-        if windows:
-            print(
-                f"\n[WARNING] Found {len(windows)} existing Alienyze window(s), closing..."
-            )
-            self.force_close_alienyze()
-        else:
-            print("[INFO] No existing Alienyze instance found")
+        """Ensure no Alienyze instance is running before starting (without Alt+F4)."""
+        self.kill_leftover_processes()
 
     def close_alienyze(self):
-        """
-        Close Alienyze application and verify it's closed.
-        """
+        """Close Alienyze cleanly via process termination (safe under parallelism)."""
         print("\n[INFO] Closing Alienyze...")
-        return self.force_close_alienyze()
+        self.close_application()
+        return True
 
     def run(self, click_mode="all", file_path=None, output_dir=None):
         """

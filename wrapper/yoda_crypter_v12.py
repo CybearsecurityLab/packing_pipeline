@@ -204,14 +204,19 @@ class YodaCrypterV12(BaseGUI):
 
             while time.time() < deadline:
                 elapsed = int(time.time() - (deadline - self.EXTRA_LONG_TIMEOUT))
-                if self.find_window(window_title=":)", timeout=2) and self.window:
+                done_win = self.find_own_window(title_substring=":)", timeout=2)
+                if done_win:
                     print(f"\n[SUCCESS] Completion dialog found! ({elapsed}s)")
-                    activate_window(self.window)
+                    activate_window(done_win)
                     time.sleep(0.3)
                     pyautogui.press("enter")
                     time.sleep(0.5)
                     print("[SUCCESS] Completion dialog dismissed!")
                     dialog_dismissed = True
+                    break
+                if self.process and self.process.poll() is not None:
+                    print(f"\n[ERROR] Yoda's Crypter v1.2 exited unexpectedly (code {self.process.returncode})")
+                    self.last_error = f"Yoda's Crypter v1.2 exited with code {self.process.returncode}"
                     break
                 print(f"  [{elapsed}s] Waiting for completion dialog...")
 

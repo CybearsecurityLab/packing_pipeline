@@ -177,8 +177,11 @@ class YodaProtectorV103Base(BaseGUI):
 
             # Step 10: Handle optional "Invalid PE file" warning dialog
             time.sleep(1.0)
-            if self.find_window(window_title="Warning", timeout=3):
+            warn_win = self.find_own_window(title_substring="Warning", timeout=3)
+            if warn_win:
                 print("[INFO] Warning dialog detected — clicking Yes...")
+                activate_window(warn_win)
+                time.sleep(0.2)
                 pyautogui.press("enter")
                 time.sleep(0.5)
                 print("[INFO] Warning dialog dismissed!")
@@ -197,10 +200,13 @@ class YodaProtectorV103Base(BaseGUI):
                 # Check if the packer process crashed / exited unexpectedly
                 if self.process and self.process.poll() is not None:
                     print(f"\n[ERROR] Packer process exited unexpectedly (exit code: {self.process.returncode})")
+                    self.last_error = f"Yoda's Protector exited with code {self.process.returncode}"
+                    self.close_application()
                     return False
-                if self.find_window(window_title=":)", timeout=2) and self.window:
+                done_win = self.find_own_window(title_substring=":)", timeout=2)
+                if done_win:
                     print(f"\n[SUCCESS] Completion dialog found! ({elapsed}s)")
-                    activate_window(self.window)
+                    activate_window(done_win)
                     time.sleep(0.3)
                     pyautogui.press("enter")
                     time.sleep(0.5)

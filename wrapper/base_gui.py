@@ -192,13 +192,20 @@ def _process_image(pid):
         kernel32.CloseHandle(handle)
 
 
-def processes_running_from(directory):
-    """PIDs whose executable lies in `directory` or below it."""
-    root = os.path.normcase(os.path.realpath(directory)) + os.sep
+def processes_running_from(directory, recursive=True):
+    """PIDs whose executable lies in `directory` (or below it when recursive)."""
+    root_dir = os.path.normcase(os.path.realpath(directory))
+    root = root_dir + os.sep
     found = []
     for pid in win32process.EnumProcesses():
         image = _process_image(pid) if pid else None
-        if image and os.path.normcase(os.path.realpath(image)).startswith(root):
+        if not image:
+            continue
+        real_image = os.path.normcase(os.path.realpath(image))
+        if recursive:
+            if real_image.startswith(root):
+                found.append(pid)
+        elif os.path.dirname(real_image) == root_dir:
             found.append(pid)
     return found
 
@@ -222,6 +229,7 @@ class BaseGUI(ABC):
         "visual studio code",
         "vscode",
         "explorer",
+        "program manager",
         "chrome",
         "firefox",
         "notepad++",
@@ -229,6 +237,10 @@ class BaseGUI(ABC):
         "powershell",
         "python",
     ]
+
+    # Whether kill_leftover_processes() also kills executables in subdirectories
+    # of the packer's folder. Set False when sibling versions live in subdirs.
+    KILL_SUBDIRS = True
 
     # Common file picker window title patterns
     FILE_PICKER_PATTERNS = [
@@ -265,6 +277,7 @@ class BaseGUI(ABC):
         self.process = None
         self.window = None
         self.window_pid = None
+        self.last_error = None
         # Whether this instance currently holds the global input lock.
         self._holds_input = False
 
@@ -453,6 +466,82 @@ class BaseGUI(ABC):
         time.sleep(2)
 
         return True
+
+    def launch_detached(self, wait_seconds=4):
+        """Launch via 'cmd /c start' while still acquiring the input lock and registering."""
+        self.acquire_input()
+        exe_path = self.get_exe_path()
+        print(f"\n[INFO] Launching application via cmd start: {exe_path}")
+        self.process = subprocess.Popen(
+            f'cmd /c start "" "{exe_path}"',
+            cwd=str(exe_path.parent),
+            shell=True,
+        )
+        with _ACTIVE_WRAPPERS_LOCK:
+            _ACTIVE_WRAPPERS.add(self)
+        print("[INFO] Waiting for GUI window to appear...")
+        time.sleep(wait_seconds)
+        return True
+
+    def own_pids(self):
+        """Return PIDs belonging to this packer instance."""
+        pids = set()
+        if self.process:
+            pids.add(self.process.pid)
+        if self.window_pid:
+            pids.add(self.window_pid)
+        if self.packer_info:
+            try:
+                pids.update(
+                    processes_running_from(
+                        self.get_exe_path().parent, recursive=self.KILL_SUBDIRS
+                    )
+                )
+            except Exception:
+                pass
+        return pids
+
+    def find_own_window(
+        self, title_substring=None, class_name=None, exact_title=None, timeout=SHORT_TIMEOUT
+    ):
+        """Return a visible window owned by this packer matching the filters, or None."""
+        deadline = time.time() + max(0, timeout)
+        while True:
+            pids = self.own_pids()
+            found = []
+
+            def collect(hwnd, _):
+                try:
+                    if not win32gui.IsWindowVisible(hwnd):
+                        return True
+                    _, pid = win32process.GetWindowThreadProcessId(hwnd)
+                    if pids and pid not in pids:
+                        return True
+                    if class_name and win32gui.GetClassName(hwnd) != class_name:
+                        return True
+                    title = win32gui.GetWindowText(hwnd)
+                    if exact_title is not None:
+                        if title.strip().lower() != exact_title.lower():
+                            return True
+                    elif title_substring is not None:
+                        if title_substring.lower() not in title.lower():
+                            return True
+                    else:
+                        if not title:
+                            return True
+                    if any(p in title.lower() for p in self.EXCLUDE_WINDOW_PATTERNS):
+                        return True
+                    found.append(hwnd)
+                except Exception:
+                    pass
+                return True
+
+            win32gui.EnumWindows(collect, None)
+            if found:
+                return gw.Win32Window(found[0])
+            if time.time() >= deadline:
+                return None
+            time.sleep(0.2)
 
     def center_window_on_monitor(self, monitor_number=0):
         """
@@ -667,7 +756,9 @@ class BaseGUI(ABC):
         if not self.packer_info:
             return
         try:
-            for pid in processes_running_from(self.get_exe_path().parent):
+            for pid in processes_running_from(
+                self.get_exe_path().parent, recursive=self.KILL_SUBDIRS
+            ):
                 print(f"[INFO] Ending leftover packer process {pid}")
                 subprocess.run(
                     ["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True
@@ -751,18 +842,23 @@ class BaseGUI(ABC):
             print(f"[WARNING] Could not dismiss error dialog: {e}")
             return False
 
-    def _get_client_area_info(self, window_title):
+    def _get_client_area_info(self, window_or_title):
         """
-        Get client area information for a window.
+        Get client area information for a window handle or title.
 
         Args:
-            window_title: Title of the window
+            window_or_title: HWND int, window object with _hWnd, or window title
 
         Returns:
             tuple: (client_width, client_height, client_point) or None on failure
         """
         try:
-            hwnd = win32gui.FindWindow(None, window_title)
+            if isinstance(window_or_title, int):
+                hwnd = window_or_title
+            elif hasattr(window_or_title, "_hWnd"):
+                hwnd = window_or_title._hWnd
+            else:
+                hwnd = win32gui.FindWindow(None, window_or_title)
             client_rect = win32gui.GetClientRect(hwnd)
             _, _, client_width, client_height = client_rect
             client_point = win32gui.ClientToScreen(hwnd, (0, 0))
@@ -859,7 +955,7 @@ class BaseGUI(ABC):
 
             time.sleep(0.2)
 
-            client_info = self._get_client_area_info(self.window.title)
+            client_info = self._get_client_area_info(self.window._hWnd)
             if not client_info:
                 return False
 
@@ -900,6 +996,9 @@ class BaseGUI(ABC):
         """
         Find the Windows Explorer/File Picker window.
 
+        Prefers a visible #32770 dialog owned by this packer's process so
+        parallel GUI packers cannot match each other's windows.
+
         Args:
             timeout: Maximum seconds to wait
 
@@ -911,8 +1010,52 @@ class BaseGUI(ABC):
 
         while time.time() - start_time < timeout:
             try:
+                pids = self.own_pids()
+                own_dialogs = []
+                any_dialogs = []
+
+                def _collect(hwnd, _):
+                    try:
+                        if not win32gui.IsWindowVisible(hwnd):
+                            return True
+                        if win32gui.GetClassName(hwnd) != "#32770":
+                            return True
+                        title = win32gui.GetWindowText(hwnd)
+                        if not title:
+                            return True
+                        _, pid = win32process.GetWindowThreadProcessId(hwnd)
+                        matches_pat = any(
+                            p.lower() in title.lower()
+                            for p in self.FILE_PICKER_PATTERNS
+                        )
+                        if pids and pid in pids:
+                            if matches_pat:
+                                own_dialogs.insert(0, (hwnd, title))
+                            elif (
+                                not self.window
+                                or hwnd != getattr(self.window, "_hWnd", None)
+                            ):
+                                own_dialogs.append((hwnd, title))
+                        elif matches_pat:
+                            any_dialogs.append((hwnd, title))
+                    except Exception:
+                        pass
+                    return True
+
+                win32gui.EnumWindows(_collect, None)
+                if own_dialogs:
+                    hwnd, title = own_dialogs[0]
+                    print(f"[SUCCESS] Found file picker: '{title}'")
+                    return gw.Win32Window(hwnd)
+                if any_dialogs:
+                    hwnd, title = any_dialogs[0]
+                    print(f"[SUCCESS] Found file picker: '{title}'")
+                    return gw.Win32Window(hwnd)
+
                 for title in gw.getAllTitles():
                     if not title:
+                        continue
+                    if any(p in title.lower() for p in self.EXCLUDE_WINDOW_PATTERNS):
                         continue
                     if any(
                         p.lower() in title.lower() for p in self.FILE_PICKER_PATTERNS
