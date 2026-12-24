@@ -30,6 +30,10 @@ class PELock(BaseGUI):
 
     DIRECT = True
 
+    # Starts and works slowly while many window packers share one Windows session.
+    LONG_TIMEOUT = 300
+    EXTRA_LONG_TIMEOUT = max(1800, BaseGUI.EXTRA_LONG_TIMEOUT)
+
     NOT_A_PICKER = (DEMO_BOX,)
     DEMO_BOX_SECONDS = 8  # the box normally closes by itself
 
@@ -62,7 +66,7 @@ class PELock(BaseGUI):
         enum_windows(collect)
         return found[0] if found else None
 
-    def wait_until_usable(self, timeout=120):
+    def wait_until_usable(self, timeout=300):
         """Wait for the main window to accept clicks.
 
         A modal demo box keeps it disabled at first. Keys go only to a window of

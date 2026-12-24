@@ -45,6 +45,10 @@ class AsmGuard(BaseGUI):
         "add_different_types": (0.08, 0.38),
     }
 
+    # Starts and works slowly while many window packers share one Windows session.
+    LONG_TIMEOUT = 300
+    EXTRA_LONG_TIMEOUT = max(1800, BaseGUI.EXTRA_LONG_TIMEOUT)
+
     def __init__(self, yaml_path, main_dir):
         """Initialize ASM Guard wrapper with checkbox states"""
         super().__init__(yaml_path, main_dir)
@@ -393,8 +397,8 @@ class AsmGuard(BaseGUI):
 
             # Step 9: Paste the ACTUAL file path into the file picker
             print(f"\n[INFO] Preparing to paste file path...")
-            for _ in range(3):  # a click before the program has finished loading is lost
-                if self.find_file_picker_window(timeout=15):
+            for _ in range(5):  # a click before the program has finished loading is lost
+                if self.find_file_picker_window(timeout=60):
                     break
                 self.click_folder_finder()
             if not self.paste_file_path_in_picker(str(input_file), app_name):

@@ -22,7 +22,7 @@ from base_gui import BaseGUI, activate_window
 
 # Window title fragment to locate the main Themida window
 WINDOW_TITLE = "Themida x86"
-STARTUP_TIMEOUT = 90
+STARTUP_TIMEOUT = 300
 
 # --- Percentage-based coordinates within the client area ---
 # Derived from screenshot: 1196×955 window, title bar ~30px
@@ -63,6 +63,10 @@ class ThemidaGUI(BaseGUI):
         6. Move output to output_dir
         7. Close
     """
+
+    # Starts and works slowly while many window packers share one Windows session.
+    LONG_TIMEOUT = 300
+    EXTRA_LONG_TIMEOUT = max(1800, BaseGUI.EXTRA_LONG_TIMEOUT)
 
     def get_packer_name(self) -> str:
         return "themida_v3.2.4.34"
@@ -181,7 +185,7 @@ class ThemidaGUI(BaseGUI):
     #  Dismiss DEMO Warning dialog                                         #
     # ------------------------------------------------------------------ #
 
-    def dismiss_warning_dialog(self, timeout: int = 60) -> bool:
+    def dismiss_warning_dialog(self, timeout: int = 180) -> bool:
         """
         Wait for the Themida DEMO 'Warning' dialog and dismiss it via Enter.
 
