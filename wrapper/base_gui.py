@@ -296,11 +296,21 @@ class BaseGUI(ABC):
     def release_input(self):
         """Release the global input lock, allowing another packer to interact.
 
+        Minimizes this packer's window before releasing the lock so watching
+        packers do not sit over the center of the screen and intercept clicks
+        meant for the next packer.
         Idempotent: safe to call even if the lock is not held (e.g. from the
         close/cleanup safety net after the watch method already released it).
         Must be called from the same worker thread that acquired the lock.
         """
         if self._holds_input:
+            hwnd = getattr(self.window, "_hWnd", None)
+            if hwnd:
+                try:
+                    if win32gui.IsWindow(hwnd):
+                        win32gui.ShowWindow(hwnd, win32con.SW_MINIMIZE)
+                except Exception:
+                    pass
             self._holds_input = False
             _INPUT_LOCK.release()
 

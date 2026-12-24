@@ -83,6 +83,12 @@ class AlienyzeProtector(BaseGUI):
             # Fall back to clicking at absolute screen positions
             settings_window = self.window
 
+        try:
+            activate_window(settings_window)
+            time.sleep(0.2)
+        except Exception as e:
+            print(f"[WARNING] Could not focus Settings dialog: {e}")
+
         # Get dialog bounds
         left = settings_window.left
         top = settings_window.top
