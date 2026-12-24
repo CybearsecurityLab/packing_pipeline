@@ -29,6 +29,8 @@ Note: `packed_sources/` (the generated output artifacts) is **not committed to t
 
 # 🚀 Prerequisites & Installation
 
+For the complete, current setup guide (including Windows Defender exclusions, Go/NASM, WSL2/PEzor, detectors, display settings, and verification), see **[`INSTALLATION.md`](INSTALLATION.md)**.
+
 This framework is designed for Windows environments (required for winget and PE-specific packers).
 
 ## 1. Install winget (Windows Package Manager)
@@ -171,9 +173,9 @@ uv run python utils/hyperion_check.py packed_sources/hyperion_v1.2_1.2 packed_so
 | Most CLI packers | `--workers` |
 | Upack | always 1: a second one on the same machine stops with `Another (Win)Upack is packing` and leaves its file unchanged |
 | PEzor | `--wsl-workers` (default 1, at most 8), not `--workers` |
-| GUI packers | always 1 |
+| GUI packers | `--gui-workers` (default 4) across different packers; UI clicks are serialized by `_INPUT_LOCK` while packing/watch phases overlap. One packer runs at most one file at a time |
 
-`pack-all` runs several packers side by side (`--packers-at-once`), together never more than `--workers` jobs. Test cases marked `slow` in the manifest, such as brute force modes, may take up to 6 hours per file; all others get a minute plus 30 s per MB.
+`pack-all` runs several CLI packers side by side (`--packers-at-once`, together never more than `--workers` jobs), then runs distinct GUI packers side by side (`--gui-workers`). Test cases marked `slow` in the manifest, such as brute force modes, may take up to 6 hours per file; all others get a minute plus 30 s per MB.
 
 Each packer mode starts with its largest files, so that no large file is left for the end. A memory budget can hold jobs back as well (`--mem-budget-mb`; PEzor always has one).
 
@@ -221,10 +223,10 @@ Output goes to `packed_sources/<packer>_<version>/` (e.g. `packed_sources/mew_1.
 ## Phase 2c: Run everything
 
 ```powershell
-uv run python main.py pack-all --workers 4 --wsl-workers 1 --mem-budget-mb 6500
+uv run python main.py pack-all --workers 16 --gui-workers 4 --wsl-workers 1 --mem-budget-mb 24000
 ```
 
-This runs every CLI packer with parallel workers, then every GUI packer one file at a time. A failing file or packer does not stop the rest. Stop it with Ctrl+C and run the same command again to continue: existing samples and jobs the gate already rejected in this run are skipped, failed jobs are retried. The summary per packer is printed and written to `packed_sources/_audit/pack_all_summary.json`. It counts `Rejected` (the packer wrote a file, the SHA gate refused it) apart from `Failed` (the packer produced nothing usable). Both make the exit code 1.
+This runs every CLI packer in parallel, then distinct GUI packers in parallel (with UI clicks serialized and watch phases overlapping). A failing file or packer does not stop the rest. Stop it with Ctrl+C and run the same command again to continue: existing samples and jobs the gate already rejected (or packers refused) in this run are skipped, failed jobs are retried. The summary per packer is printed and written to `packed_sources/_audit/pack_all_summary.json`, and every failure reason is logged in `packed_sources/_audit/failures.jsonl`. It counts `Rejected` (the packer wrote a file, the SHA gate refused it) and `Not supported` (the packer itself refused the file) apart from `Failed` (the packer produced nothing usable). Failures and rejections make the exit code 1.
 
 To pack another set of originals into another folder or disk, add `--benign-dir` and `--packed-root`. Working files stay on the disk of `--packed-root`. The disk may be mounted in a folder instead of a drive letter; WSL cannot open such a folder, so WSL packers then work in `_temp_build/` of the project and the gate copies their output over and checks its SHA-256.
 
