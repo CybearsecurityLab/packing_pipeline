@@ -56,6 +56,12 @@ def enum_windows(callback):
 # the focus, so its packer gets a desktop of its own, where no other window can disturb it or be disturbed by it.
 _thread_desktop = threading.local()
 
+# Window packers need little CPU but need it at once. A scheduled task starts everything below normal, where they would
+# queue behind the command line packers that fill every core, and take minutes to open a window.
+# Not higher than normal: Themida protects on all cores and would shut out Windows' own services, the login included.
+WINDOW_PACKER_PRIORITY = 0x20  # NORMAL_PRIORITY_CLASS
+
+
 
 def use_desktop(name):
     """Windows calls of this thread see only the windows of this desktop from now on."""
@@ -76,7 +82,7 @@ class DesktopProcess:
         info = win32process.STARTUPINFO()
         info.lpDesktop = "winsta0\\" + desktop
         self._handle, thread, self.pid, _ = win32process.CreateProcess(
-            None, f'"{exe}"', None, None, False, 0, None, str(Path(exe).parent), info
+            None, f'"{exe}"', None, None, False, WINDOW_PACKER_PRIORITY, None, str(Path(exe).parent), info
         )
         thread.Close()
         self.returncode = None
@@ -548,12 +554,14 @@ class BaseGUI(ABC):
 
         # Launch GUI application without capturing output
         # This prevents issues with Windows GUI apps
+        win32process.SetPriorityClass(win32api.GetCurrentProcess(), WINDOW_PACKER_PRIORITY)
         self.kill_leftover_processes()  # an earlier file may have ended with its window open
         self._launched_at = time.time()
         if self.DIRECT:
             self.process = DesktopProcess(exe_path, _thread_desktop.name)
         else:
-            self.process = subprocess.Popen(str(exe_path), cwd=exe_path.parent, shell=shell)
+            self.process = subprocess.Popen(
+                str(exe_path), cwd=exe_path.parent, shell=shell, creationflags=WINDOW_PACKER_PRIORITY)
 
         # Register so a Ctrl+C sweep can find and close this window even if the
         # wrapper is aborted mid-interaction before it reaches close_application.
@@ -705,6 +713,36 @@ class BaseGUI(ABC):
             pass
         return found
 
+    def _text(self, hwnd):
+        """Text of a control, edit fields of other programs included."""
+        length = win32gui.SendMessageTimeout(hwnd, win32con.WM_GETTEXTLENGTH, 0, 0, win32con.SMTO_NORMAL, 20000)[1]
+        buffer = ctypes.create_unicode_buffer(length + 1)
+        ctypes.windll.user32.SendMessageTimeoutW(
+            ctypes.c_void_p(hwnd), win32con.WM_GETTEXT, ctypes.c_size_t(length + 1), buffer, win32con.SMTO_NORMAL, 20000, None)
+        return buffer.value
+
+    def _press(self, control, x=0.5, y=0.5):
+        """Mouse click as messages to exactly this control, at a share of its size."""
+        left, top, right, bottom = win32gui.GetWindowRect(control)
+        point = win32api.MAKELONG(int((right - left) * x), int((bottom - top) * y))
+        for message, keys in ((win32con.WM_MOUSEMOVE, 0), (win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON)):
+            win32gui.SendMessageTimeout(control, message, keys, point, win32con.SMTO_NORMAL, 20000)
+        time.sleep(0.3)  # some programs ignore a press without a pause before the release
+        win32gui.PostMessage(control, win32con.WM_LBUTTONUP, 0, point)  # may open a dialog, so do not wait
+
+    def wait_until(self, check, timeout):
+        """True as soon as check() is true; a window that closes or does not answer meanwhile counts as not yet."""
+        deadline = time.time() + timeout
+        while True:
+            try:
+                if check():
+                    return True
+            except pywintypes.error:
+                pass
+            if time.time() >= deadline:
+                return False
+            time.sleep(0.5)
+
     def _click_message(self, x, y):
         """Click at client coordinates of the window: the smallest control there, frames left out."""
         window = self.window._hWnd
@@ -740,11 +778,11 @@ class BaseGUI(ABC):
         print(f"[ERROR] No button '{text}'")
         return False
 
-    def set_text(self, control, text):
+    def set_text(self, control, text, timeout=None):
         """DIRECT only: put a text into an edit field and read it back."""
         if os.path.isfile(text):
             self._input_state = self._state(text)
-        deadline = time.time() + self.IDLE_LIMIT
+        deadline = time.time() + (timeout or self.IDLE_LIMIT)
         while time.time() < deadline:  # a dialog that is still loading does not answer
             try:
                 win32gui.SendMessageTimeout(control, win32con.WM_SETTEXT, 0, text, win32con.SMTO_NORMAL, 20000)
@@ -788,14 +826,28 @@ class BaseGUI(ABC):
         if not fields or not self.set_text(fields[0], full_path):
             print("[ERROR] The file name field does not take the path")
             return False
-        win32gui.PostMessage(hwnd, win32con.WM_COMMAND, win32con.IDOK, 0)
-        deadline = time.time() + self.IDLE_LIMIT
+        deadline = time.time() + 3 * self.IDLE_LIMIT
         while time.time() < deadline:
-            if not win32gui.IsWindow(hwnd) or not win32gui.IsWindowVisible(hwnd):
-                print("[SUCCESS] File chosen")
-                return True
-            time.sleep(0.2)
+            # OK before the dialog has finished loading makes it drop the folder and say "File not found".
+            # Close that message and give the full path again.
+            try:
+                message = ctypes.windll.user32.GetLastActivePopup(ctypes.c_void_p(hwnd))
+                if message and message != hwnd:
+                    win32gui.PostMessage(message, win32con.WM_COMMAND, win32con.IDOK, 0)
+                    win32gui.PostMessage(message, win32con.WM_CLOSE, 0, 0)
+                    self.wait_until(lambda: win32gui.IsWindowEnabled(hwnd), 10)
+                if win32gui.IsWindowEnabled(hwnd) and self.set_text(fields[0], full_path):
+                    win32gui.PostMessage(hwnd, win32con.WM_COMMAND, win32con.IDOK, 0)
+            except pywintypes.error:
+                pass  # closing, or too busy to answer
+            again = time.time() + 10
+            while time.time() < again:
+                if not win32gui.IsWindow(hwnd) or not win32gui.IsWindowVisible(hwnd):
+                    print("[SUCCESS] File chosen")
+                    return True
+                time.sleep(0.2)
         print("[ERROR] The file dialog does not close")
+        self._print_windows()
         return False
 
     def find_own_window(

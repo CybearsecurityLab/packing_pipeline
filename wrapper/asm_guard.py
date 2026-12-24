@@ -2,9 +2,14 @@
 ASM Guard GUI Automation Wrapper - Using Base GUI Wrapper
 """
 
+import ctypes
 import time
+import pywintypes
+import win32con
+import win32gui
+import win32ui
 from pathlib import Path
-from base_gui import BaseGUI, activate_window
+from base_gui import BaseGUI
 
 
 class AsmGuard(BaseGUI):
@@ -45,8 +50,17 @@ class AsmGuard(BaseGUI):
         "add_different_types": (0.08, 0.38),
     }
 
+    CHECKBOX_TEXTS = {
+        "maximum_instruction_compression": "Maximum instruction compression",
+        "add_junk_cpp_functions": "Add junk C/C++ functions",
+        "add_junk_partitions": "Add junk partitions",
+        "enhanced_flood_mode": "Enhanced flood mode",
+        "add_different_types": "Add different types",
+    }
+
+    DIRECT = True
     # Starts and works slowly while many window packers share one Windows session.
-    LONG_TIMEOUT = 300
+    LONG_TIMEOUT = 900
     EXTRA_LONG_TIMEOUT = max(1800, BaseGUI.EXTRA_LONG_TIMEOUT)
 
     def __init__(self, yaml_path, main_dir):
@@ -97,61 +111,44 @@ class AsmGuard(BaseGUI):
         # Use custom click logic for checkbox state tracking
         return self._click_checkbox(x_percent, y_percent, description, full_name)
 
-    def _click_checkbox(self, x_percent, y_percent, description, checkbox_name):
-        """
-        Click a checkbox and track its state.
+    def _control(self, text):
+        return next((h for h in self._children(self.window._hWnd) if win32gui.GetWindowText(h) == text), None)
 
-        Args:
-            x_percent: X position as percentage
-            y_percent: Y position as percentage
-            description: Description of the checkbox
-            checkbox_name: Name of the checkbox for state tracking
-
-        Returns:
-            bool: True if successful
-        """
-        if not self.window:
-            print("[ERROR] No window found")
-            return False
-
+    def _is_checked(self, box):
+        """A checked box is filled blue. The program draws its boxes itself, so BM_GETCHECK always says no."""
+        _, _, width, height = win32gui.GetClientRect(box)
+        window_dc = win32gui.GetDC(box)
+        source = win32ui.CreateDCFromHandle(window_dc)
+        memory, bitmap = source.CreateCompatibleDC(), win32ui.CreateBitmap()
         try:
-            import pyautogui
+            bitmap.CreateCompatibleBitmap(source, width, height)
+            memory.SelectObject(bitmap)
+            if not ctypes.windll.user32.PrintWindow(ctypes.c_void_p(box), ctypes.c_void_p(memory.GetSafeHdc()), 3):
+                raise RuntimeError("Checkbox cannot be read")
+            pixels = [memory.GetPixel(x, y) for x in range(2, min(16, width)) for y in range(2, height - 2)]
+        finally:
+            memory.DeleteDC()
+            source.DeleteDC()
+            win32gui.ReleaseDC(box, window_dc)
+            win32gui.DeleteObject(bitmap.GetHandle())
+        blue = sum((p >> 16 & 255) > (p & 255) + 60 for p in pixels)
+        return blue > 0.2 * len(pixels)
 
-            activate_window(self.window)
-            time.sleep(0.2)
-
-            client_info = self._get_client_area_info(self.window._hWnd)
-            if not client_info:
-                return False
-
-            client_width, client_height, client_point = client_info
-            abs_x = client_point[0] + int(client_width * x_percent)
-            abs_y = client_point[1] + int(client_height * y_percent)
-
-            print(f"\n[ACTION] Clicking: {description}")
-            print(f"  Position: {x_percent * 100:.1f}% x, {y_percent * 100:.1f}% y")
-            print(f"  Client area: {client_width}x{client_height}")
-            print(f"  Absolute coords: ({abs_x}, {abs_y})")
-
-            old_state = self.checkbox_states[checkbox_name]
-            print(f"  Current state: {'☑ CHECKED' if old_state else '☐ UNCHECKED'}")
-
-            pyautogui.click(abs_x, abs_y)
-            time.sleep(0.1)
-
-            # Toggle state
-            self.checkbox_states[checkbox_name] = not self.checkbox_states[
-                checkbox_name
-            ]
-            new_state = self.checkbox_states[checkbox_name]
-            print(f"  New state: {'☑ CHECKED' if new_state else '☐ UNCHECKED'}")
-
-            print("[+] Click successful")
-            return True
-
-        except Exception as e:
-            print(f"[ERROR] Click failed: {e}")
+    def _click_checkbox(self, _x, _y, description, checkbox_name):
+        """Press a checkbox and read back that it changed."""
+        box = self._control(self.CHECKBOX_TEXTS[checkbox_name])
+        wanted = not self.checkbox_states[checkbox_name]
+        if not box:
+            print(f"[ERROR] Checkbox not found: {description}")
             return False
+        if self._is_checked(box) != wanted:
+            win32gui.PostMessage(box, win32con.BM_CLICK, 0, 0)
+        if not self.wait_until(lambda: self._is_checked(box) == wanted, 60):
+            print(f"[ERROR] Checkbox did not change: {description}")
+            return False
+        self.checkbox_states[checkbox_name] = wanted
+        print(f"[ACTION] {description}: {'checked' if wanted else 'unchecked'}")
+        return True
 
     def ensure_checkbox_state(self, checkbox_name, desired_state):
         """
@@ -243,20 +240,43 @@ class AsmGuard(BaseGUI):
     # ========== UI INTERACTION METHODS ==========
 
     def click_folder_finder(self):
-        """Click the file finder button"""
-        return self.click_at_percent(
-            x_percent=0.08,
-            y_percent=0.05,
-            description="FILE",
-        )
+        """Press the button beside the file name, the only one without letters in its text."""
+        button = next((h for h in self._children(self.window._hWnd)
+                       if ".BUTTON." in win32gui.GetClassName(h) and "\u25cf" in win32gui.GetWindowText(h)), None)
+        if not button:
+            return False
+        win32gui.PostMessage(button, win32con.BM_CLICK, 0, 0)
+        return True
+
+    def _file_loaded(self, file_path):
+        return any(file_path.name.lower() in self._text(h).lower() for h in self._children(self.window._hWnd)
+                   if ".EDIT." in win32gui.GetClassName(h))
+
+    def _log_text(self):
+        log = next((h for h in self._children(self.window._hWnd) if ".RICHEDIT" in win32gui.GetClassName(h)), None)
+        try:
+            return self._text(log) if log else ""
+        except pywintypes.error:
+            return ""
 
     def click_protect_application(self):
-        """Click the 'PROTECT THE APPLICATION' button"""
-        return self.click_at_percent(
-            x_percent=0.22,
-            y_percent=0.50,
-            description="PROTECT THE APPLICATION",
-        )
+        """Press PROTECT THE APPLICATION until the program's log changes, which it does as soon as it starts."""
+        button = self._control("PROTECT THE APPLICATION")
+        log = next((h for h in self._children(self.window._hWnd) if ".RICHEDIT" in win32gui.GetClassName(h)), None)
+        if not button or not log:
+            return False
+        before = self._text(log)
+        for attempt in range(1, 11):
+            try:
+                self._press(button)
+            except pywintypes.error:
+                pass  # too busy to answer; the log shows whether the press arrived
+            print(f"[ACTION] PROTECT THE APPLICATION pressed ({attempt})")
+            if self.wait_until(lambda: self._text(log) != before, 30):
+                return True
+        self.last_error = "ASM Guard did not start protecting"
+        self._print_windows()
+        return False
 
     # ========== PROTECTION PROCESS METHODS ==========
     def cleanup_asmg_files(self, directory):
@@ -407,10 +427,20 @@ class AsmGuard(BaseGUI):
                 self.cleanup_on_failure(str(input_file))
                 return False
 
-            time.sleep(0.5)
+            if not self.wait_until(lambda: self._file_loaded(input_file), self.LONG_TIMEOUT):
+                self.last_error = "ASM Guard did not load the file"
+                print(f"[ERROR] {self.last_error}")
+                self._print_windows()
+                self.cleanup_on_failure(str(input_file))
+                return False
 
             # Step 10: Configure checkboxes based on mode
             results = self._apply_click_mode(click_mode)
+
+            if not all(results.values()):
+                self.last_error = "ASM Guard options could not be set"
+                self.cleanup_on_failure(str(input_file))
+                return False
 
             # Step 11: Show final states
             if results:
@@ -541,7 +571,8 @@ class AsmGuard(BaseGUI):
                         f"  [{elapsed}s] File unlocked. Verification {stable_count}..."
                     )
 
-                    if self.is_done(protected_path, stable_count):
+                    # Its window redraws all the time, so it never looks at rest. Its log says when it is finished.
+                    if "is protected and saved as" in self._log_text():
                         print(
                             f"\n[SUCCESS] Protection complete and verified stable! ({elapsed}s)"
                         )
@@ -561,9 +592,10 @@ class AsmGuard(BaseGUI):
                 stable_count = 0
 
             if self.is_stuck():
-                return None
+                break
             time.sleep(check_interval)
 
-        # Timeout reached
-        print(f"\n[ERROR] Timeout after {timeout}s waiting for stable protected file")
+        last = [line.strip() for line in self._log_text().splitlines() if line.strip()][-1:]
+        self.last_error = self.last_error or f"ASM Guard did not finish; its last message: {''.join(last)}"
+        print(f"\n[ERROR] {self.last_error}")
         return None
