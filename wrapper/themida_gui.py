@@ -98,7 +98,7 @@ class ThemidaGUI(BaseGUI):
             if not self.launch_application():
                 return False
             deadline, found = time.time() + STARTUP_TIMEOUT, False
-            while not found and time.time() < deadline and self.own_pids() and not self._crashed():
+            while not found and time.time() < deadline and self.process.poll() is None and not self._crashed():
                 found = self.find_window(window_title=WINDOW_TITLE, timeout=15)
             if not found:
                 self.last_error = "Themida main window did not open"

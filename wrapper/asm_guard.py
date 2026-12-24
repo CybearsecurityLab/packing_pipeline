@@ -580,7 +580,7 @@ class AsmGuard(BaseGUI):
                         print(f"[INFO] Final size: {current_size:,} bytes")
                         return str(protected_path)
             else:
-                if not self.own_pids():
+                if self.process.poll() is not None:
                     print(f"\n[ERROR] ASM Guard exited before creating {protected_path.name}")
                     self.last_error = "ASM Guard exited without producing output"
                     return None
