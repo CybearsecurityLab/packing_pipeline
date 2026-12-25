@@ -161,6 +161,9 @@ def append_line(path: Path, row: dict) -> None:
         f.write((json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8"))
 
 
+UPACK_LOCK = "upack_machine.lock"  # in _audit/claims
+
+
 def log_line(path: Path, row: dict) -> None:
     """Add a row to a log that several processes write without holding ``gate.lock``."""
     try:
@@ -224,6 +227,7 @@ class ShaGate:
         # (inode, offset) up to which the on-disk cache has been read.
         self._cache_pos: tuple[int, int] = (-1, 0)
         self._manifest_pos = 0
+        self._gate_held = False
 
         if log_debug:
             self._enable_debug_log()
@@ -349,6 +353,20 @@ class ShaGate:
         return result
 
 
+    @contextlib.contextmanager
+    def _gate(self):
+        """``gate.lock`` for this thread; may be entered again while it is held."""
+        with self._lock:
+            if self._gate_held:
+                yield
+                return
+            with file_lock(self._lock_path, _LOCK_TIMEOUT):
+                self._gate_held = True
+                try:
+                    yield
+                finally:
+                    self._gate_held = False
+
     def publish(
         self,
         *,
@@ -388,7 +406,7 @@ class ShaGate:
             job["payload_evidence"] = evidence.own
             job["appended"] = self._appended.compare(
                 input_sha256, self._input_paths.get(input_sha256), source)
-            with self._lock, file_lock(self._lock_path, _LOCK_TIMEOUT):
+            with self._gate():
                 if retry_locked(read_pe_machine, source) is None:
                     return self._reject(source, job, INVALID_PE, "not a valid PE file")
                 self._read_new_cache_rows()
@@ -517,6 +535,7 @@ class ShaGate:
         """
         destination.parent.mkdir(parents=True, exist_ok=True)
         partial = destination.with_name(destination.name + ".partial")
+        earlier = self._index.get(str(destination))
         try:
             try:
                 replace_file(source, partial)
@@ -534,8 +553,11 @@ class ShaGate:
             append_line(self._manifest_path, self._manifest_row("published", job))
             replace_file(partial, destination)
         except BaseException:
-            self._forget(str(destination))
-            remove_file(partial)
+            if earlier:  # still on disk: the last row of the index must say so, for the other processes too
+                with contextlib.suppress(OSError):
+                    append_line(self._cache_path, self._cache_row(str(destination), earlier))
+            with contextlib.suppress(OSError):
+                remove_file(partial)
             raise
         self._remember(str(destination), row)
         self._discard(source)
@@ -557,10 +579,10 @@ class ShaGate:
         if duplicate_of:
             message += f" duplicate_of={json.dumps(duplicate_of, ensure_ascii=False)}"
         try:
-            with self._lock:
+            with self._gate():
                 append_line(self._manifest_path, self._manifest_row(
                     "rejected", job, code, reason, duplicate_of))
-        except OSError as e:
+        except (OSError, GateError) as e:
             _log.error("could not log rejection: %s", e)
         _log.debug("REJECT %s input_sha=%s", message, job["input_sha256"])
         return GateResult(
@@ -580,7 +602,7 @@ class ShaGate:
         output_dir = Path(output_dir).resolve()
         known = {os.path.normcase(p) for p in known_before}
         moved = []
-        with self._lock, file_lock(self._lock_path, _LOCK_TIMEOUT):
+        with self._gate():
             self._read_new_cache_rows()
             known |= {os.path.normcase(p) for p in self._index}
             for path in list(iter_samples(output_dir)):
@@ -699,7 +721,7 @@ class ShaGate:
     def _read_new_flags(self) -> None:
         """Bytes that another process flagged since the last read."""
         try:
-            with self._manifest_path.open("rb") as f:
+            with retry_locked(self._manifest_path.open, "rb") as f:
                 f.seek(self._manifest_pos)
                 data = f.read()
         except FileNotFoundError:
@@ -714,6 +736,8 @@ class ShaGate:
                         self._flagged.setdefault(row.get("output_sha256"), row.get("output_path") or "")
 
     def _load_manifest(self, skip_rejected_since: str | None) -> None:
+        with contextlib.suppress(FileNotFoundError):
+            self._manifest_pos = self._manifest_path.stat().st_size
         for row in _read_rows(self._manifest_path):
             status = row.get("status")
             sha = row.get("output_sha256")
@@ -742,7 +766,7 @@ class ShaGate:
             offset = 0
         if st.st_size == offset:
             return
-        with self._cache_path.open("rb") as f:
+        with retry_locked(self._cache_path.open, "rb") as f:
             f.seek(offset)
             data = f.read()
         for line in data.splitlines():

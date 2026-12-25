@@ -392,3 +392,36 @@ def test_a_log_shared_by_processes_keeps_every_row(tmp_path):
     runs = [subprocess.Popen([sys.executable, "-c", code, str(log), str(n)], cwd=root) for n in range(4)]
     assert [r.wait() for r in runs] == [0] * 4
     assert len({(r["who"], r["i"]) for r in map(json.loads, log.read_text().splitlines())}) == 800
+
+
+def test_a_failed_replace_keeps_the_file_on_disk_known_everywhere(corpus, monkeypatch):
+    one, two = corpus.gate(), corpus.gate()
+    assert corpus.publish(one, "x_1/a.exe", pe(b"old")).accepted
+    real = sha_gate.replace_file
+
+    def locked(source, target):
+        if Path(target).suffix == ".exe":
+            raise PermissionError(13, "in use")
+        real(source, target)
+
+    monkeypatch.setattr(sha_gate, "replace_file", locked)
+    assert corpus.publish(one, "x_1/a.exe", pe(b"new")).code == "PACK_SHA_GATE_ERROR"
+    monkeypatch.setattr(sha_gate, "replace_file", real)
+    assert (corpus.root / "x_1/a.exe").read_bytes() == pe(b"old")
+    for gate in (one, two, corpus.gate()):
+        result = corpus.publish(gate, "y_1/b.exe", pe(b"old"), "b.exe")
+        assert result.code == "PACK_SAME_OUTPUT_DIFFERENT_PAYLOADS"
+    last = json.loads(one._cache_path.read_text().splitlines()[-1])
+    assert last["sha256"] == hashlib.sha256(pe(b"old")).hexdigest()
+
+
+def test_a_rejection_outside_the_gate_waits_for_the_gate(corpus, monkeypatch):
+    gate, held = corpus.gate(), []
+    real = sha_gate.append_line
+    monkeypatch.setattr(sha_gate, "append_line", lambda p, r: (held.append(gate._gate_held), real(p, r)))
+    corpus.publish(gate, "x_1/a.exe", b"no program")
+    known = gate.add_input(corpus.benign / "a.exe")
+    monkeypatch.setattr(gate, "add_input", lambda _path: known)
+    monkeypatch.setattr(sha_gate, "get_sha256", lambda _path: 1 / 0)
+    assert corpus.publish(gate, "x_1/a.exe", pe(b"1")).code == "PACK_SHA_GATE_ERROR"
+    assert held == [True, True]

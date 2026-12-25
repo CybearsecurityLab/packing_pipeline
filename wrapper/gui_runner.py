@@ -32,7 +32,7 @@ try:
         sanitize_filename,
         write_json_report,
     )
-    from utils.sha_gate import GateError, ShaGate, file_lock, log_line, iter_samples
+    from utils.sha_gate import GateError, ShaGate, UPACK_LOCK, file_lock, log_line, iter_samples
 except ImportError:
     from binary_info import get_sha256
     from cli_args import positive_int
@@ -41,7 +41,7 @@ except ImportError:
         sanitize_filename,
         write_json_report,
     )
-    from sha_gate import GateError, ShaGate, file_lock, log_line, iter_samples
+    from sha_gate import GateError, ShaGate, UPACK_LOCK, file_lock, log_line, iter_samples
 
 from base_gui import (
     LANE,
@@ -175,6 +175,8 @@ DEFAULT_GUI_WORKERS = 4
 # - alienyze_protector runs an aggressive anti-debug scan on launch and aborts
 #   if another protector/debugger process is active.
 EXCLUSIVE_GUI_PACKERS = frozenset({"armadillo", "alienyze_protector"})
+# Not in extra lanes: they need the shared mouse and keyboard, or allow one instance per machine.
+LANE_ONE_PACKERS = EXCLUSIVE_GUI_PACKERS | {"acprotect_std", "mew", "packman", "zprotect", "winupack"}
 
 _THREAD_STATE = threading.local()
 _cancel_event = threading.Event()
@@ -1679,13 +1681,18 @@ class GUIWrapperRunner:
         """Pack one file, then remove the working copies left in temp/."""
         if output_dir is None:
             output_dir = self.get_output_directory(packer_name)
+        claim = self._claim(output_dir, file_path.name)
+        if claim is None:
+            print(f"[ERROR] Another runner works on {packer_name}: {file_path.name}")
+            return False
         try:
-            success = self.run_packer(
-                packer_name,
-                file_path,
-                packer_config=packer_config,
-                output_dir=output_dir,
-            )
+            with claim:
+                success = self.run_packer(
+                    packer_name,
+                    file_path,
+                    packer_config=packer_config,
+                    output_dir=output_dir,
+                )
         finally:
             shutil.rmtree(self.get_temp_directory(output_dir), ignore_errors=True)
         self._record_report_row(
@@ -1704,7 +1711,10 @@ class GUIWrapperRunner:
         held = contextlib.ExitStack()
         try:
             held.enter_context(file_lock(folder / f"{key}.lock", 0))
+            if output_dir.name.lower().startswith("winupack"):
+                held.enter_context(file_lock(folder / UPACK_LOCK, 0))
         except GateError:
+            held.close()
             return None
         return held
 
@@ -1864,6 +1874,11 @@ class GUIWrapperRunner:
                     continue
                 try:
                     with claim:
+                        if skip_existing and self.is_already_packed(
+                            file_path.with_name(output_names[file_path]), packer_name, output_dir
+                        ):
+                            skipped.append(file_path)  # finished just before the claim
+                            continue
                         success = self.run_packer(
                             packer_name,
                             file_path,
@@ -2445,7 +2460,11 @@ def _run(args, sha_gate, packers_to_run, source_dir, output_dir, main_dir, yaml_
 
         # Multi-packer mode — run distinct GUI packers side by side (up to --workers).
         if multi_run:
-            all_packers = packers_to_run
+            all_packers = [p for p in packers_to_run if LANE == 1 or p not in LANE_ONE_PACKERS]
+            if len(all_packers) < len(packers_to_run):
+                print(f"[INFO] Lane {LANE} leaves to lane 1: {sorted(LANE_ONE_PACKERS & set(packers_to_run))}")
+            if not all_packers:
+                return 1
             any_failed = False
             lanes = min(getattr(args, "workers", DEFAULT_GUI_WORKERS), len(all_packers))
             _cancel_event.clear()

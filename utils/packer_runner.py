@@ -22,14 +22,14 @@ try:
     from .not_supported import PREFIX as UNSUPPORTED_PREFIX, NotSupported
     from .fileops import remove_file, replace_file, retry_locked
     from .payloads import STAGING_DIRS, job_stem, sanitize_filename
-    from .sha_gate import INVALID_PE, GateError, GateResult, ShaGate, file_lock, log_line, iter_samples
+    from .sha_gate import INVALID_PE, GateError, GateResult, ShaGate, UPACK_LOCK, file_lock, log_line, iter_samples
 except ImportError:  # direct-script launch (e.g. `python utils/packer_runner.py`)
     from binary_info import get_sha256, is_pe_file
     from cli_args import positive_int
     from not_supported import PREFIX as UNSUPPORTED_PREFIX, NotSupported
     from fileops import remove_file, replace_file, retry_locked
     from payloads import STAGING_DIRS, job_stem, sanitize_filename
-    from sha_gate import INVALID_PE, GateError, GateResult, ShaGate, file_lock, log_line, iter_samples
+    from sha_gate import INVALID_PE, GateError, GateResult, ShaGate, UPACK_LOCK, file_lock, log_line, iter_samples
 
 # Inputs include non-ASCII filenames (e.g. CJK installer names). When stdout is
 # redirected to a file on Windows it defaults to cp1252, so printing a failure
@@ -1847,7 +1847,10 @@ def main():
     def run_one(p):
         try:
             # Two processes on one packer would delete each other's working folders.
-            with file_lock(claims / f"cli_{p.lower()}.lock", 0):
+            with contextlib.ExitStack() as held:
+                held.enter_context(file_lock(claims / f"cli_{p.lower()}.lock", 0))
+                if p.lower() == "upack":  # one Upack or WinUpack per machine; a WinUpack job takes minutes
+                    held.enter_context(file_lock(claims / UPACK_LOCK, 6 * 3600))
                 return run_packing(
                     p,
                     args.max_size_kb,
