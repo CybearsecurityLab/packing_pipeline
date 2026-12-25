@@ -1,4 +1,5 @@
 import argparse
+import atexit
 import contextlib
 import json
 import os
@@ -103,6 +104,7 @@ _mem_gates = {}
 # Limits for all packers that run side by side, set in main.
 _job_slots = None
 _shared_memory = None
+_shared_inputs = None
 _side_by_side = False
 _not_supported = NotSupported()
 _failure_log_lock = threading.Lock()
@@ -154,6 +156,37 @@ class JobSlots:
         with self._lock:
             self._fast_packers.discard(packer)
             self._hand_out()
+
+
+class SharedInputs:
+    """One read-only working copy per payload for packers that only read their input (UPX with -o), as hard links:
+    thousands of full copies kept the disk busy. The copy is looked at after every job, so a change cannot go unnoticed."""
+
+    def __init__(self, folder):
+        self._folder, self._lock, self._known = folder, threading.Lock(), {}
+        os.makedirs(folder, exist_ok=True)
+
+    @staticmethod
+    def _state(path):
+        st = os.stat(path)
+        return st.st_size, st.st_mtime_ns
+
+    def link(self, source, sha, destination):
+        with self._lock:
+            if sha not in self._known:
+                master = os.path.join(self._folder, f"{sha}_{os.getpid()}.exe")
+                shutil.copyfile(source, master)
+                self._known[sha] = (master, self._state(master))
+            os.link(self._known[sha][0], destination)
+
+    def unchanged(self, sha):
+        with self._lock:
+            master, state = self._known[sha]
+            if self._state(master) == state:
+                return True
+            del self._known[sha]   # the next job gets a new one
+            _silent_remove(master)
+            return False
 
 
 def _disk_free_gb(path):
@@ -1038,8 +1071,13 @@ def _pack(args, names, publish, sha_gate):
     # (e.g. hackupx depends on upx), current_input points at the last stage's
     # output. Using src_path here would silently discard the dependency chain
     # and feed the packer the original unpacked file.
+    shared_sha = None
     try:
-        copy_scratch(current_input, safe_input_path)
+        if _shared_inputs and current_input == src_path and re.match(r"upx_v\d", packer_name) and output_behavior == "explicit":
+            shared_sha = sha_gate.add_input(src_path)
+            _shared_inputs.link(src_path, shared_sha, safe_input_path)
+        else:
+            copy_scratch(current_input, safe_input_path)
     except OSError as e:
         return False, f"Failed to create temp input copy: {e}"
 
@@ -1232,6 +1270,9 @@ def _pack(args, names, publish, sha_gate):
             private_copy, timeout - (time.monotonic() - started)
         ):
             return False, "Timeout (a program started by the packer still runs)"
+
+        if shared_sha and not _shared_inputs.unchanged(shared_sha):
+            return False, "The packer changed its input file"
 
         # --- POST-PROCESSING ---
         # Locate the produced artifact (depends on the packer's output style) and
@@ -1874,7 +1915,7 @@ def main():
         print(f"[!] SHA gate failed to open, nothing was packed: {type(e).__name__}: {e}")
         sys.exit(2)
 
-    global _job_slots, _shared_memory, _side_by_side, _not_supported, _min_free_gb
+    global _shared_inputs, _job_slots, _shared_memory, _side_by_side, _not_supported, _min_free_gb
     lanes = min(args.packers_at_once or args.workers, args.workers, len(packers))
     _side_by_side = lanes > 1
     _min_free_gb = max(0, int(args.min_free_gb))
@@ -1893,6 +1934,9 @@ def main():
 
     claims = pathlib.Path(PACKED_OUTPUT_DIR) / "_audit" / "claims"
     claims.mkdir(parents=True, exist_ok=True)
+    inputs = pathlib.Path(PACKED_OUTPUT_DIR) / "_audit" / "inputs"
+    _shared_inputs = SharedInputs(str(inputs))
+    atexit.register(shutil.rmtree, str(inputs), ignore_errors=True)
 
     def run_one(p):
         try:

@@ -86,7 +86,7 @@ def test_packers_side_by_side_share_the_job_limit_and_the_memory(tmp_path, monke
         "--benign-dir", str(src), "--report-json", str(tmp_path / "r.json"),
         "--mem-budget-mb", "100", "--min-free-gb", "0"])
     for name in ("BENIGN_SOURCE_DIR", "ARCH_MAP", "_job_slots", "_shared_memory",
-                 "_side_by_side", "_not_supported"):
+                 "_side_by_side", "_not_supported", "_shared_inputs"):
         value = getattr(pr, name)
         monkeypatch.setattr(pr, name, dict(value) if isinstance(value, dict) else value)
     pr.main()
@@ -98,6 +98,19 @@ def test_packers_side_by_side_share_the_job_limit_and_the_memory(tmp_path, monke
         for i in range(4):
             data = (tmp_path / "packed" / f"{p}_1" / "A" / f"{i}.exe").read_bytes()
             assert data == pe(bytes([65 + i]) * 60) + f"by {p}".encode()
+
+
+def test_a_changed_shared_input_is_noticed(tmp_path):
+    source = tmp_path / "s.exe"
+    source.write_bytes(b"payload")
+    shared = pr.SharedInputs(str(tmp_path / "inputs"))
+    for n in range(2):
+        shared.link(str(source), "abc", str(tmp_path / f"job{n}.exe"))
+        assert (tmp_path / f"job{n}.exe").read_bytes() == b"payload" and shared.unchanged("abc")
+    (tmp_path / "job1.exe").write_bytes(b"changed!")
+    assert not shared.unchanged("abc") and source.read_bytes() == b"payload"
+    shared.link(str(source), "abc", str(tmp_path / "job2.exe"))
+    assert (tmp_path / "job2.exe").read_bytes() == b"payload"
 
 
 def test_slow_jobs_wait_for_the_fast_ones():
