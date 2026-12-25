@@ -127,6 +127,8 @@ class Telock(BaseGUI):
                 print(f"  [{elapsed}s] File not found, waiting...")
                 stable_count = 0
 
+            self.confirm_continue_dialog(timeout=0)  # it comes late for big files
+
             if self.is_stuck():
                 return None
             time.sleep(check_interval)

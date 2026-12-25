@@ -409,7 +409,7 @@ PACKER_SETTINGS = {
 
 
 DEFAULT_MEM_FLOOR_MB = 150
-DEFAULT_MEM_PER_INPUT_MB = 12
+DEFAULT_MEM_PER_INPUT_MB = 5   # measured 25 Dec 2026: UPX up to 4.3, MoleBox 1 to 2
 
 
 # Global verbosity flag. When False (default) we only show progress bars,
