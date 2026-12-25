@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -245,3 +246,35 @@ def test_memory_budget_skip_writes_row_and_disk_guard_stops_cleanly(tmp_path, mo
     finally:
         pr._cancel_event.clear()
         pr._low_disk_stopped.clear()
+
+
+def test_modes_named_with_cases_run_beside_a_run_of_the_whole_packer(tmp_path, monkeypatch):
+    src, tool, root = tmp_path / "x86", tmp_path / "t.py", tmp_path / "packed"
+    src.mkdir()
+    for i in range(2):
+        (src / f"{i}.exe").write_bytes(pe(bytes([65 + i]) * 60))
+    tool.write_text("import sys\nopen(sys.argv[2],'wb').write(open(sys.argv[1],'rb').read()+sys.argv[3].encode())")
+    config = {"definitions": [{"packer_name": "p", "version": "1", "tags": ["CLI"]}],
+              "test_cases": [{"id": c, "slow": c != "A", "packer_name": "p", "binary_path": str(tool),
+                              "cli_template": f"{{python}} {{bin}} {{in}} {{out}} mode{c}"} for c in "ABC"]}
+    monkeypatch.setattr(pr, "load_yaml", lambda _p: config)
+    for name in ("PACKED_OUTPUT_DIR", "BENIGN_SOURCE_DIR", "ARCH_MAP", "_job_slots", "_shared_memory",
+                 "_side_by_side", "_not_supported", "_shared_inputs", "_staging_name"):
+        value = getattr(pr, name)
+        monkeypatch.setattr(pr, name, dict(value) if isinstance(value, dict) else value)
+    folders, real = set(), pr.staging_dir
+    monkeypatch.setattr(pr, "staging_dir", lambda *a: folders.add(Path(real(*a)).name) or real(*a))
+
+    def run(*more):
+        monkeypatch.setattr(pr.sys, "argv", ["packer_runner.py", "p", "--workers", "4", "--packed-root", str(root),
+                                             "--benign-dir", str(src), "--report-json", str(tmp_path / "r.json"),
+                                             "--min-free-gb", "0", *more])
+        pr.main()
+        return [(r["test_id"], r["packed"]) for r in json.loads((tmp_path / "r.json").read_text())["rows"]]
+
+    (root / "_audit/claims").mkdir(parents=True)
+    with pr.file_lock(root / "_audit/claims/cli_p.lock", 0):   # the whole packer runs elsewhere
+        assert sorted(run("--cases", "B", "C")) == [("B", 2), ("C", 2)]
+    assert folders == {"temp"} and not (root / "p_1/A").exists()
+    with pytest.raises(SystemExit):
+        run("--cases", "NONE")

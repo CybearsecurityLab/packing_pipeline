@@ -744,12 +744,16 @@ def _behind_mounted_folder(path):
     return os.path.dirname(path) != path
 
 
+# "temp" with --cases, so that such a run and one of the whole packer never share working files.
+_staging_name = "_temp_build"
+
+
 def staging_dir(output_dir, for_wsl=False):
     """Folder for the working files of the jobs that publish into ``output_dir``."""
     if for_wsl and _behind_mounted_folder(output_dir):
         key = hashlib.sha256(os.path.abspath(output_dir).lower().encode()).hexdigest()[:12]
         return os.path.join(PROJECT_ROOT, "_temp_build", key)
-    return os.path.join(output_dir, "_temp_build")
+    return os.path.join(output_dir, _staging_name)
 
 
 def _is_wsl(cmd_template):
@@ -1355,6 +1359,7 @@ def run_packing(
     wsl_mem_budget_mb=None,
     *,
     sha_gate,
+    only_case=None,
 ):
     if sha_gate is None:
         raise GateError("run_packing needs a SHA gate")
@@ -1420,7 +1425,7 @@ def run_packing(
 
     selected_tests = []
     for case in config.get("test_cases", []):
-        if case.get("packer_name", "").lower() == packer_name_input.lower():
+        if case.get("packer_name", "").lower() == packer_name_input.lower() and only_case in (None, case["id"]):
             selected_tests.append(case)
     selected_tests.sort(key=lambda case: bool(case.get("slow")))  # the fast ones first
 
@@ -1835,6 +1840,11 @@ def main():
         help="Do not repeat jobs the SHA gate rejected since this time.",
     )
     parser.add_argument(
+        "--cases", nargs="+", metavar="ID",
+        help="Only these test cases of the named packers, side by side, instead of one after the other. They may run "
+        "beside a run of the whole packer that has not reached them yet.",
+    )
+    parser.add_argument(
         "--report-json", metavar="PATH", help="Also write the results as JSON."
     )
     parser.add_argument(
@@ -1924,17 +1934,33 @@ def main():
     _cancel_event.clear()
     print(f"[*] {lanes} packer(s) side by side, together at most {args.workers} jobs")
 
+    units = [(p, None) for p in packers]
+    if args.cases:
+        global _staging_name
+        _staging_name = "temp"
+        units = [(p, c["id"]) for p in packers for c in main_config.get("test_cases", [])
+                 if c.get("packer_name", "").lower() == p.lower() and c["id"] in args.cases]
+        missing = set(args.cases) - {case for _p, case in units}
+        if missing:
+            parser.error(f"not in the manifest for these packers: {', '.join(sorted(missing))}")
+        limited = [p for p in packers if {"max_workers", "wsl_workers"} & set(get_packer_settings(p))]
+        if limited:
+            parser.error(f"--cases is not for packers with their own limit of parallel jobs: {', '.join(limited)}")
+        lanes = min(args.workers, len(units))
+        _side_by_side = lanes > 1
+        packer_bar.reset(total=len(units))
+
     claims = pathlib.Path(PACKED_OUTPUT_DIR) / "_audit" / "claims"
     claims.mkdir(parents=True, exist_ok=True)
     inputs = pathlib.Path(PACKED_OUTPUT_DIR) / "_audit" / "inputs" / str(os.getpid())
     _shared_inputs = SharedInputs(str(inputs))
     atexit.register(shutil.rmtree, str(inputs), ignore_errors=True)
 
-    def run_one(p):
+    def run_one(p, case):
         try:
             # Two processes on one packer would delete each other's working folders.
             with contextlib.ExitStack() as held:
-                held.enter_context(file_lock(claims / f"cli_{p.lower()}.lock", 0))
+                held.enter_context(file_lock(claims / f"cli_{p.lower()}{'__' + case.lower() if case else ''}.lock", 0))
                 if p.lower() == "upack":  # one Upack or WinUpack per machine; a WinUpack job takes minutes
                     held.enter_context(file_lock(claims / UPACK_LOCK, 6 * 3600))
                 return run_packing(
@@ -1946,6 +1972,7 @@ def main():
                     mem_budget_mb=args.mem_budget_mb,
                     wsl_mem_budget_mb=args.wsl_mem_budget_mb,
                     sha_gate=sha_gate,
+                    only_case=case,
                 )
         except Exception as e:
             tqdm.write(f"[!] {p} aborted: {type(e).__name__}: {e}")
@@ -1959,7 +1986,7 @@ def main():
     all_results = []
     order = {p: n for n, p in enumerate(packers)}
     with concurrent.futures.ThreadPoolExecutor(max_workers=lanes) as executor:
-        running = {executor.submit(run_one, p): p for p in packers}
+        running = {executor.submit(run_one, p, case): p for p, case in units}
         try:
             for future in concurrent.futures.as_completed(running):
                 packer_bar.set_postfix_str(running[future])
