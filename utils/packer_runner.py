@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import yaml
+import collections
 import concurrent.futures
 import threading
 import time
@@ -20,14 +21,14 @@ try:
     from .binary_info import get_sha256, is_pe_file
     from .cli_args import positive_int
     from .not_supported import PREFIX as UNSUPPORTED_PREFIX, NotSupported
-    from .fileops import remove_file, replace_file, retry_locked
+    from .fileops import copy_scratch, remove_file, replace_file, retry_locked
     from .payloads import STAGING_DIRS, job_stem, sanitize_filename
     from .sha_gate import INVALID_PE, GateError, GateResult, ShaGate, UPACK_LOCK, file_lock, log_line, iter_samples
 except ImportError:  # direct-script launch (e.g. `python utils/packer_runner.py`)
     from binary_info import get_sha256, is_pe_file
     from cli_args import positive_int
     from not_supported import PREFIX as UNSUPPORTED_PREFIX, NotSupported
-    from fileops import remove_file, replace_file, retry_locked
+    from fileops import copy_scratch, remove_file, replace_file, retry_locked
     from payloads import STAGING_DIRS, job_stem, sanitize_filename
     from sha_gate import INVALID_PE, GateError, GateResult, ShaGate, UPACK_LOCK, file_lock, log_line, iter_samples
 
@@ -116,39 +117,43 @@ class JobSlots:
 
     def __init__(self, count, fast_packers=()):
         self._free, self._all = count, count
-        self._fast_packers, self._fast_waiting, self._slow_running = set(fast_packers), 0, 0
-        self._changed = threading.Condition()
+        self._fast_packers, self._slow_running = set(fast_packers), 0
+        self._lock = threading.Lock()
+        self._waiting = {False: collections.deque(), True: collections.deque()}   # slow -> an Event per waiting job
 
-    def _may_start_slow(self):
-        if self._free < 1 or self._fast_waiting:
-            return False
-        return not self._fast_packers or self._slow_running < max(1, self._all - max(1, self._all // 6))
+    def _hand_out(self):
+        """Wake exactly the jobs that may start: thousands wait, and waking them all for every place took all the time."""
+        while self._free:
+            limit = self._all - max(1, self._all // 6) if self._fast_packers else self._all
+            if self._waiting[False]:
+                slow = False
+            elif self._waiting[True] and self._slow_running < max(1, limit):
+                slow = True
+            else:
+                return
+            self._free -= 1
+            self._slow_running += slow
+            self._waiting[slow].popleft().set()
 
     @contextlib.contextmanager
     def job(self, slow):
-        with self._changed:
-            if slow:
-                self._changed.wait_for(self._may_start_slow)
-                self._slow_running += 1
-            else:
-                self._fast_waiting += 1
-                try:
-                    self._changed.wait_for(lambda: self._free > 0)
-                finally:
-                    self._fast_waiting -= 1
-            self._free -= 1
+        slow, turn = bool(slow), threading.Event()
+        with self._lock:
+            self._waiting[slow].append(turn)
+            self._hand_out()
+        turn.wait()
         try:
             yield
         finally:
-            with self._changed:
+            with self._lock:
                 self._free += 1
-                self._slow_running -= bool(slow)
-                self._changed.notify_all()
+                self._slow_running -= slow
+                self._hand_out()
 
     def fast_cases_done(self, packer):
-        with self._changed:
+        with self._lock:
             self._fast_packers.discard(packer)
-            self._changed.notify_all()
+            self._hand_out()
 
 
 def _disk_free_gb(path):
@@ -1034,7 +1039,7 @@ def _pack(args, names, publish, sha_gate):
     # output. Using src_path here would silently discard the dependency chain
     # and feed the packer the original unpacked file.
     try:
-        shutil.copyfile(current_input, safe_input_path)
+        copy_scratch(current_input, safe_input_path)
     except OSError as e:
         return False, f"Failed to create temp input copy: {e}"
 
@@ -1111,7 +1116,7 @@ def _pack(args, names, publish, sha_gate):
     staged_pre_hash = None
     if output_behavior == "in_place":
         try:
-            shutil.copyfile(safe_input_path, staging_out)
+            copy_scratch(safe_input_path, staging_out)
         except OSError as e:
             return False, f"Failed to setup in-place file: {e}"
         # Capture the SHA-256 of the staged input BEFORE invoking the packer

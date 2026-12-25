@@ -48,14 +48,14 @@ from typing import Iterable, NamedTuple
 try:
     from .appended_data import Appended, AppendedData
     from .binary_info import get_sha256, read_pe_machine
-    from .fileops import remove_file, replace_file, retry_locked
+    from .fileops import keep, remove_file, replace_file, retry_locked
     from .payload_evidence import FingerprintIndex, SizeLimits
     from .payloads import STAGING_DIRS, PayloadIndex, corpus_relpath
     from .progress import tqdm
 except ImportError:
     from appended_data import Appended, AppendedData
     from binary_info import get_sha256, read_pe_machine
-    from fileops import remove_file, replace_file, retry_locked
+    from fileops import keep, remove_file, replace_file, retry_locked
     from payload_evidence import FingerprintIndex, SizeLimits
     from payloads import STAGING_DIRS, PayloadIndex, corpus_relpath
     from progress import tqdm
@@ -539,6 +539,7 @@ class ShaGate:
         try:
             try:
                 replace_file(source, partial)
+                retry_locked(keep, partial)
                 st = partial.stat()
                 if (st.st_size, st.st_mtime_ns) != (checked.st_size, checked.st_mtime_ns):
                     raise GateError("output was replaced after it had been checked")
