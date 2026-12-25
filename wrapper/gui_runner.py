@@ -185,6 +185,9 @@ LANE_ONE_PACKERS = EXCLUSIVE_GUI_PACKERS | {"acprotect_std", "mew", "packman", "
 _done = os.environ.get("PACK_DONE_LIST")
 DONE_ELSEWHERE = frozenset(Path(_done).read_text(encoding="utf-8").lower().splitlines()) if _done else frozenset()
 
+ATTEMPTS = 3
+AUTOMATION_FAILURES = ("file picker not found", "did not start protecting", "did not load the file", "packer hung")
+
 _THREAD_STATE = threading.local()
 _cancel_event = threading.Event()
 _low_disk_stopped = threading.Event()
@@ -1565,6 +1568,7 @@ class GUIWrapperRunner:
         packer_config: Optional[Dict[str, bool]] = None,
         output_dir: Optional[Path] = None,
         output_name: Optional[str] = None,
+        attempt: int = 1,
     ) -> bool:
         """
         Run the specified packer on a file
@@ -1680,6 +1684,12 @@ class GUIWrapperRunner:
         accepted = job.result is not None and job.result.accepted
         if not accepted and not self.last_job_rejected:
             reason = wrapper.last_error or "packer finished without producing a valid output"
+            # The packer said nothing: a window, a dialog or a click got lost, which has nothing to do with the file.
+            if attempt < ATTEMPTS and not _cancel_event.is_set() and (
+                not wrapper.last_error or any(t in reason for t in AUTOMATION_FAILURES)
+            ):
+                print(f"[INFO] Attempt {attempt} of {ATTEMPTS} did not get through ({reason}); starting anew")
+                return self.run_packer(packer_name, file_path, packer_config, output_dir, output_name=output_name, attempt=attempt + 1)
             self.last_job_error = reason
             self._record_failure(packer_name, sample, reason)
         return accepted

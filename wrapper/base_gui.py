@@ -678,6 +678,18 @@ class BaseGUI(ABC):
 
         enum_windows(show)
 
+    def _box_texts(self):
+        """What the packer says in boxes beside its main window: the reason, in its own words."""
+        pids, main, found = self.own_pids(), getattr(self.window, "_hWnd", None), []
+
+        def look(hwnd, _):
+            if hwnd != main and win32gui.IsWindowVisible(hwnd) and win32process.GetWindowThreadProcessId(hwnd)[1] in pids:
+                found.extend(t.strip() for t in map(win32gui.GetWindowText, (hwnd, *self._children(hwnd))) if len(t.strip()) > 3)
+            return True
+
+        enum_windows(look)
+        return " / ".join(dict.fromkeys(found))[:400]
+
     def refusal(self):
         """Text of an open box in which the packer refuses the file, or None."""
         pids, found = self.own_pids(), []
@@ -701,7 +713,8 @@ class BaseGUI(ABC):
         if self.idle_seconds() < self.IDLE_LIMIT:
             return False
         print(f"\n[ERROR] The packer has done nothing for {self.IDLE_LIMIT}s; giving up.")
-        self.last_error = f"packer hung: idle for {self.IDLE_LIMIT}s"
+        said = self._box_texts()
+        self.last_error = f"packer stopped with a message: {said}" if said else f"packer hung: idle for {self.IDLE_LIMIT}s"
         self._print_windows()
         return True
 
@@ -847,7 +860,7 @@ class BaseGUI(ABC):
         if not fields or not self.set_text(fields[0], full_path):
             print("[ERROR] The file name field does not take the path")
             return False
-        deadline = time.time() + 3 * self.IDLE_LIMIT
+        deadline = time.time() + self.IDLE_LIMIT  # a dialog that got stuck stays so; the runner starts the packer anew
         while time.time() < deadline:
             # OK before the dialog has finished loading makes it drop the folder and say "File not found".
             # Close that message and give the full path again.

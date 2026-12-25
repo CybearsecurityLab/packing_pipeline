@@ -143,6 +143,7 @@ def test_every_job_ends_with_its_packer_closed(gui, base, monkeypatch, tmp_path)
 
     def fails_early(self, **_kwargs):
         base._ACTIVE_WRAPPERS.add(self)
+        self.last_error = "refused the file"
         return False
 
     def close(self):

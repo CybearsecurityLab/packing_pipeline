@@ -120,6 +120,28 @@ def test_the_packer_sees_a_plain_name_and_the_sample_keeps_its_own(gui, runner, 
     assert not [k for k, v in runner.run_batch("mew").items() if not v] and len(seen) == 1
 
 
+@pytest.mark.parametrize("errors, runs, ok", [
+    ([None, "ASM Guard file picker not found or failed"], 3, True), (["refused the file"], 1, False), ([None] * 9, 3, False)])
+def test_only_a_lost_click_is_repeated(gui, runner, tmp_path, monkeypatch, errors, runs, ok):
+    _add(tmp_path, "a.exe", b"1")
+    seen = []
+
+    def run(self, file_path=None, output_dir=None, **_):
+        seen.append(Path(file_path).read_bytes())
+        Path(file_path).write_bytes(seen[-1] + b"packed")
+        if len(seen) <= len(errors):
+            self.last_error = errors[len(seen) - 1]
+            return False
+        return bool(self.move_protected_file_to_output(file_path, output_dir))
+
+    monkeypatch.setattr(gui.Mew, "run", run)
+    monkeypatch.setattr(gui.BaseGUI, "is_file_locked", lambda *_a: False)
+    assert runner.run_batch("mew") == {"a.exe": ok}
+    assert seen == [pe(b"1")] * runs   # a fresh copy every time
+    log = tmp_path / "packed_sources/_audit/failures.jsonl"
+    assert (len(log.read_text().splitlines()) if log.exists() else 0) == (not ok)
+
+
 def test_files_that_another_machine_packed_are_left_out(gui, runner, tmp_path, monkeypatch):
     _add(tmp_path, "a.exe", b"1")
     _add(tmp_path, "B.exe", b"2")
