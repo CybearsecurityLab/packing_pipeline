@@ -29,95 +29,12 @@ Note: `packed_sources/` (the generated output artifacts) is **not committed to t
 
 # 🚀 Prerequisites & Installation
 
-For the complete, current setup guide (including Windows Defender exclusions, Go/NASM, WSL2/PEzor, detectors, display settings, and verification), see **[`INSTALLATION.md`](INSTALLATION.md)**.
+[`INSTALLATION.md`](INSTALLATION.md) describes the setup of Windows and Linux in detail. In short:
 
-This framework is designed for Windows environments (required for winget and PE-specific packers).
+- **Windows** (all packers), in an elevated PowerShell in the clone: `powershell -ExecutionPolicy Bypass -File ops\setup_windows_packer.ps1 -PackedRoot <folder>`
+- **Linux** (PEzor and UPX, as a helper): `sudo ops/setup_linux_packer.sh`
 
-## 1. Install winget (Windows Package Manager)
-
-Most modern Windows 10/11 builds have this pre-installed.
-
-- **Check if you have it:** Open PowerShell and type `winget`.
-- **If missing:** Install the "App Installer" from the Microsoft Store.
-
-## 2. Install uv (Fast Python Package Manager)
-
-We use `uv` for extremely fast dependency management and script execution. Run the following command in PowerShell:
-```powershell
-powershell -c "irm https://astral.sh/uv/install.ps1 | iex"
-```
-
-## 3. Install Go and NASM (required for amber v2.0)
-
-amber v2.0 shells out to NASM and to `go build` to compile its runtime stub. It needs no C compiler. The prebuilt amber.exe predates Go modules (no `go.mod` in its tree), so Go 1.21+ must be told to use the legacy GOPATH build mode.
-
-- **Recommended:** Install Go via Scoop (`scoop install go`) — the runner auto-detects `C:\Users\<you>\scoop\shims\go.exe`.
-- **Manual:** Install Go from <https://go.dev/dl/> and ensure `go.exe` is on `PATH`.
-
-The runner also sets `GO111MODULE=off` automatically for `amber_v2.0`, so you don't need to change your global Go config.
-
-amber v2.0 ignores `PATH` for NASM and only looks at `%LOCALAPPDATA%\bin\NASM\nasm.exe`. Without it every job fails with "NASM location could not be detected". Install NASM with Scoop and link that folder to it:
-```powershell
-scoop install nasm
-New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\bin" | Out-Null
-New-Item -ItemType Junction "$env:LOCALAPPDATA\bin\NASM" -Target (scoop prefix nasm)
-```
-
-Windows Defender deletes amber's build output, and also parts of other packers such as Hyperion's `aes10.dll`. The repository folder needs a Defender exclusion.
-
-## 4. Clone the Repository
-
-Install Git and Git LFS first: without LFS the packer binaries are checked out as small text pointer files and every packer fails to start. The `packers` submodule is private, so sign in with an account that can read it.
-```powershell
-git lfs install
-git clone --recurse-submodules https://github.com/CybearsecurityLab/packing_pipeline.git
-cd packing_pipeline
-```
-
-**Already cloned without submodules?** Run this to fix it:
-```powershell
-git submodule update --init --recursive
-git submodule foreach git lfs pull
-```
-
-## 5. Install Dependencies
-
-Initialize the environment and install dependencies defined in `pyproject.toml`.
-```powershell
-uv sync
-```
-
-## 6. Install WSL2 (required for PEzor)
-
-PEzor shells into WSL2 to compile its C++ stub. Other packers are pure Windows binaries and don't need WSL.
-
-```powershell
-wsl --install -d Ubuntu-26.04
-# Reboot if prompted
-```
-
-The manifest calls the distro by the exact name `Ubuntu-26.04`, as `root`, and `wrapper/pezor_wrap.sh` expects PEzor in `/opt/PEzor`. PEzor's own `install.sh` installs the toolchain (clang, mingw-w64, cmake, Go, mono) and builds donut, keystone, sgn and wclang. Open a root shell with `wsl -d Ubuntu-26.04 -u root` and run:
-```bash
-apt-get update && apt-get install -y git sudo
-git clone https://github.com/phra/PEzor.git /opt/PEzor && cd /opt/PEzor
-export PIP_BREAK_SYSTEM_PACKAGES=1 CMAKE_POLICY_VERSION_MINIMUM=3.5
-sed -i 's#^go install github.com/EgeBalci/sgn@latest#(git clone -b 2.0 https://github.com/EgeBalci/sgn.git /root/sgn \&\& cd /root/sgn \&\& go build -o /root/go/bin/sgn .)#' install.sh
-bash install.sh
-```
-
-- `PIP_BREAK_SYSTEM_PACKAGES=1`: Ubuntu 26.04 refuses system-wide `pip3 install` otherwise.
-- `CMAKE_POLICY_VERSION_MINIMUM=3.5`: its CMake rejects the old keystone and wclang build files otherwise.
-- sgn must be tag `2.0`. Current sgn is written in Rust or needs `-i` for the input file, which `PEzor.sh` does not pass.
-
-Verify with `wsl --status` — you should see `Default Version: 2`.
-
-## 7. Install the detectors (required for `utils/pack_verifier.py`)
-
-`detectors/` is not committed. The verifier looks for these exact paths; a missing tool gives no verdict, and files without a full set of verdicts are never deleted:
-
-- `detectors/die_win64_portable_3.10_x64/diec.exe`, plus its `yara_rules/` folder ([DIE-engine 3.10](https://github.com/horsicq/DIE-engine/releases/tag/3.10))
-- `detectors/capa-v9.3.1-windows/capa.exe` ([capa v9.3.1](https://github.com/mandiant/capa/releases/tag/v9.3.1))
-- `detectors/manalyze/manalyze.exe` ([Manalyze](https://github.com/JusticeRage/Manalyze/releases))
+Both can be run again at any time; `-Check` and `--check` only report.
 
 ---
 

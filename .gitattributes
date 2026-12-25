@@ -10,4 +10,4 @@
 # future diffs (this repo had a 3000-line spurious diff once because
 # HEAD was LF and on-disk was CRLF).
 *.yaml text eol=lf
-*.yml text eol=lf
+*.yml text eol=lf*.ps1 text eol=crlf
