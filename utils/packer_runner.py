@@ -263,7 +263,7 @@ def started_by(pid, parents, root_pid, program):
 
 # Packer-specific settings
 SECONDS_PER_MB = 30
-SLOW_CASE_TIMEOUT = 6 * 3600
+SLOW_CASE_TIMEOUT = 72 * 3600
 DEFAULT_WORKERS = 4
 
 PACKER_SETTINGS = {
