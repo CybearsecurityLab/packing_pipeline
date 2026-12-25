@@ -652,12 +652,10 @@ class BaseGUI(ABC):
         return info.st_size, info.st_mtime_ns
 
     def is_done(self, path, unlocked_checks):
-        """The unlocked output is complete: written since the launch and the packer at rest, or nothing happens at all."""
+        """The unlocked output is complete: written since the launch, and the packer at rest."""
         idle = self.idle_seconds()
-        if idle >= self.IDLE_LIMIT:
-            return True
         written = os.path.getmtime(path) > self._launched_at or self._input_state not in (None, self._state(path))
-        return written and unlocked_checks >= 3 and idle >= 4 * self.CHECK_INTERVAL
+        return written and (idle >= self.IDLE_LIMIT or unlocked_checks >= 3 and idle >= 4 * self.CHECK_INTERVAL)
 
     def _print_windows(self):
         pids = self.own_pids()

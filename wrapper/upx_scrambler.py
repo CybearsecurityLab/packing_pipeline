@@ -237,11 +237,7 @@ class UpxScramblerBase(BaseGUI):
 
             # Step 2: Pack with UPX first using packer_runner
             # Output the UPX-packed file to a temp directory
-            temp_dir = (
-                Path(output_dir) / "temp" / "temp_upx"
-                if output_dir
-                else input_file.parent / "temp_upx"
-            )
+            temp_dir = input_file.parent / "temp_upx"  # the working folder of this lane
             temp_dir.mkdir(parents=True, exist_ok=True)
 
             upx_packed_file = self.pack_with_upx(str(input_file), str(temp_dir))

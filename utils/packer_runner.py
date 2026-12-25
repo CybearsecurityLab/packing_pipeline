@@ -2,6 +2,7 @@ import argparse
 import contextlib
 import json
 import os
+import pathlib
 import shutil
 import signal
 import subprocess
@@ -21,14 +22,14 @@ try:
     from .not_supported import PREFIX as UNSUPPORTED_PREFIX, NotSupported
     from .fileops import remove_file, replace_file, retry_locked
     from .payloads import STAGING_DIRS, job_stem, sanitize_filename
-    from .sha_gate import INVALID_PE, GateError, GateResult, ShaGate, iter_samples
+    from .sha_gate import INVALID_PE, GateError, GateResult, ShaGate, file_lock, iter_samples
 except ImportError:  # direct-script launch (e.g. `python utils/packer_runner.py`)
     from binary_info import get_sha256, is_pe_file
     from cli_args import positive_int
     from not_supported import PREFIX as UNSUPPORTED_PREFIX, NotSupported
     from fileops import remove_file, replace_file, retry_locked
     from payloads import STAGING_DIRS, job_stem, sanitize_filename
-    from sha_gate import INVALID_PE, GateError, GateResult, ShaGate, iter_samples
+    from sha_gate import INVALID_PE, GateError, GateResult, ShaGate, file_lock, iter_samples
 
 # Inputs include non-ASCII filenames (e.g. CJK installer names). When stdout is
 # redirected to a file on Windows it defaults to cp1252, so printing a failure
@@ -1842,18 +1843,23 @@ def main():
     _cancel_event.clear()
     print(f"[*] {lanes} packer(s) side by side, together at most {args.workers} jobs")
 
+    claims = pathlib.Path(PACKED_OUTPUT_DIR) / "_audit" / "claims"
+    claims.mkdir(parents=True, exist_ok=True)
+
     def run_one(p):
         try:
-            return run_packing(
-                p,
-                args.max_size_kb,
-                main_config,
-                args.workers,
-                wsl_workers=args.wsl_workers,
-                mem_budget_mb=args.mem_budget_mb,
-                wsl_mem_budget_mb=args.wsl_mem_budget_mb,
-                sha_gate=sha_gate,
-            )
+            # Two processes on one packer would delete each other's working folders.
+            with file_lock(claims / f"cli_{p.lower()}.lock", 0):
+                return run_packing(
+                    p,
+                    args.max_size_kb,
+                    main_config,
+                    args.workers,
+                    wsl_workers=args.wsl_workers,
+                    mem_budget_mb=args.mem_budget_mb,
+                    wsl_mem_budget_mb=args.wsl_mem_budget_mb,
+                    sha_gate=sha_gate,
+                )
         except Exception as e:
             tqdm.write(f"[!] {p} aborted: {type(e).__name__}: {e}")
             return [{

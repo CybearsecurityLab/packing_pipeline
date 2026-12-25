@@ -79,9 +79,12 @@ def read_pe_machine(filepath):
         if len(header) < 0x40 or header[:2] != b"MZ":
             return None
         f.seek(struct.unpack_from("<I", header, 0x3C)[0])
-        pe = f.read(6)
-    if len(pe) < 6 or pe[:4] != b"PE\0\0":
-        return None
+        pe = f.read(24)
+        if len(pe) < 24 or pe[:4] != b"PE\0\0":
+            return None
+        sections, optional = struct.unpack_from("<H", pe, 6)[0], struct.unpack_from("<H", pe, 20)[0]
+        if not sections or len(f.read(optional + 40 * sections)) < optional + 40 * sections:
+            return None  # the file ends inside its own headers
     return struct.unpack_from("<H", pe, 4)[0]
 
 

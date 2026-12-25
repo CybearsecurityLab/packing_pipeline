@@ -367,7 +367,7 @@ def test_large_files_get_more_time_and_upack_never_runs_twice():
     assert pr.job_timeout(settings("upx_v3.95"), 0) == 60
     assert pr.job_timeout(settings("upx_v3.95"), 100 * 1048576) == 3060
     assert pr.job_timeout(settings("fsg_v1.3"), 100 * 1048576) == 30
-    assert pr.job_timeout(settings("upx_v3.95"), 1, slow=True) == 6 * 3600
+    assert pr.job_timeout(settings("upx_v3.95"), 1, slow=True) == 72 * 3600
     assert settings("upack")["max_workers"] == 1
 
 

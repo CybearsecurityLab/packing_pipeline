@@ -299,3 +299,86 @@ def test_debug_log(corpus):
     corpus.publish(gate, "upx_1/C/b.exe", b"broken", "b.exe")
     text = log.read_text(encoding="utf-8")
     assert "ACCEPT packer=upx_1" in text and "REJECT PACK_INVALID_PE" in text
+
+
+def test_a_file_replaced_after_the_check_is_not_published(corpus, monkeypatch):
+    gate, real = corpus.gate(), sha_gate.replace_file
+
+    def swap(source, target):
+        if str(target).endswith(".partial"):
+            Path(source).write_bytes(pe(b"somebody else's longer output"))
+        real(source, target)
+
+    monkeypatch.setattr(sha_gate, "replace_file", swap)
+    assert corpus.publish(gate, "upx_1/C/a.exe", pe(b"1")).code == "PACK_SHA_GATE_ERROR"
+    assert corpus.files() == []
+
+
+def test_a_file_is_recorded_before_it_is_visible(corpus, monkeypatch):
+    gate, real, seen = corpus.gate(), sha_gate.replace_file, []
+
+    def look(source, target):
+        if Path(target).suffix == ".exe":
+            seen.append(len(corpus.rows("published")))
+        real(source, target)
+
+    monkeypatch.setattr(sha_gate, "replace_file", look)
+    assert corpus.publish(gate, "upx_1/C/a.exe", pe(b"1")).accepted
+    assert seen == [1]
+
+
+def test_a_failed_rerun_keeps_the_earlier_result(corpus, monkeypatch):
+    gate = corpus.gate()
+    assert corpus.publish(gate, "upx_1/C/a.exe", pe(b"1")).accepted
+    monkeypatch.setattr(sha_gate, "_append_line", lambda *_a: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        corpus.publish(gate, "upx_1/C/a.exe", pe(b"2"))
+    assert (corpus.root / "upx_1/C/a.exe").read_bytes() == pe(b"1")
+
+
+def test_a_half_written_row_does_not_swallow_the_next_one(corpus):
+    gate = corpus.gate()
+    assert corpus.publish(gate, "upx_1/C/a.exe", pe(b"1")).accepted
+    for log in (gate._manifest_path, gate._cache_path):
+        with log.open("a") as f:
+            f.write('{"status": "publ')
+    assert corpus.publish(gate, "upx_1/C/b.exe", pe(b"2"), "b.exe").accepted
+    rows = gate._manifest_path.read_text().splitlines()
+    assert json.loads(rows[-1])["app"] == "b.exe" and len(rows) == 3
+    assert not corpus.publish(corpus.gate(), "upx_1/D/b.exe", pe(b"2"), "b.exe").accepted
+
+
+def test_a_file_replaced_while_another_gate_opens_keeps_its_new_hash(corpus, monkeypatch):
+    old = corpus.gate()
+    assert corpus.publish(old, "x_1/a.exe", pe(b"A")).accepted
+    real = sha_gate.iter_samples
+
+    def scan(root):
+        yield from real(root)
+        monkeypatch.setattr(sha_gate, "iter_samples", real)
+        assert corpus.publish(old, "x_1/a.exe", pe(b"BB")).accepted
+
+    monkeypatch.setattr(sha_gate, "iter_samples", scan)
+    new = corpus.gate()
+    assert corpus.publish(new, "y_1/a.exe", pe(b"BB")).code == "PACK_DUPLICATE_OUTPUT"
+
+
+def test_flags_of_another_process_count_at_once(corpus):
+    one, two = corpus.gate(), corpus.gate()
+    assert corpus.publish(one, "x_1/a.exe", pe(b"same")).accepted
+    assert not corpus.publish(one, "x_1/b.exe", pe(b"same"), "b.exe").accepted
+    assert corpus.publish(one, "x_1/a.exe", pe(b"other")).accepted
+    assert corpus.publish(two, "y_1/a.exe", pe(b"same")).code == "PACK_SAME_OUTPUT_DIFFERENT_PAYLOADS"
+
+
+def test_only_window_packers_retry_an_unchanged_file(corpus):
+    for pipeline, kept in (("gui", None), ("cli", "PACK_FAILED_PASSTHROUGH")):
+        gate = ShaGate(corpus.root, pipeline=pipeline)
+        corpus.publish(gate, f"{pipeline}_1/a.exe", pe(b"payload a.exe"))
+        again = ShaGate(corpus.root, pipeline=pipeline, skip_rejected_since="2000")
+        assert again.earlier_rejection(f"{pipeline}_1", "", "a.exe") == kept
+
+
+@pytest.mark.parametrize("cut", [70, 80, 120])
+def test_a_file_that_ends_inside_its_headers_is_refused(corpus, cut):
+    assert corpus.publish(corpus.gate(), "x_1/a.exe", pe()[:cut]).code == "PACK_INVALID_PE"

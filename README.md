@@ -175,7 +175,7 @@ uv run python utils/hyperion_check.py packed_sources/hyperion_v1.2_1.2 packed_so
 | PEzor | `--wsl-workers` (default 1, at most 8), not `--workers` |
 | GUI packers | `--gui-workers` (default 4) across different packers; UI clicks are serialized by `_INPUT_LOCK` while packing/watch phases overlap. One packer runs at most one file at a time |
 
-`pack-all` runs several CLI packers side by side (`--packers-at-once`, together never more than `--workers` jobs), then runs distinct GUI packers side by side (`--gui-workers`). Test cases marked `slow` in the manifest, such as brute force modes, may take up to 6 hours per file; all others get a minute plus 30 s per MB.
+`pack-all` runs several CLI packers side by side (`--packers-at-once`, together never more than `--workers` jobs), then runs distinct GUI packers side by side (`--gui-workers`). Test cases marked `slow` in the manifest, such as brute force modes, may take up to 72 hours per file; all others get a minute plus 30 s per MB.
 
 Each packer mode starts with its largest files, so that no large file is left for the end. A memory budget can hold jobs back as well (`--mem-budget-mb`; PEzor always has one).
 

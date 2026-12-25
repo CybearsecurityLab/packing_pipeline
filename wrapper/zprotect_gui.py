@@ -91,6 +91,7 @@ class ZProtectGUI(BaseGUI):
 
             input_path = Path(file_path).resolve()
             output_path = self.get_output_file_path(input_path)
+            output_path.unlink(missing_ok=True)  # left over from an interrupted run
 
             if not self.launch_application():
                 return False

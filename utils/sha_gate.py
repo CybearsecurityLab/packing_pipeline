@@ -152,8 +152,13 @@ def iter_samples(root: str | Path):
 
 
 def _append_line(path: Path, row: dict) -> None:
-    with retry_locked(path.open, "a", encoding="utf-8") as f:
-        f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    with retry_locked(path.open, "a+b") as f:
+        # A stop in the middle of a write leaves half a row; it must not swallow this one.
+        if f.seek(0, os.SEEK_END):
+            f.seek(-1, os.SEEK_END)
+            if f.read(1) != b"\n":
+                f.write(b"\n")
+        f.write((json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8"))
 
 
 def _read_rows(path: Path):
@@ -193,6 +198,8 @@ class ShaGate:
             else self._packed_root.parent / "benign_sources" / "x86"
         )
         self._pipeline = pipeline
+        # A window packer that never got its start click leaves the file unchanged as well; try it again.
+        self._retried_codes = {GATE_ERROR, UNGATED} | ({PASSTHROUGH} if pipeline == "gui" else set())
         self._hash_workers = max(int(hash_workers), 1)
         self._audit_dir = (
             Path(audit_dir).resolve()
@@ -207,6 +214,7 @@ class ShaGate:
         self._lock_path = self._audit_dir / "gate.lock"
         # (inode, offset) up to which the on-disk cache has been read.
         self._cache_pos: tuple[int, int] = (-1, 0)
+        self._manifest_pos = 0
 
         if log_debug:
             self._enable_debug_log()
@@ -375,6 +383,7 @@ class ShaGate:
                 if retry_locked(read_pe_machine, source) is None:
                     return self._reject(source, job, INVALID_PE, "not a valid PE file")
                 self._read_new_cache_rows()
+                self._read_new_flags()
                 refusal = self._refusal(
                     sha, str(destination), input_sha256, staged_sha256
                 ) or self._implausible(job, evidence)
@@ -383,7 +392,7 @@ class ShaGate:
                 now = source.stat()
                 if (now.st_size, now.st_mtime_ns) != (st.st_size, st.st_mtime_ns):
                     raise GateError("output changed while it was being checked")
-                self._accept(source, destination, sha, job)
+                self._accept(source, destination, sha, job, st)
         except Exception as e:
             return self._reject(
                 source, job, GATE_ERROR, f"{type(e).__name__}: {e}"
@@ -491,32 +500,33 @@ class ShaGate:
         ))
         _log.warning("FLAG path=%s sha=%s also produced as %s", path, sha, conflicting)
 
-    def _accept(self, source: Path, destination: Path, sha: str, job: dict) -> None:
-        for log in (self._cache_path, self._manifest_path):
-            with retry_locked(log.open, "a", encoding="utf-8"):
-                pass
+    def _accept(self, source: Path, destination: Path, sha: str, job: dict, checked) -> None:
+        """Take the file over under a private name, record it, then make it visible.
+
+        In this order a stop at any moment leaves no sample without a record, and a failure leaves an
+        earlier result at ``destination`` as it was.
+        """
         destination.parent.mkdir(parents=True, exist_ok=True)
+        partial = destination.with_name(destination.name + ".partial")
         try:
-            replace_file(source, destination)
-        except OSError:
-            partial = destination.with_name(destination.name + ".partial")
             try:
+                replace_file(source, partial)
+                st = partial.stat()
+                if (st.st_size, st.st_mtime_ns) != (checked.st_size, checked.st_mtime_ns):
+                    raise GateError("output was replaced after it had been checked")
+            except OSError:
                 shutil.copyfile(source, partial)
                 if retry_locked(get_sha256, partial) != sha:
-                    raise GateError("copy into the corpus is corrupt")
-                replace_file(partial, destination)
-            except BaseException:
-                remove_file(partial)
-                raise
-        try:
-            st = destination.stat()
+                    raise GateError("copy into the corpus is corrupt") from None
+                st = partial.stat()
             row = _Row(sha, st.st_size, st.st_mtime_ns, job["input_sha256"],
                        job.get("appended"))
             _append_line(self._cache_path, self._cache_row(str(destination), row))
             _append_line(self._manifest_path, self._manifest_row("published", job))
+            replace_file(partial, destination)
         except BaseException:
             self._forget(str(destination))
-            remove_file(destination)
+            remove_file(partial)
             raise
         self._remember(str(destination), row)
         self._discard(source)
@@ -677,6 +687,23 @@ class ShaGate:
             **ShaGate._appended_fields(job.get("appended")),
         }
 
+    def _read_new_flags(self) -> None:
+        """Bytes that another process flagged since the last read."""
+        try:
+            with self._manifest_path.open("rb") as f:
+                f.seek(self._manifest_pos)
+                data = f.read()
+        except FileNotFoundError:
+            return
+        data = data[: data.rfind(b"\n") + 1]
+        self._manifest_pos += len(data)
+        for line in data.splitlines():
+            if FLAGGED.encode() in line:
+                with contextlib.suppress(ValueError):
+                    row = json.loads(line)
+                    if row.get("status") == FLAGGED:
+                        self._flagged.setdefault(row.get("output_sha256"), row.get("output_path") or "")
+
     def _load_manifest(self, skip_rejected_since: str | None) -> None:
         for row in _read_rows(self._manifest_path):
             status = row.get("status")
@@ -692,7 +719,7 @@ class ShaGate:
                 key = (row.get("packer_dir"), row.get("test_case"), row.get("app"))
                 if status == "published":
                     self._rejected.pop(key, None)
-                elif status == "rejected" and row.get("code") not in (GATE_ERROR, UNGATED):
+                elif status == "rejected" and row.get("code") not in self._retried_codes:
                     self._rejected[key] = row.get("code")
 
     def _read_new_cache_rows(self) -> None:
@@ -767,7 +794,7 @@ class ShaGate:
 
         with file_lock(self._lock_path, _LOCK_TIMEOUT):
             self._read_new_cache_rows()
-            newer = {p: r for p, r in self._index.items() if p not in live}
+            newer = {p: r for p, r in self._index.items() if live.get(p) != r}
             self._index, self._paths_by_sha = {}, {}
             for path in sorted(live):
                 self._remember(path, live[path])

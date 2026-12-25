@@ -4,6 +4,8 @@ Scans benign_sources/x86 directory and runs appropriate GUI packers on compatibl
 """
 
 import concurrent.futures
+import contextlib
+import hashlib
 import json
 import sys
 import re
@@ -1604,6 +1606,12 @@ class GUIWrapperRunner:
             self.last_job_error = f"Unknown packer: {packer_name}"
             return False
 
+        wrapper_cls, fixed_mode = packer_specs[packer_name]
+        if LANE > 1 and not wrapper_cls.DIRECT:
+            self.last_job_error = f"{packer_name} uses the shared mouse and keyboard and runs only in lane 1"
+            print(f"[ERROR] {self.last_job_error}")
+            return False
+
         if output_dir is None:
             output_dir = self.get_output_directory(packer_name)
 
@@ -1619,7 +1627,6 @@ class GUIWrapperRunner:
             return False
         samples_before = set(iter_samples(output_dir.resolve()))
 
-        wrapper_cls, fixed_mode = packer_specs[packer_name]
         wrapper = wrapper_cls(str(self.yaml_path), str(self.main_dir))
         click_mode = fixed_mode if fixed_mode is not None else (
             packer_config if packer_config else "all"
@@ -1687,6 +1694,21 @@ class GUIWrapperRunner:
             packer_name, {file_path.name: success}, [],
             rejected_files=[file_path.name] if self.last_job_rejected else [])
         return success
+
+    def _claim(self, output_dir: Path, name: str):
+        """This job for this process alone, as an open context manager; None if another process has it.
+
+        The operating system frees the claim when a process ends, however it ends.
+        """
+        folder = self.packed_root / "_audit" / "claims"
+        folder.mkdir(parents=True, exist_ok=True)
+        key = hashlib.sha256(f"{output_dir.name}/{name}".lower().encode("utf-8")).hexdigest()[:24]
+        held = contextlib.ExitStack()
+        try:
+            held.enter_context(file_lock(folder / f"{key}.lock", 0))
+        except GateError:
+            return None
+        return held
 
     def is_already_packed(
         self, file_path: Path, packer_name: str, output_dir: Optional[Path] = None
@@ -1838,14 +1860,19 @@ class GUIWrapperRunner:
                     skipped.append(file_path)  # another lane was faster
                     continue
 
+                claim = self._claim(output_dir, output_names[file_path])
+                if claim is None:
+                    skipped.append(file_path)  # another lane works on it
+                    continue
                 try:
-                    success = self.run_packer(
-                        packer_name,
-                        file_path,
-                        packer_config=packer_config,
-                        output_dir=output_dir,
-                        output_name=output_names[file_path],
-                    )
+                    with claim:
+                        success = self.run_packer(
+                            packer_name,
+                            file_path,
+                            packer_config=packer_config,
+                            output_dir=output_dir,
+                            output_name=output_names[file_path],
+                        )
                 except Exception as e:
                     print(f"[ERROR] {file_path.name}: {type(e).__name__}: {e}")
                     self._record_failure(
@@ -2042,7 +2069,7 @@ class GUIWrapperRunner:
         try:
             out_dir = self.packed_root
             out_dir.mkdir(parents=True, exist_ok=True)
-            report_path = out_dir / "gui_packing_report.txt"
+            report_path = out_dir / ("gui_packing_report.txt" if LANE == 1 else f"gui_packing_report_lane{LANE}.txt")
             with open(report_path, "w", encoding="utf-8") as f:
                 f.write(report_text + "\n")
             print(f"\n[*] Report written to: {report_path}")
@@ -2357,6 +2384,8 @@ Examples:
             f"(default {BaseGUI.EXTRA_LONG_TIMEOUT}s)"
         )
     BaseGUI.EXTRA_LONG_TIMEOUT = args.gui_timeout
+    for slow in (AsmGuard, PELock, ThemidaGUI):  # they have a longer limit of their own
+        slow.EXTRA_LONG_TIMEOUT = max(slow.EXTRA_LONG_TIMEOUT, args.gui_timeout)
 
     print(f"Script directory: {script_dir}")
     print(f"Main directory: {main_dir}")
@@ -2461,6 +2490,9 @@ def _run(args, sha_gate, packers_to_run, source_dir, output_dir, main_dir, yaml_
                         tqdm.write(f"PACKER: {packer_name}", file=real_stdout)
                         tqdm.write(f"{'#' * 60}", file=real_stdout)
                     if file_path is not None:
+                        if args.dry_run:
+                            print(f"[DRY RUN] {packer_name}: {file_path}")
+                            return True
                         return runner.run_single(packer_name, file_path)
                     results = runner.run_batch(
                         packer_name=packer_name,
@@ -2562,6 +2594,9 @@ def _run(args, sha_gate, packers_to_run, source_dir, output_dir, main_dir, yaml_
             if not file_path.exists():
                 print(f"[ERROR] File not found: {file_path}")
                 return 1
+            if args.dry_run:
+                print(f"[DRY RUN] {single_packer}: {file_path}")
+                return 0
 
             success = runner.run_single(
                 single_packer,
@@ -2582,6 +2617,8 @@ def _run(args, sha_gate, packers_to_run, source_dir, output_dir, main_dir, yaml_
             skip_existing=not args.no_skip,
         )
 
+        if _low_disk_stopped.is_set():
+            return 3
         # Return non-zero if any failed
         if any(v is False for v in results.values()):
             return 1
