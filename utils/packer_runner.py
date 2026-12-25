@@ -364,6 +364,8 @@ PACKER_SETTINGS = {
     "exe32pack": {
         "use_dialog_killer": True,
         "timeout": 30,
+        # Above that it shows a message box and leaves an almost unchanged copy.
+        "max_input_kb": 80,
     },
     "upx": {
         "use_dialog_killer": False,
@@ -379,15 +381,11 @@ PACKER_SETTINGS = {
     },
     "fsg_v1.3": {
         "use_dialog_killer": False,
-        # FSG v1.33 packs on the CLI (`FSG.EXE <input>`) but pops a
-        # "compression ratio" dialog at the end and never exits on its
-        # own -- the process hangs forever. The runner's subprocess
-        # times out (exit code 0xFFFFFFFF) and reports failure even
-        # though the file IS packed. success_by_hash tells the runner
-        # to detect success by comparing the staged-input SHA-256
-        # before vs after: if it changed, the pack succeeded and the
-        # timeout was just the dialog refusing to dismiss itself.
-        "timeout": 30,
+        # FSG v1.33 packs the file in place, closes its window by itself and
+        # always ends with exit code 0xFFFFFFFF. So a changed input file means
+        # success, but only if FSG ended by itself: stopped at a time limit it
+        # leaves an unfinished file (it needs about 6 s per MB).
+        "timeout": 60,
         "success_by_hash": True,
     },
     "pezor": {
@@ -439,14 +437,11 @@ def get_packer_settings(packer_name):
 def job_timeout(settings, size, slow=False):
     """Seconds one job may take: the packer's limit plus time for large files.
 
-    A packer that never exits by itself always uses up its limit, so it gets
-    no extra time. A test case marked ``slow`` in the manifest, such as a brute
-    force mode, can work for hours on one large file.
+    A test case marked ``slow`` in the manifest, such as a brute force mode, can
+    work for hours on one large file.
     """
     if slow:
         return SLOW_CASE_TIMEOUT
-    if settings.get("success_by_hash"):
-        return settings["timeout"]
     return settings["timeout"] + size / 1048576 * SECONDS_PER_MB
 
 
@@ -485,15 +480,7 @@ def _maybe_success_by_hash(
     staging_path,
     output_behavior,
 ):
-    """Fallback success detector for packers that never exit cleanly.
-
-    FSG v1.33 packs the input in place but hangs on a "compression
-    ratio" dialog and never returns; the runner's subprocess times out
-    with exit code 0xFFFFFFFF even though the file was packed. When
-    PACKER_SETTINGS[packer]["success_by_hash"] is True, compare the
-    staged input's SHA-256 before vs after: a change means packing
-    succeeded.
-    """
+    """True if a packer that always ends with an error code has changed its input file (see FSG in PACKER_SETTINGS)."""
     if not packer_settings or not packer_settings.get("success_by_hash"):
         return False
     if output_behavior != "in_place" or not pre_hash:
@@ -1262,6 +1249,10 @@ def _pack(args, names, publish, sha_gate):
         # hyperion on at least one small sample.
         cwd = os.path.dirname(packer_bin)
 
+        most_kb = pk_settings.get("max_input_kb")
+        if most_kb and os.path.getsize(safe_input_path) // 1024 > most_kb:
+            return False, f"Error: source files are limited to {most_kb}KB in the evaluation edition"
+
         # DEBUG: Uncomment the next line to see exactly what runs
         # print(f"DEBUG EXECUTING: {command_list}")
 
@@ -1326,15 +1317,6 @@ def _pack(args, names, publish, sha_gate):
         )
 
     except subprocess.TimeoutExpired:
-        # FSG v1.33 hangs forever on its "compression ratio" dialog and
-        # never exits; the runner's subprocess times out and reports
-        # failure even though the file was already packed in place.
-        # success_by_hash in PACKER_SETTINGS tells us to fall back to a
-        # staged-input hash comparison.
-        if _maybe_success_by_hash(
-            pk_settings, staged_pre_hash, staging_out, output_behavior,
-        ):
-            return deliver(staging_out, "Packed (detected via hash change after timeout)")
         return False, "Timeout (possible stuck dialog)"
 
     except subprocess.CalledProcessError as e:

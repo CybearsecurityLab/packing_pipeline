@@ -189,9 +189,13 @@ def test_every_cli_output_style_is_gated(project, monkeypatch, behaviour):
     _check_gated(*_cli_packer(project, monkeypatch, behaviour))
 
 
-@pytest.mark.parametrize("ending,timeout", [("; time.sleep(60)", 1), ("; sys.exit(3)", 20)])
-def test_success_after_a_hang_or_error_is_gated(project, monkeypatch, ending, timeout):
-    root, gate, pack = _cli_packer(project, monkeypatch, "in_place", ending, timeout)
+def test_a_packer_stopped_at_its_time_limit_has_no_result(project, monkeypatch):
+    root, _gate, pack = _cli_packer(project, monkeypatch, "in_place", "; time.sleep(60)", 1)
+    assert not pack(pe(b"half done")) and not _samples(root)
+
+
+def test_success_after_an_error_code_is_gated(project, monkeypatch):
+    root, gate, pack = _cli_packer(project, monkeypatch, "in_place", "; sys.exit(3)", 20)
     assert not pack(b"broken") and not _samples(root)
     source = project / "twin.exe"
     source.write_bytes(pe(b"same"))

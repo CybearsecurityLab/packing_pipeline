@@ -2211,6 +2211,8 @@ definitions:
       - "Automation: GUI-only."
 
 not_supported_messages:
+  "exe32pack":
+    - 'Error: source files are limited to \d+KB in the evaluation edition'
   "upx_*":
     - 'upx: .*: (CantPackException|NotCompressibleException).*'
     - 'upx: .*: IOException: file is too large.*'
@@ -2402,6 +2404,7 @@ test_cases:
       allow_x64_switch: false
 
   - id: "EXE32PACK_004_REALIGN"
+    keeps_code: true   # by design: no compression, no encryption
     <<: *exe32pack_v142
     command_label: "Realign Only (No Compression)"
     cli_template: "{bin} /R {in} {out}"
@@ -2833,6 +2836,7 @@ test_cases:
 
   # --- Astral-PE Test Group ---
   - id: "ASTRAL_001_DEFAULT_MUTATION"
+    keeps_code: true   # by design: no compression, no encryption
     <<: *astral_pe_v16
     command_label: "Default Mutation"
     cli_template: "{bin} {in} --output {out}"
@@ -2840,6 +2844,7 @@ test_cases:
       allow_x64_switch: false
 
   - id: "ASTRAL_002_LEGACY_COMPAT"
+    keeps_code: true   # by design: no compression, no encryption
     <<: *astral_pe_v16
     command_label: "Legacy Windows 7+ Compat Mode"
     cli_template: "{bin} {in} --output {out} --legacy-win-compat-mode"

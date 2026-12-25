@@ -102,14 +102,14 @@ def test_timeout_kills_grandchildren(tmp_path):
 
 
 def test_hash_change_fallback_requires_a_pe(tmp_path, monkeypatch):
-    monkeypatch.setitem(pr.PACKER_SETTINGS, "fake", {"timeout": 1, "success_by_hash": True})
-    body = "open(sys.argv[1],'wb').write({}); time.sleep(60)"
+    monkeypatch.setitem(pr.PACKER_SETTINGS, "fake", {"timeout": 20, "success_by_hash": True})
+    body = "open(sys.argv[1],'wb').write({}); sys.exit(3)"
     template = "{python} {bin} {in}"
     (ok, _), out = _pack(tmp_path, body.format("b''"), behavior="in_place",
-                         timeout=1, template=template)
+                         timeout=20, template=template)
     assert not ok and not (out / "app.exe").exists()
     (ok, msg), out = _pack(tmp_path, body.format(repr(pe(b"packed"))), behavior="in_place",
-                           timeout=1, template=template)
+                           timeout=20, template=template)
     assert ok, msg
 
 
@@ -366,7 +366,7 @@ def test_large_files_get_more_time_and_upack_never_runs_twice():
     settings = pr.get_packer_settings
     assert pr.job_timeout(settings("upx_v3.95"), 0) == 60
     assert pr.job_timeout(settings("upx_v3.95"), 100 * 1048576) == 3060
-    assert pr.job_timeout(settings("fsg_v1.3"), 100 * 1048576) == 30
+    assert pr.job_timeout(settings("fsg_v1.3"), 100 * 1048576) == 3060
     assert pr.job_timeout(settings("upx_v3.95"), 1, slow=True) == 72 * 3600
     assert settings("upack")["max_workers"] == 1
 
