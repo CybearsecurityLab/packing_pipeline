@@ -108,7 +108,7 @@ def test_a_changed_shared_input_is_noticed(tmp_path):
         shared.link(str(source), "abc", str(tmp_path / f"job{n}.exe"))
         assert (tmp_path / f"job{n}.exe").read_bytes() == b"payload" and shared.unchanged("abc")
     (tmp_path / "job1.exe").write_bytes(b"changed!")
-    assert not shared.unchanged("abc") and source.read_bytes() == b"payload"
+    assert not shared.unchanged("abc") and not shared.unchanged("abc") and source.read_bytes() == b"payload"
     shared.link(str(source), "abc", str(tmp_path / "job2.exe"))
     assert (tmp_path / "job2.exe").read_bytes() == b"payload"
 

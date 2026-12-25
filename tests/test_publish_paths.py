@@ -28,8 +28,13 @@ ALLOWED = {
     ("utils/packer_runner.py", "_copy_writable", "shutil.copyfile"),
     ("utils/packer_runner.py", "_private_copy", "shutil.copytree"),
     ("utils/packer_runner.py", "_pack", "shutil.copy2"),
-    ("utils/packer_runner.py", "_pack", "shutil.copyfile"),
+    ("utils/packer_runner.py", "link", "os.link"),
+    ("utils/packer_runner.py", "link", "shutil.copyfile"),
+    ("utils/packer_runner.py", "_pack", "_shared_inputs.link"),
     ("utils/packer_runner.py", "write_json_report", "replace_file"),
+    ("utils/import_corpus.py", "take", "shutil.copyfile"),
+    ("utils/fileops.py", "copy_scratch", "shutil.copyfileobj"),
+    ("utils/fileops.py", "replace_file", "os.replace"),
     ("utils/sha_gate.py", "_load_payloads", "replace_file"),
     ("utils/sha_gate.py", "_accept", "replace_file"),
     ("utils/sha_gate.py", "_accept", "shutil.copyfile"),
@@ -42,6 +47,7 @@ ALLOWED = {
 
 def _pipeline_files():
     return [ROOT / "utils/packer_runner.py", ROOT / "utils/sha_gate.py",
+            ROOT / "utils/import_corpus.py", ROOT / "utils/fileops.py",
             *sorted((ROOT / "wrapper").glob("*.py"))]
 
 

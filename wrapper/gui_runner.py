@@ -183,7 +183,9 @@ LANE_ONE_PACKERS = EXCLUSIVE_GUI_PACKERS | {"acprotect_std", "mew", "packman", "
 
 # File with paths below the corpus folder, one per line, that another machine has already packed or that were refused for good.
 _done = os.environ.get("PACK_DONE_LIST")
-DONE_ELSEWHERE = frozenset(Path(_done).read_text(encoding="utf-8").lower().splitlines()) if _done else frozenset()
+DONE_ELSEWHERE = frozenset(
+    line.strip().replace("\\", "/").lower() for line in Path(_done).read_text(encoding="utf-8-sig").splitlines()
+) if _done else frozenset()
 
 ATTEMPTS = 3
 AUTOMATION_FAILURES = ("file picker not found", "did not start protecting", "did not load the file", "packer hung", "packer crashed", "exited with code")

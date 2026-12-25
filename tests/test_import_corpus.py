@@ -24,6 +24,12 @@ def test_files_of_a_second_machine_go_through_the_gate(corpus, tmp_path):  # noq
     pack("themida_1/b.exe", pe(b"packed a"), "b.exe")   # the bytes of mew's a.exe, made from another payload
     pack("themida_1/a.exe", pe(b"by themida"), "a.exe")
     (there / "themida_1/a.exe").write_bytes(pe(b"damaged..."))
+    pack("fsg_1/a.exe", pe(b"stub"), "a.exe")
+    bad = corpus.staging / "o.exe"
+    bad.write_bytes(pe(b"stub"))
+    assert not other.publish(source=bad, destination=there / "fsg_1/b.exe", packer_dir="fsg_1", app="b.exe",
+                             input_sha256=other.add_input(corpus.benign / "b.exe")).accepted
+    assert any(json.loads(row)["status"] == "flagged_for_removal" for row in open(there / "_audit/manifest.jsonl"))
     with open(there / "_audit/manifest.jsonl", "a") as fh:
         fh.write('{"half')
     args = [str(there), "--packed-root", str(corpus.root), "--benign-dir", str(corpus.benign)]

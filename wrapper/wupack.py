@@ -3,6 +3,7 @@ WinUpack GUI Automation Wrapper - Using Base GUI Wrapper
 """
 
 import time
+import pywintypes
 from pathlib import Path
 from base_gui import BaseGUI
 import traceback
@@ -89,15 +90,18 @@ class WinUpack(BaseGUI):
                 print(f"  [{elapsed}s] File not found, waiting...")
                 stable_count = 0
 
-            status = self.find_control(1009)
-            said = self._text(status) if status else ""
+            try:
+                status = self.find_control(1009)
+                said = self._text(status) if status else ""
+            except pywintypes.error:  # the window has just closed; is_stuck tells why
+                said = ""
             if "ERROR" in said:
                 self.last_error = f"packer refused the file: {said}"
                 print(f"\n[ERROR] {self.last_error}")
                 return None
 
             question = self.find_own_window(exact_title="WinUpackE", timeout=0)
-            if question:  # "Overwrite backup?": the backup is our own working copy
+            if question and any("backup" in self._text(c) for c in self._children(question._hWnd)):  # "Overwrite backup?": the backup is our own working copy
                 print("[INFO] Answering the backup question with yes")
                 self.press_enter(question)
 

@@ -154,7 +154,7 @@ class PublishJob:
 
     def publish(self, source, destination):
         destination = Path(destination)
-        if self._names and destination.name.startswith(self._names[0]):
+        if self._names and destination.name.lower().startswith(self._names[0].lower()):
             destination = destination.with_name(self._names[1] + destination.name[len(self._names[0]):])
         self.result = self._gate.publish(
             source=source, destination=destination, **self._job

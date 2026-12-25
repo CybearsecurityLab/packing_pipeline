@@ -538,8 +538,8 @@ class ShaGate:
         earlier = self._index.get(str(destination))
         try:
             try:
+                retry_locked(keep, source)
                 replace_file(source, partial)
-                retry_locked(keep, partial)
                 st = partial.stat()
                 if (st.st_size, st.st_mtime_ns) != (checked.st_size, checked.st_mtime_ns):
                     raise GateError("output was replaced after it had been checked")

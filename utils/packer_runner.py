@@ -181,9 +181,14 @@ class SharedInputs:
 
     def unchanged(self, sha):
         with self._lock:
+            if sha not in self._known:   # another job of this moment has found the change
+                return False
             master, state = self._known[sha]
-            if self._state(master) == state:
-                return True
+            try:
+                if self._state(master) == state:
+                    return True
+            except OSError:
+                pass
             del self._known[sha]   # the next job gets a new one
             _silent_remove(master)
             return False
@@ -1934,7 +1939,7 @@ def main():
 
     claims = pathlib.Path(PACKED_OUTPUT_DIR) / "_audit" / "claims"
     claims.mkdir(parents=True, exist_ok=True)
-    inputs = pathlib.Path(PACKED_OUTPUT_DIR) / "_audit" / "inputs"
+    inputs = pathlib.Path(PACKED_OUTPUT_DIR) / "_audit" / "inputs" / str(os.getpid())
     _shared_inputs = SharedInputs(str(inputs))
     atexit.register(shutil.rmtree, str(inputs), ignore_errors=True)
 
