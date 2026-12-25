@@ -204,21 +204,25 @@ def _disk_free_gb(path):
     return shutil.disk_usage(target or ".").free / (1024 ** 3)
 
 
-def _check_disk_space(path):
-    """Stop cleanly if free space on the output volume drops below ``_min_free_gb``."""
+STAGING_MIN_FREE_GB = 20
+
+
+def _check_disk_space(path, minimum=None):
+    """Stop cleanly if free space on the volume of ``path`` drops below ``_min_free_gb`` (or ``minimum``)."""
     if _min_free_gb <= 0:
         return True
+    limit = _min_free_gb if minimum is None else min(minimum, _min_free_gb)
     try:
         free_gb = _disk_free_gb(path)
     except OSError:
         return True
-    if free_gb < _min_free_gb:
+    if free_gb < limit:
         if not _low_disk_stopped.is_set():
             _low_disk_stopped.set()
             _cancel_event.set()
             tqdm.write(
                 f"[!] Low disk space on {path}: {free_gb:.1f} GB free "
-                f"(< {_min_free_gb} GB guard) — stopping cleanly."
+                f"(< {limit} GB guard) — stopping cleanly."
             )
         return False
     return True
@@ -950,7 +954,8 @@ def _pack(args, names, publish, sha_gate):
                 _record_skipped(packer_dir_name, test_id, safe_filename, reason)
             return False, f"Skipped ({reason})"
 
-    if not _check_disk_space(PACKED_OUTPUT_DIR or output_dir):
+    if not _check_disk_space(PACKED_OUTPUT_DIR or output_dir) or (
+            _is_wsl(cmd_template) and not _check_disk_space(PROJECT_ROOT, STAGING_MIN_FREE_GB)):
         return False, "Cancelled"
 
     # Short, ASCII-safe, per-job-unique stem. Short names keep legacy packers

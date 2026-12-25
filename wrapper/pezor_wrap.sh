@@ -15,6 +15,7 @@ export GOPATH="/root/go"
 # to the large root disk. /var/tmp persists across reboots, so prune our own.
 export TMPDIR="/var/tmp/pezor"
 mkdir -p "$TMPDIR"
+find "$TMPDIR" -mindepth 1 -maxdepth 1 -mmin +2880 -exec rm -rf {} + 2>/dev/null   # left by killed jobs
 
 # Parse: last two args are input and output, everything else is PEzor flags
 ARGS=("$@")
@@ -43,7 +44,12 @@ trap cleanup EXIT
 # PEzor creates {input}.packed.exe next to the input
 PACKED="${SAFE_INPUT}.packed.exe"
 if [ -f "$PACKED" ]; then
-    mv "$PACKED" "$OUTPUT"
+    # On a full disk the copy ends early: such a file must not look like a result.
+    if ! cp "$PACKED" "$OUTPUT" || ! cmp -s "$PACKED" "$OUTPUT"; then
+        rm -f "$OUTPUT"
+        echo "[pezor_wrap] ERROR: could not copy the output completely"
+        exit 1
+    fi
     echo "[pezor_wrap] Success: moved $PACKED -> $OUTPUT"
 else
     echo "[pezor_wrap] ERROR: Expected output not found: $PACKED"
