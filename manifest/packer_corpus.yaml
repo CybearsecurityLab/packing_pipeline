@@ -2219,6 +2219,8 @@ definitions:
       - "Automation: GUI-only."
 
 not_supported_messages:
+  "pezor":   # its compiler cannot read the payload as source text (4 characters per byte) above 2 GB, so inputs above about 500 MB
+    - 'translation unit is too large for Clang to process.*'
   "exe32pack":
     - 'Error: source files are limited to \d+KB in the evaluation edition'
   "upx_*":
