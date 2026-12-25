@@ -1682,7 +1682,7 @@ class GUIWrapperRunner:
                 output_dir=output_dir,
             )
         finally:
-            shutil.rmtree(output_dir / "temp", ignore_errors=True)
+            shutil.rmtree(self.get_temp_directory(output_dir), ignore_errors=True)
         self._record_report_row(
             packer_name, {file_path.name: success}, [],
             rejected_files=[file_path.name] if self.last_job_rejected else [])
@@ -2382,7 +2382,7 @@ Examples:
         return 2
 
     try:
-        with file_lock(packed_root / "_audit" / "gui.lock", 0):
+        with file_lock(packed_root / "_audit" / ("gui.lock" if LANE == 1 else f"gui_lane{LANE}.lock"), 0):
             return _run(args, sha_gate, packers_to_run, source_dir, output_dir,
                         main_dir, yaml_path)
     except GateError:
