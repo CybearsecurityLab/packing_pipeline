@@ -30,7 +30,8 @@ class PELock(BaseGUI):
 
     DIRECT = True
 
-    # On a full machine it did not open its window within 5 minutes at normal priority. It uses less than one core.
+    # On a full machine it needs up to 5 minutes and more to open its window. It computes for about a minute, where this
+    # helps, and then waits for minutes for something else in Windows, where only patience does. It uses less than one core.
     PRIORITY = 0x80  # HIGH_PRIORITY_CLASS
 
     # Starts and works slowly while many window packers share one Windows session.
@@ -69,7 +70,7 @@ class PELock(BaseGUI):
         enum_windows(collect)
         return found[0] if found else None
 
-    def wait_until_usable(self, timeout=300):
+    def wait_until_usable(self, timeout=900):
         """Wait for the main window to accept clicks.
 
         A modal demo box keeps it disabled at first. Keys go only to a window of
