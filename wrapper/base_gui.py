@@ -56,6 +56,11 @@ def enum_windows(callback):
 # the focus, so its packer gets a desktop of its own, where no other window can disturb it or be disturbed by it.
 _thread_desktop = threading.local()
 
+# Several runners may work on the same packers, each started from its own copy of wrapper/, utils/, manifest/ and packers/
+# (a wrapper ends every process started from its packer folder). PACK_LANE=2, 3, ... gives them their own desktops,
+# working folders, logs and starting points in the file list. Only for wrappers with DIRECT = True.
+LANE = int(os.environ.get("PACK_LANE", "1"))
+
 # Window packers need little CPU but need it at once. A scheduled task starts everything below normal, where they would
 # queue behind the command line packers that fill every core, and take minutes to open a window.
 # Not higher than normal: Themida protects on all cores and would shut out Windows' own services, the login included.
@@ -379,7 +384,7 @@ class BaseGUI(ABC):
         so re-entrant interaction steps don't stack acquisitions.
         """
         if self.DIRECT:
-            use_desktop("pack_" + self.get_packer_name())
+            use_desktop("pack_" + self.get_packer_name() + ("" if LANE == 1 else f"_{LANE}"))
             return
         use_desktop("default")
         if not self._holds_input:

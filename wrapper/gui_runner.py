@@ -43,6 +43,7 @@ except ImportError:
     from sha_gate import GateError, ShaGate, file_lock, iter_samples
 
 from base_gui import (
+    LANE,
     PublishJob,
     BaseGUI,
     close_all_windows,
@@ -364,6 +365,8 @@ class GUIWrapperRunner:
             Path: Temp directory (e.g., output_dir/temp)
         """
         temp_dir = output_dir / "temp"
+        if LANE > 1:
+            temp_dir = self.main_dir / "_temp_build" / output_dir.name
         temp_dir.mkdir(parents=True, exist_ok=True)
         return temp_dir
 
@@ -1772,6 +1775,9 @@ class GUIWrapperRunner:
 
             files = files_to_process
         files = sorted(files, key=lambda f: f.stat().st_size)  # a huge file must not hold up the lane
+        if LANE > 1:  # start further on: after 1/2, 1/4, 1/8 ... of the list
+            start = len(files) >> (LANE - 1)
+            files = files[start:] + files[:start]
 
         if limit:
             files = files[:limit]
@@ -1826,6 +1832,11 @@ class GUIWrapperRunner:
                 if _cancel_event.is_set() or not self._check_disk_space():
                     break
                 file_bar.set_postfix_str(file_path.name)
+                if skip_existing and self.is_already_packed(
+                    file_path.with_name(output_names[file_path]), packer_name, output_dir
+                ):
+                    skipped.append(file_path)  # another lane was faster
+                    continue
 
                 try:
                     success = self.run_packer(
@@ -2441,7 +2452,7 @@ def _run(args, sha_gate, packers_to_run, source_dir, output_dir, main_dir, yaml_
                 log_handle = None
                 try:
                     if router is not None:
-                        log_handle = (log_dir / f"{packer_name}.log").open(
+                        log_handle = (log_dir / (packer_name + ("" if LANE == 1 else f"_lane{LANE}") + ".log")).open(
                             "a", encoding="utf-8", errors="replace"
                         )
                         router.set_target(log_handle)
