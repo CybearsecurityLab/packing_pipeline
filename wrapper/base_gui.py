@@ -133,8 +133,10 @@ _CURRENT_JOB = threading.local()
 class PublishJob:
     """One payload being packed by one GUI packer."""
 
-    def __init__(self, gate, *, packer_dir, app, input_sha256, staged_sha256):
+    def __init__(self, gate, *, packer_dir, app, input_sha256, staged_sha256, names=None):
+        """names: (stem the packer works with, stem of the sample), when they differ."""
         self._gate = gate
+        self._names = names
         self._job = {
             "packer_dir": packer_dir,
             "app": app,
@@ -151,6 +153,9 @@ class PublishJob:
         _CURRENT_JOB.job = None
 
     def publish(self, source, destination):
+        destination = Path(destination)
+        if self._names and destination.name.startswith(self._names[0]):
+            destination = destination.with_name(self._names[1] + destination.name[len(self._names[0]):])
         self.result = self._gate.publish(
             source=source, destination=destination, **self._job
         )

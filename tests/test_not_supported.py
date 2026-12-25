@@ -100,6 +100,29 @@ def test_packers_side_by_side_share_the_job_limit_and_the_memory(tmp_path, monke
             assert data == pe(bytes([65 + i]) * 60) + f"by {p}".encode()
 
 
+def test_slow_jobs_wait_for_the_fast_ones():
+    slots, started, end = pr.JobSlots(6, {"p"}), [], threading.Event()
+
+    def job(slow, name):
+        with slots.job(slow):
+            started.append(name)
+            end.wait(5)
+
+    def go(slow, name, n):
+        for _ in range(n):
+            threading.Thread(target=job, args=(slow, name), daemon=True).start()
+        time.sleep(0.2)
+
+    go(True, "slow", 8)
+    assert started == ["slow"] * 5   # one place stays free while a packer has fast cases left
+    go(False, "fast", 3)
+    assert started == ["slow"] * 5 + ["fast"]
+    slots.fast_cases_done("p")
+    end.set()
+    time.sleep(0.3)
+    assert started[6:8] == ["fast"] * 2 and len(started) == 11 and slots._free == 6 and slots._slow_running == 0
+
+
 def test_a_shared_memory_budget_is_given_back():
     shared = pr.MemoryGate(100, 0, 0, skip_oversize=False)
     first = pr.MemoryGate(500, 0, 1, shared=shared)

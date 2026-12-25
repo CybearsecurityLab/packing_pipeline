@@ -101,6 +101,33 @@ def test_resume_skips_jobs_rejected_in_this_run(gui, runner, tmp_path):
     assert runner.run_batch("mew") == {}
 
 
+@pytest.mark.parametrize("name", ["\u897f\u74dc\u89c6\u9891 1.1.exe", "Plain name.exe"])
+def test_the_packer_sees_a_plain_name_and_the_sample_keeps_its_own(gui, runner, tmp_path, monkeypatch, name):
+    _add(tmp_path, name, b"1")
+    seen = []
+
+    def run(self, file_path=None, output_dir=None, **_):
+        seen.append(Path(file_path).name)
+        out = Path(file_path).with_name(Path(file_path).stem + "_protected.exe")
+        out.write_bytes(Path(file_path).read_bytes() + b"packed")
+        return bool(self.move_protected_file_to_output(str(out), output_dir))
+
+    monkeypatch.setattr(gui.Mew, "run", run)
+    monkeypatch.setattr(gui.BaseGUI, "is_file_locked", lambda *_a: False)
+    assert runner.run_batch("mew") == {name: True}
+    assert len(seen[0]) == 12 and seen[0].isascii()
+    assert [p.name for p in (tmp_path / "packed_sources/mew_1").glob("*.exe")] == [Path(name).stem + "_protected.exe"]
+    assert not [k for k, v in runner.run_batch("mew").items() if not v] and len(seen) == 1
+
+
+def test_files_that_another_machine_packed_are_left_out(gui, runner, tmp_path, monkeypatch):
+    _add(tmp_path, "a.exe", b"1")
+    _add(tmp_path, "B.exe", b"2")
+    _add(tmp_path, "c.exe", b"3")
+    monkeypatch.setattr(gui, "DONE_ELSEWHERE", frozenset({"mew_1/a_protected.exe", "mew_1/b.exe"}))
+    assert [k for k in runner.run_batch("mew")] == ["c.exe"]
+
+
 def test_parallel_gui_lanes_overlap_and_log_failures(gui, tmp_path, monkeypatch):
     import threading
     import time

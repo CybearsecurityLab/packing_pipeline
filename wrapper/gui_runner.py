@@ -6,6 +6,7 @@ Scans benign_sources/x86 directory and runs appropriate GUI packers on compatibl
 import concurrent.futures
 import contextlib
 import hashlib
+import os
 import sys
 import re
 import shutil
@@ -32,6 +33,7 @@ try:
         sanitize_filename,
         write_json_report,
     )
+    from utils.payloads import job_stem
     from utils.sha_gate import GateError, ShaGate, UPACK_LOCK, file_lock, log_line, iter_samples
 except ImportError:
     from binary_info import get_sha256
@@ -41,6 +43,7 @@ except ImportError:
         sanitize_filename,
         write_json_report,
     )
+    from payloads import job_stem
     from sha_gate import GateError, ShaGate, UPACK_LOCK, file_lock, log_line, iter_samples
 
 from base_gui import (
@@ -177,6 +180,10 @@ DEFAULT_GUI_WORKERS = 4
 EXCLUSIVE_GUI_PACKERS = frozenset({"armadillo", "alienyze_protector"})
 # Not in extra lanes: they need the shared mouse and keyboard, or allow one instance per machine.
 LANE_ONE_PACKERS = EXCLUSIVE_GUI_PACKERS | {"acprotect_std", "mew", "packman", "zprotect", "winupack"}
+
+# File with paths below the corpus folder, one per line, that another machine has already packed or that were refused for good.
+_done = os.environ.get("PACK_DONE_LIST")
+DONE_ELSEWHERE = frozenset(Path(_done).read_text(encoding="utf-8").lower().splitlines()) if _done else frozenset()
 
 _THREAD_STATE = threading.local()
 _cancel_event = threading.Event()
@@ -1616,14 +1623,19 @@ class GUIWrapperRunner:
             output_dir = self.get_output_directory(packer_name)
 
         # Copy input file to temp directory inside output directory.
-        temp_file = self.copy_to_temp(file_path, output_dir, output_name)
+        # The packer sees a short plain name: most of these old programs cannot open a file with, for example, a Chinese name.
+        sample = output_name or file_path.name
+        if packer_name.startswith("upx_scrambler"):
+            sample = sanitize_filename(sample)
+        plain = job_stem(sample)
+        temp_file = self.copy_to_temp(file_path, output_dir, plain + Path(sample).suffix)
 
         input_sha = self.sha_gate.add_input(file_path)
         staged_sha = get_sha256(temp_file)
         if staged_sha != input_sha:
             print(f"[ERROR] Working copy is not the payload: {temp_file}")
             self.last_job_error = "Working copy SHA-256 differs from payload"
-            self._record_failure(packer_name, temp_file.name, self.last_job_error)
+            self._record_failure(packer_name, sample, self.last_job_error)
             return False
         samples_before = set(iter_samples(output_dir.resolve()))
 
@@ -1632,7 +1644,7 @@ class GUIWrapperRunner:
             packer_config if packer_config else "all"
         )
         print(f"\n{'=' * 60}")
-        print(f"PROCESSING: {temp_file.name}")
+        print(f"PROCESSING: {sample}")
         print(f"{'=' * 60}")
         print(f"[INFO] Output directory: {output_dir}")
 
@@ -1640,9 +1652,10 @@ class GUIWrapperRunner:
             with PublishJob(
                 self.sha_gate,
                 packer_dir=self.get_packer_directory_name(packer_name),
-                app=temp_file.name,
+                app=sample,
                 input_sha256=input_sha,
                 staged_sha256=staged_sha,
+                names=(plain, Path(sample).stem),
             ) as job:
                 try:
                     wrapper.run(
@@ -1652,7 +1665,7 @@ class GUIWrapperRunner:
                     )
                 except Exception as e:
                     wrapper.last_error = f"{type(e).__name__}: {e}"
-                    print(f"[ERROR] Failed to process {temp_file.name}: {e}")
+                    print(f"[ERROR] Failed to process {sample}: {e}")
                     import traceback
                     traceback.print_exc()
         finally:
@@ -1668,7 +1681,7 @@ class GUIWrapperRunner:
         if not accepted and not self.last_job_rejected:
             reason = wrapper.last_error or "packer finished without producing a valid output"
             self.last_job_error = reason
-            self._record_failure(packer_name, temp_file.name, reason)
+            self._record_failure(packer_name, sample, reason)
         return accepted
 
     def run_single(
@@ -1732,7 +1745,8 @@ class GUIWrapperRunner:
             output_dir = self.get_output_directory(packer_name)
         stems = {file_path.stem, Path(sanitize_filename(file_path.name)).stem}
         return any(
-            (output_dir / f"{stem}{suffix}{file_path.suffix}").is_file()
+            f"{output_dir.name}/{stem}{suffix}{file_path.suffix}".lower() in DONE_ELSEWHERE
+            or (output_dir / f"{stem}{suffix}{file_path.suffix}").is_file()
             for stem in stems
             for suffix in ("", "_protected", ".zp", ".alien")
         )

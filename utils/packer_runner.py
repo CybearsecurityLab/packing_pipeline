@@ -110,6 +110,47 @@ _min_free_gb = 0
 _low_disk_stopped = threading.Event()
 
 
+class JobSlots:
+    """The jobs that may run together. A slow job, such as a brute force mode that works for hours, starts only when no
+    fast job waits, and while any packer has fast cases left a sixth of the places stays free of slow ones."""
+
+    def __init__(self, count, fast_packers=()):
+        self._free, self._all = count, count
+        self._fast_packers, self._fast_waiting, self._slow_running = set(fast_packers), 0, 0
+        self._changed = threading.Condition()
+
+    def _may_start_slow(self):
+        if self._free < 1 or self._fast_waiting:
+            return False
+        return not self._fast_packers or self._slow_running < max(1, self._all - max(1, self._all // 6))
+
+    @contextlib.contextmanager
+    def job(self, slow):
+        with self._changed:
+            if slow:
+                self._changed.wait_for(self._may_start_slow)
+                self._slow_running += 1
+            else:
+                self._fast_waiting += 1
+                try:
+                    self._changed.wait_for(lambda: self._free > 0)
+                finally:
+                    self._fast_waiting -= 1
+            self._free -= 1
+        try:
+            yield
+        finally:
+            with self._changed:
+                self._free += 1
+                self._slow_running -= bool(slow)
+                self._changed.notify_all()
+
+    def fast_cases_done(self, packer):
+        with self._changed:
+            self._fast_packers.discard(packer)
+            self._changed.notify_all()
+
+
 def _disk_free_gb(path):
     target = path if os.path.exists(path) else os.path.dirname(os.path.abspath(path))
     while target and not os.path.exists(target):
@@ -774,7 +815,7 @@ def pack_single_file(args):
     if len(args) < 12 or args[11] is None:
         raise GateError("pack_single_file needs a SHA gate")
     sha_gate, *names = args[11:]
-    with _job_slots or contextlib.nullcontext():
+    with _job_slots.job(args[5] >= SLOW_CASE_TIMEOUT) if _job_slots else contextlib.nullcontext():
         ok, message = _pack(args[:11], names, sha_gate.publish, sha_gate)
         if ok or message.startswith(("Skipped", "Cancelled", REJECTED_PREFIX, UNSUPPORTED_PREFIX)):
             return ok, message
@@ -1343,6 +1384,7 @@ def run_packing(
     for case in config.get("test_cases", []):
         if case.get("packer_name", "").lower() == packer_name_input.lower():
             selected_tests.append(case)
+    selected_tests.sort(key=lambda case: bool(case.get("slow")))  # the fast ones first
 
     if not selected_tests:
         print(f"[!] No test cases found for packer: '{packer_name_input}'")
@@ -1381,6 +1423,8 @@ def run_packing(
         for test_case in case_bar:
             test_id = test_case["id"]
             case_bar.set_postfix_str(test_id)
+            if test_case.get("slow") and _job_slots:
+                _job_slots.fast_cases_done(packer_name_input.lower())
 
             script_dir = os.path.dirname(os.path.abspath(__file__))
             project_root = os.path.abspath(os.path.join(script_dir, ".."))
@@ -1830,7 +1874,8 @@ def main():
     _side_by_side = lanes > 1
     _min_free_gb = max(0, int(args.min_free_gb))
     _low_disk_stopped.clear()
-    _job_slots = threading.BoundedSemaphore(min(args.workers, cpu_count() or args.workers))
+    fast_packers = {c["packer_name"].lower() for c in main_config.get("test_cases", []) if not c.get("slow")}
+    _job_slots = JobSlots(min(args.workers, cpu_count() or args.workers), fast_packers & {p.lower() for p in packers})
     if args.mem_budget_mb:
         _shared_memory = MemoryGate(args.mem_budget_mb, 0, 0, skip_oversize=False)
     _not_supported = NotSupported(
@@ -1867,6 +1912,8 @@ def main():
                 "packer": p, "test_id": "-", "packed": 0, "skipped": 0, "rejected": 0,
                 "failed": 0, "total": 0, "note": f"aborted: {type(e).__name__}: {e}",
             }]
+        finally:
+            _job_slots.fast_cases_done(p.lower())
 
     all_results = []
     order = {p: n for n, p in enumerate(packers)}
