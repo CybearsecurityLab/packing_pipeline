@@ -50,6 +50,7 @@ try:
     from .binary_info import get_sha256, read_pe_machine
     from .fileops import keep, remove_file, replace_file, retry_locked
     from .payload_evidence import FingerprintIndex, SizeLimits
+    from .lost_content import LostContent
     from .unchanged_code import UnchangedCode
     from .payloads import STAGING_DIRS, PayloadIndex, corpus_relpath
     from .progress import tqdm
@@ -58,6 +59,7 @@ except ImportError:
     from binary_info import get_sha256, read_pe_machine
     from fileops import keep, remove_file, replace_file, retry_locked
     from payload_evidence import FingerprintIndex, SizeLimits
+    from lost_content import LostContent
     from unchanged_code import UnchangedCode
     from payloads import STAGING_DIRS, PayloadIndex, corpus_relpath
     from progress import tqdm
@@ -78,6 +80,7 @@ _LOCK_TIMEOUT = 300.0
 
 PASSTHROUGH = "PACK_FAILED_PASSTHROUGH"
 CODE_UNCHANGED = "PACK_FAILED_CODE_UNCHANGED"
+CONTENT_LOST = "PACK_FAILED_CONTENT_LOST"
 OTHER_INPUT = "PACK_OUTPUT_MATCHES_OTHER_INPUT"
 INVALID_PE = "PACK_INVALID_PE"
 DUPLICATE = "PACK_DUPLICATE_OUTPUT"
@@ -246,6 +249,7 @@ class ShaGate:
 
         self._size_limits = size_limits or SizeLimits.from_manifest()
         self._unchanged_code = UnchangedCode()
+        self._lost_content = LostContent()
         self._input_sizes: dict[str, int] = {}
         self._fingerprints = FingerprintIndex(self._audit_dir / "payload_fingerprints")
         self._appended = AppendedData(self._audit_dir / "payload_fingerprints")
@@ -413,12 +417,14 @@ class ShaGate:
             unchanged = self._unchanged_code.reason(
                 input_sha256, self._input_paths.get(input_sha256), source, self._test_case(str(destination)))
             unchanged = unchanged and sha != input_sha256 and (CODE_UNCHANGED, unchanged, None)
+            lost = self._lost_content.reason(input_sha256, self._input_paths.get(input_sha256), st.st_size)
+            broken = unchanged or (lost and (CONTENT_LOST, lost, None))
             with self._gate():
                 if retry_locked(read_pe_machine, source) is None:
                     return self._reject(source, job, INVALID_PE, "not a valid PE file")
                 self._read_new_cache_rows()
                 self._read_new_flags()
-                refusal = unchanged or self._refusal(
+                refusal = broken or self._refusal(
                     sha, str(destination), input_sha256, staged_sha256
                 ) or self._implausible(job, evidence)
                 if refusal:

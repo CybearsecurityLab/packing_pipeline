@@ -43,3 +43,12 @@ def test_packed_files_pass(tmp_path):
     assert check.reason("a", source, tmp_path / "bad.exe", "X") is None
     small = program(tmp_path / "small.exe", b"\0" * 300)
     assert check.reason("b", small, small, "X") is None
+
+
+def test_a_packed_file_without_the_program_is_noticed(tmp_path):
+    from lost_content import LostContent
+    check, source = LostContent(), program(tmp_path / "in.exe", random.Random(5).randbytes(300_000))   # random bytes do not compress
+    assert "is missing" in check.reason("a", source, 20_000)
+    assert check.reason("a", source, 290_000) is None
+    assert check.reason("b", program(tmp_path / "zeros.exe", bytes(10 ** 6)), 1500) is None   # compresses very well
+    assert check.reason("a", None, 1) is None
