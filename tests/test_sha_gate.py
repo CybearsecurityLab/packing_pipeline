@@ -224,14 +224,14 @@ def test_nothing_is_published_when_the_gate_cannot_work(corpus, monkeypatch, bre
 
 def test_a_failed_log_write_takes_the_file_back(corpus, monkeypatch):
     gate = corpus.gate()
-    real = sha_gate._append_line
+    real = sha_gate.append_line
 
     def full_disk(path, row):
         if row.get("status") == "published":
             raise OSError("disk full")
         real(path, row)
 
-    monkeypatch.setattr(sha_gate, "_append_line", full_disk)
+    monkeypatch.setattr(sha_gate, "append_line", full_disk)
     assert corpus.publish(gate, "upx_1/C/a.exe", pe(b"1")).code == "PACK_SHA_GATE_ERROR"
     assert corpus.files() == []
 
@@ -330,7 +330,7 @@ def test_a_file_is_recorded_before_it_is_visible(corpus, monkeypatch):
 def test_a_failed_rerun_keeps_the_earlier_result(corpus, monkeypatch):
     gate = corpus.gate()
     assert corpus.publish(gate, "upx_1/C/a.exe", pe(b"1")).accepted
-    monkeypatch.setattr(sha_gate, "_append_line", lambda *_a: 1 / 0)
+    monkeypatch.setattr(sha_gate, "append_line", lambda *_a: 1 / 0)
     with pytest.raises(ZeroDivisionError):
         corpus.publish(gate, "upx_1/C/a.exe", pe(b"2"))
     assert (corpus.root / "upx_1/C/a.exe").read_bytes() == pe(b"1")
@@ -382,3 +382,13 @@ def test_only_window_packers_retry_an_unchanged_file(corpus):
 @pytest.mark.parametrize("cut", [70, 80, 120])
 def test_a_file_that_ends_inside_its_headers_is_refused(corpus, cut):
     assert corpus.publish(corpus.gate(), "x_1/a.exe", pe()[:cut]).code == "PACK_INVALID_PE"
+
+
+def test_a_log_shared_by_processes_keeps_every_row(tmp_path):
+    log = tmp_path / "failures.jsonl"
+    code = ("import sys; from pathlib import Path; from utils.sha_gate import log_line\n"
+            "for i in range(200): log_line(Path(sys.argv[1]), {'who': sys.argv[2], 'i': i, 'text': 'x' * 400})")
+    root = Path(sha_gate.__file__).parents[1]
+    runs = [subprocess.Popen([sys.executable, "-c", code, str(log), str(n)], cwd=root) for n in range(4)]
+    assert [r.wait() for r in runs] == [0] * 4
+    assert len({(r["who"], r["i"]) for r in map(json.loads, log.read_text().splitlines())}) == 800

@@ -17,6 +17,8 @@ class WinUpack(BaseGUI):
     """
 
     DIRECT = True
+    ONE_LANE = True  # a second Upack on the machine says "Another (Win)Upack is packing"
+    REFUSALS = (*BaseGUI.REFUSALS, "is packing")
 
     def __init__(self, yaml_path, main_dir):
         """Initialize WinUpack wrapper"""
@@ -147,7 +149,8 @@ class WinUpack(BaseGUI):
             if file_path:
                 input_file = Path(file_path).resolve()
                 print(f"\n[INFO] Pasting input file path: {input_file}")
-                if not self.set_text(self.find_control(1001), str(input_file)):
+                field = self.find_control(1001)
+                if not field or not self.set_text(field, str(input_file)):
                     print("[ERROR] The file name field does not take the path")
                     self.close_application()
                     return False

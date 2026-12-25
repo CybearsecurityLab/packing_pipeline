@@ -151,7 +151,7 @@ def iter_samples(root: str | Path):
                 yield os.path.join(folder, name)
 
 
-def _append_line(path: Path, row: dict) -> None:
+def append_line(path: Path, row: dict) -> None:
     with retry_locked(path.open, "a+b") as f:
         # A stop in the middle of a write leaves half a row; it must not swallow this one.
         if f.seek(0, os.SEEK_END):
@@ -159,6 +159,15 @@ def _append_line(path: Path, row: dict) -> None:
             if f.read(1) != b"\n":
                 f.write(b"\n")
         f.write((json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8"))
+
+
+def log_line(path: Path, row: dict) -> None:
+    """Add a row to a log that several processes write without holding ``gate.lock``."""
+    try:
+        with file_lock(path.with_suffix(".lock"), 60):
+            append_line(path, row)
+    except GateError as e:
+        raise OSError(str(e)) from e
 
 
 def _read_rows(path: Path):
@@ -485,7 +494,7 @@ class ShaGate:
     def _flag(self, path, sha, payload, conflicting) -> None:
         self._flagged[sha] = path
         parts = self._rel(path).split("/")
-        _append_line(self._manifest_path, self._manifest_row(
+        append_line(self._manifest_path, self._manifest_row(
             FLAGGED,
             {
                 "packer_dir": parts[0],
@@ -521,8 +530,8 @@ class ShaGate:
                 st = partial.stat()
             row = _Row(sha, st.st_size, st.st_mtime_ns, job["input_sha256"],
                        job.get("appended"))
-            _append_line(self._cache_path, self._cache_row(str(destination), row))
-            _append_line(self._manifest_path, self._manifest_row("published", job))
+            append_line(self._cache_path, self._cache_row(str(destination), row))
+            append_line(self._manifest_path, self._manifest_row("published", job))
             replace_file(partial, destination)
         except BaseException:
             self._forget(str(destination))
@@ -549,7 +558,7 @@ class ShaGate:
             message += f" duplicate_of={json.dumps(duplicate_of, ensure_ascii=False)}"
         try:
             with self._lock:
-                _append_line(self._manifest_path, self._manifest_row(
+                append_line(self._manifest_path, self._manifest_row(
                     "rejected", job, code, reason, duplicate_of))
         except OSError as e:
             _log.error("could not log rejection: %s", e)
@@ -598,7 +607,7 @@ class ShaGate:
                 except OSError as e:
                     status, reason = FLAGGED, f"could not be moved: {e}"
                     self._flagged[sha] = path
-                _append_line(self._manifest_path, self._manifest_row(
+                append_line(self._manifest_path, self._manifest_row(
                     status,
                     {
                         "packer_dir": self._rel(path).split("/", 1)[0],

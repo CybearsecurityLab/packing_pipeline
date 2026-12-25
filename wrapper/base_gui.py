@@ -335,6 +335,7 @@ class BaseGUI(ABC):
         "Choose File",
     ]
 
+    ONE_LANE = False  # True: the packer allows one instance per machine
     REFUSALS = ("already packed", "error while acces", "already running")  # in small letters
     NOT_A_PICKER = ()  # titles of other dialogs of the packer that can be open at that time
 
@@ -409,8 +410,11 @@ class BaseGUI(ABC):
                         win32gui.ShowWindow(hwnd, win32con.SW_MINIMIZE)
                 except Exception:
                     pass
+            try:
+                _INPUT_LOCK.release()
+            except RuntimeError:
+                return  # Ctrl+C: the main thread closes the packer of a worker, which releases its lock itself
             self._holds_input = False
-            _INPUT_LOCK.release()
 
     # ========== ABSTRACT METHODS (must be implemented by subclasses) ==========
 
@@ -842,7 +846,9 @@ class BaseGUI(ABC):
             # OK before the dialog has finished loading makes it drop the folder and say "File not found".
             # Close that message and give the full path again.
             try:
-                message = ctypes.windll.user32.GetLastActivePopup(ctypes.c_void_p(hwnd))
+                last_popup = ctypes.windll.user32.GetLastActivePopup
+                last_popup.restype = ctypes.c_void_p
+                message = last_popup(ctypes.c_void_p(hwnd))
                 if message and message != hwnd:
                     win32gui.PostMessage(message, win32con.WM_COMMAND, win32con.IDOK, 0)
                     win32gui.PostMessage(message, win32con.WM_CLOSE, 0, 0)

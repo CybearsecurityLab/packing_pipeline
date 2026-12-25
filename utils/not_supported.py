@@ -15,6 +15,11 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
+try:
+    from .sha_gate import log_line
+except ImportError:
+    from sha_gate import log_line
+
 PREFIX = "Not supported by packer: "
 MAX_REASON = 300
 LINE_START = re.compile(r"^|[\r\n]|STDOUT: |STDERR: ")
@@ -74,5 +79,4 @@ class NotSupported:
         with self._lock:
             self._known[packer_dir, test_case, app] = reason
             if self._log_path:
-                with open(self._log_path, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(row, ensure_ascii=False) + "\n")
+                log_line(self._log_path, row)

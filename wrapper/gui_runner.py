@@ -6,7 +6,6 @@ Scans benign_sources/x86 directory and runs appropriate GUI packers on compatibl
 import concurrent.futures
 import contextlib
 import hashlib
-import json
 import sys
 import re
 import shutil
@@ -33,7 +32,7 @@ try:
         sanitize_filename,
         write_json_report,
     )
-    from utils.sha_gate import GateError, ShaGate, file_lock, iter_samples
+    from utils.sha_gate import GateError, ShaGate, file_lock, log_line, iter_samples
 except ImportError:
     from binary_info import get_sha256
     from cli_args import positive_int
@@ -42,7 +41,7 @@ except ImportError:
         sanitize_filename,
         write_json_report,
     )
-    from sha_gate import GateError, ShaGate, file_lock, iter_samples
+    from sha_gate import GateError, ShaGate, file_lock, log_line, iter_samples
 
 from base_gui import (
     LANE,
@@ -314,8 +313,7 @@ class GUIWrapperRunner:
                 "reason": str(reason).strip()[:500],
             }
             with self._failure_lock:
-                with (audit_dir / "failures.jsonl").open("a", encoding="utf-8") as f:
-                    f.write(json.dumps(row, ensure_ascii=False) + "\n")
+                log_line(audit_dir / "failures.jsonl", row)
         except OSError:
             pass
 
@@ -1607,8 +1605,8 @@ class GUIWrapperRunner:
             return False
 
         wrapper_cls, fixed_mode = packer_specs[packer_name]
-        if LANE > 1 and not wrapper_cls.DIRECT:
-            self.last_job_error = f"{packer_name} uses the shared mouse and keyboard and runs only in lane 1"
+        if LANE > 1 and (wrapper_cls.ONE_LANE or not wrapper_cls.DIRECT):
+            self.last_job_error = f"{packer_name} runs only in lane 1 (one instance, or the shared mouse and keyboard)"
             print(f"[ERROR] {self.last_job_error}")
             return False
 

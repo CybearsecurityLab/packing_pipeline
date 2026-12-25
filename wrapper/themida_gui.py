@@ -12,6 +12,8 @@ Themida still opens message boxes, so it runs on its own hidden desktop and stay
 import time
 import traceback
 from pathlib import Path
+
+import win32gui
 from base_gui import BaseGUI
 
 PROJECT = Path(__file__).with_name("themida_default.tmd")
@@ -55,7 +57,10 @@ class ThemidaGUI(BaseGUI):
         for name in ("#32770", "madExceptWndClass"):
             box = self.find_process_window(name, timeout=0)
             if box:
-                return " ".join([box.title, *(self._text(h) for h in self._children(box._hWnd))]).strip()
+                try:
+                    return " ".join([box.title, *(self._text(h) for h in self._children(box._hWnd))]).strip()
+                except win32gui.error:
+                    continue  # the box closed by itself
         return None
 
     def _protect(self, input_path, output_path) -> bool:

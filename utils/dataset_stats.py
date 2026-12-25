@@ -36,7 +36,7 @@ Features:
 import sys
 import json
 from pathlib import Path
-from collections import Counter, defaultdict
+from collections import Counter
 from typing import Dict, List, Any
 import yaml
 

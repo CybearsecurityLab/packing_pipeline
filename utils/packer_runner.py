@@ -22,14 +22,14 @@ try:
     from .not_supported import PREFIX as UNSUPPORTED_PREFIX, NotSupported
     from .fileops import remove_file, replace_file, retry_locked
     from .payloads import STAGING_DIRS, job_stem, sanitize_filename
-    from .sha_gate import INVALID_PE, GateError, GateResult, ShaGate, file_lock, iter_samples
+    from .sha_gate import INVALID_PE, GateError, GateResult, ShaGate, file_lock, log_line, iter_samples
 except ImportError:  # direct-script launch (e.g. `python utils/packer_runner.py`)
     from binary_info import get_sha256, is_pe_file
     from cli_args import positive_int
     from not_supported import PREFIX as UNSUPPORTED_PREFIX, NotSupported
     from fileops import remove_file, replace_file, retry_locked
     from payloads import STAGING_DIRS, job_stem, sanitize_filename
-    from sha_gate import INVALID_PE, GateError, GateResult, ShaGate, file_lock, iter_samples
+    from sha_gate import INVALID_PE, GateError, GateResult, ShaGate, file_lock, log_line, iter_samples
 
 # Inputs include non-ASCII filenames (e.g. CJK installer names). When stdout is
 # redirected to a file on Windows it defaults to cp1252, so printing a failure
@@ -156,8 +156,7 @@ def _record_skipped(packer_dir, test_case, app, reason):
             "reason": str(reason).strip()[:500],
         }
         with _skipped_log_lock:
-            with open(os.path.join(audit_dir, "skipped.jsonl"), "a", encoding="utf-8") as f:
-                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+            log_line(pathlib.Path(audit_dir) / "skipped.jsonl", row)
     except OSError:
         pass
 
@@ -178,8 +177,7 @@ def _record_failure(output_dir, packer_dir, test_case, app, reason):
             "reason": str(reason).strip()[:500],
         }
         with _failure_log_lock:
-            with open(os.path.join(audit_dir, "failures.jsonl"), "a", encoding="utf-8") as f:
-                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+            log_line(pathlib.Path(audit_dir) / "failures.jsonl", row)
     except OSError:
         pass
 
