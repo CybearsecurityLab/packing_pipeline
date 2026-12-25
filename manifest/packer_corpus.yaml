@@ -748,15 +748,15 @@ definitions:
     dependencies: []
     tags: ["CLI", "WSL", "Shellcode", "Evasion", "Open Source"]
     binary_path: "./wrapper/pezor_wrap.sh"
-    binary_sha256: "520d485c2a9831dcb79d0416d9d8207d22f3c76990611feb01eaf233e2a74bce"
+    binary_sha256: "6ae43b5e996aaae052ab17978f730c7d973c5bb760f83bc93e24888da543440a"
     source_url: "https://github.com/phra/PEzor"
     license: "MIT"
-    notes: "Open-source PE packer that converts executables to shellcode via Donut, then repackages them with anti-debug, unhooking, syscalls, SGN encoding, and fluctuation support. Runs via WSL on Windows."
+    notes: "Open-source PE packer that converts executables to shellcode via Donut, then repackages them with anti-debug, unhooking, syscalls, SGN encoding, and fluctuation support. Runs on Linux, and via WSL on Windows."
     size_kb: "28"
     output_behavior: "explicit"
     type: "TYPE_I"
     known_issues:
-      - "WSL Required: Must run inside WSL (Ubuntu). Cannot run natively on Windows."
+      - "Needs Linux: a Linux machine, or WSL (Ubuntu-26.04) on Windows."
       - "32-bit Limitations: -syscalls flag is 64-bit only. -self with -sgn is incompatible."
 
   - &rlpack_v121
@@ -1684,6 +1684,8 @@ definitions:
     tags: ["CLI", "Multi-Platform"]
     binary_path: "./packers/upx/v3.95/upx.exe"
     binary_sha256: "3660fa3c1e91917e8388c85e222bf3973edebf89f5898b2908111c981481dd40"
+    linux_binary_path: "./packers/upx/linux/v3.95/upx"
+    linux_binary_sha256: "53948ce6b2365f572bf64f69aa004463719772545e2320f8f8050257a104c143"
     source_url: "https://github.com/upx/upx/releases/tag/v3.95"
     license: "GPL"
     notes: "The Ultimate Packer for eXecutables v3.95 (2018). Stable v3.x release."
@@ -1705,6 +1707,8 @@ definitions:
     tags: ["CLI", "Multi-Platform"]
     binary_path: "./packers/upx/v3.96/upx.exe"
     binary_sha256: "24624a9d3786d7ba93575383edf694505453af59b39b0463260a75c6344d0ae7"
+    linux_binary_path: "./packers/upx/linux/v3.96/upx"
+    linux_binary_sha256: "b97d182d9718fd7fd608fa2ce3375a15f479c73415b51999dcb5fea72646f53c"
     source_url: "https://github.com/upx/upx/releases/tag/v3.96"
     license: "GPL"
     notes: "The Ultimate Packer for eXecutables v3.96 (2020). Last v3.x release. Handles PE, ELF, Mach-O."
@@ -1894,6 +1898,8 @@ definitions:
     tags: ["CLI", "Multi-Platform"]
     binary_path: "./packers/upx/v4.2.4/upx.exe"
     binary_sha256: "b84ec2578a0a202aa84d3c41b4549dddb6dded096baa8d732b1c0cb0518c66f8"
+    linux_binary_path: "./packers/upx/linux/v4.2.4/upx"
+    linux_binary_sha256: "746af4b1b8c230641d772d6a1ba645f606ac1e7a43951247477f239f29346fad"
     source_url: "https://github.com/upx/upx/releases/tag/v4.2.4"
     license: "GPL"
     notes: "The Ultimate Packer for eXecutables v4.2.4 (2024). Major v4 rewrite with improved PE support."
@@ -1978,6 +1984,8 @@ definitions:
     tags: ["CLI", "Multi-Platform"]
     binary_path: "./packers/upx/upx.exe"
     binary_sha256: "41c7492edeed0f7e67d347ca9e8d2131e2af7ca7a7695f92283a8e655c251c13"
+    linux_binary_path: "./packers/upx/linux/v5.1.0/upx"
+    linux_binary_sha256: "f6ca3fd8882f097d61d13b7ff194958145c95320c2fe7e5e0a0292e70d044fd2"
     source_url: "https://github.com/upx/upx/releases/tag/v5.1.0"
     license: "GPL"
     notes: "The Ultimate Packer for eXecutables. Handles varied formats (PE, ELF, Mach-O). Supports in-place decompression."

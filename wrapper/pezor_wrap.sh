@@ -1,7 +1,7 @@
 #!/bin/bash
 # PEzor wrapper for packer_runner
 # Usage: pezor_wrap.sh <flags...> <input> <output>
-# Runs PEzor inside WSL (Ubuntu-26.04) and moves the output to the specified location.
+# Runs PEzor on Linux, or inside WSL (Ubuntu-26.04) on Windows, and moves the output to the specified location.
 
 PEZOR_DIR="/opt/PEzor"
 export PATH="/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin:/root/go/bin:$PEZOR_DIR:$PEZOR_DIR/deps/donut:$PEZOR_DIR/deps/wclang/_prefix_PEzor_/bin"
@@ -31,6 +31,8 @@ echo "[pezor_wrap] Flags:  ${FLAGS[*]}"
 # PEzor.sh does not quote $BLOB internally, so any space in the filename
 # causes it to fail. Symlink the input to a temp path with no spaces.
 TMP_DIR=$(mktemp -d)
+# PEzor.sh never deletes its own mktemp folder (about 8 times the input size): put it inside ours.
+export TMPDIR="$TMP_DIR"
 EXT="${INPUT##*.}"
 SAFE_INPUT="$TMP_DIR/input.$EXT"
 ln -s "$INPUT" "$SAFE_INPUT" 2>/dev/null || cp "$INPUT" "$SAFE_INPUT"

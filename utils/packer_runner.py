@@ -464,6 +464,14 @@ def largest_first(jobs):
     return sorted(jobs, key=lambda job: -os.path.getsize(job[0]))
 
 
+def smallest_first(jobs):
+    """For a second machine that works on the same list from the other end."""
+    return largest_first(jobs)[::-1]
+
+
+_job_order = largest_first
+
+
 def _silent_remove(path):
     """Best-effort file removal that never raises."""
     if not path:
@@ -661,7 +669,18 @@ def load_yaml(path):
         print(f"[!] Error: Configuration file '{path}' not found.")
         sys.exit(1)
     with open(path, "r") as f:
-        return yaml.safe_load(f)
+        return for_this_system(yaml.safe_load(f))
+
+
+def for_this_system(config, windows=os.name == "nt"):
+    """The manifest describes a Windows host. On Linux, use the Linux programs and leave out the WSL call."""
+    if not windows:
+        for case in config.get("test_cases") or []:
+            case["binary_path"] = case.get("linux_binary_path", case.get("binary_path"))
+            command = case.get("cli_template") or ""
+            if _is_wsl(command):
+                case["cli_template"] = command.split(" -- ", 1)[1]
+    return config
 
 
 def get_targets(supported_arch):
@@ -1576,7 +1595,7 @@ def run_packing(
                 with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
                     try:
                         future_to_file = {
-                            executor.submit(pack_single_file, job): job[0] for job in largest_first(jobs)
+                            executor.submit(pack_single_file, job): job[0] for job in _job_order(jobs)
                         }
 
                         with tqdm(
@@ -1845,6 +1864,10 @@ def main():
         "beside a run of the whole packer that has not reached them yet.",
     )
     parser.add_argument(
+        "--smallest-first", action="store_true",
+        help="Start with the small files: for a second machine that helps with the same list from the other end.",
+    )
+    parser.add_argument(
         "--report-json", metavar="PATH", help="Also write the results as JSON."
     )
     parser.add_argument(
@@ -1917,7 +1940,8 @@ def main():
         print(f"[!] SHA gate failed to open, nothing was packed: {type(e).__name__}: {e}")
         sys.exit(2)
 
-    global _shared_inputs, _job_slots, _shared_memory, _side_by_side, _not_supported, _min_free_gb
+    global _shared_inputs, _job_slots, _shared_memory, _side_by_side, _not_supported, _min_free_gb, _job_order
+    _job_order = smallest_first if args.smallest_first else largest_first
     lanes = min(args.packers_at_once or args.workers, args.workers, len(packers))
     _side_by_side = lanes > 1
     _min_free_gb = max(0, int(args.min_free_gb))
@@ -1943,10 +1967,9 @@ def main():
         missing = set(args.cases) - {case for _p, case in units}
         if missing:
             parser.error(f"not in the manifest for these packers: {', '.join(sorted(missing))}")
-        limited = [p for p in packers if {"max_workers", "wsl_workers"} & set(get_packer_settings(p))]
-        if limited:
-            parser.error(f"--cases is not for packers with their own limit of parallel jobs: {', '.join(limited)}")
-        lanes = min(args.workers, len(units))
+        # A packer with its own limit of parallel jobs keeps it only if its cases run one after the other.
+        limited = any({"max_workers", "wsl_workers"} & set(get_packer_settings(p)) for p in packers)
+        lanes = 1 if limited else min(args.workers, len(units))
         _side_by_side = lanes > 1
         packer_bar.reset(total=len(units))
 

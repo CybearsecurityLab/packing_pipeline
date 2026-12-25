@@ -276,5 +276,10 @@ def test_modes_named_with_cases_run_beside_a_run_of_the_whole_packer(tmp_path, m
     with pr.file_lock(root / "_audit/claims/cli_p.lock", 0):   # the whole packer runs elsewhere
         assert sorted(run("--cases", "B", "C")) == [("B", 2), ("C", 2)]
     assert folders == {"temp"} and not (root / "p_1/A").exists()
+    pr.PACKER_SETTINGS["p"] = {"use_dialog_killer": False, "timeout": 60, "wsl_workers": 1}   # its own limit holds: one case after the other
+    try:
+        assert run("--cases", "A", "B") == [("A", 2), ("B", 0)] and not pr._side_by_side
+    finally:
+        del pr.PACKER_SETTINGS["p"]
     with pytest.raises(SystemExit):
         run("--cases", "NONE")

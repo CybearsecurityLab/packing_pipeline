@@ -410,6 +410,18 @@ def test_large_files_start_first(tmp_path):
         (tmp_path / name).write_bytes(bytes(size))
     jobs = [(str(tmp_path / name),) for name in "abc"]
     assert [os.path.basename(j[0]) for j in pr.largest_first(jobs)] == ["b", "c", "a"]
+    assert [os.path.basename(j[0]) for j in pr.smallest_first(jobs)] == ["a", "c", "b"]
+
+
+def test_on_linux_the_manifest_uses_linux_programs_and_no_wsl():
+    def config():
+        return {"test_cases": [
+            {"binary_path": "./upx.exe", "linux_binary_path": "./linux/upx", "cli_template": "{bin} {in}"},
+            {"binary_path": "./wrap.sh", "cli_template": "wsl -d Ubuntu-26.04 -u root -- bash {bin} -32 {in} {out}"}]}
+    linux = pr.for_this_system(config(), windows=False)["test_cases"]
+    assert [c["binary_path"] for c in linux] == ["./linux/upx", "./wrap.sh"]
+    assert [c["cli_template"] for c in linux] == ["{bin} {in}", "bash {bin} -32 {in} {out}"]
+    assert pr.for_this_system(config(), windows=True) == config()
 
 
 @pytest.mark.parametrize("option", ["--workers", "--wsl-workers"])
