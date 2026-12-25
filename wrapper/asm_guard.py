@@ -593,6 +593,10 @@ class AsmGuard(BaseGUI):
 
             if self.is_stuck():
                 break
+            if "error occurred while trying to resume the build" in self._log_text():
+                # Its random mutation failed and it gave up after its own repeats. Another start may succeed.
+                self.last_error = "ASM Guard gave up: failed to mutate"
+                break
             time.sleep(check_interval)
 
         last = [line.strip() for line in self._log_text().splitlines() if line.strip()][-1:]
