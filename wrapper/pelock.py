@@ -30,6 +30,9 @@ class PELock(BaseGUI):
 
     DIRECT = True
 
+    # On a full machine it did not open its window within 5 minutes at normal priority. It uses less than one core.
+    PRIORITY = 0x80  # HIGH_PRIORITY_CLASS
+
     # Starts and works slowly while many window packers share one Windows session.
     LONG_TIMEOUT = 300
     EXTRA_LONG_TIMEOUT = max(1800, BaseGUI.EXTRA_LONG_TIMEOUT)

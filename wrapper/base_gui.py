@@ -83,11 +83,11 @@ def use_desktop(name):
 class DesktopProcess:
     """A process on a given desktop, with the methods of Popen that the wrappers use."""
 
-    def __init__(self, exe, desktop, arguments=()):
+    def __init__(self, exe, desktop, arguments=(), priority=WINDOW_PACKER_PRIORITY):
         info = win32process.STARTUPINFO()
         info.lpDesktop = "winsta0\\" + desktop
         self._handle, thread, self.pid, _ = win32process.CreateProcess(
-            None, subprocess.list2cmdline([str(exe), *map(str, arguments)]), None, None, False, WINDOW_PACKER_PRIORITY, None, str(Path(exe).parent), info
+            None, subprocess.list2cmdline([str(exe), *map(str, arguments)]), None, None, False, priority, None, str(Path(exe).parent), info
         )
         thread.Close()
         self.returncode = None
@@ -335,6 +335,7 @@ class BaseGUI(ABC):
         "Choose File",
     ]
 
+    PRIORITY = WINDOW_PACKER_PRIORITY  # of the packer process
     ONE_LANE = False  # True: the packer allows one instance per machine
     REFUSALS = ("already packed", "error while acces", "already running")  # in small letters
     NOT_A_PICKER = ()  # titles of other dialogs of the packer that can be open at that time
@@ -568,10 +569,10 @@ class BaseGUI(ABC):
         self.kill_leftover_processes()  # an earlier file may have ended with its window open
         self._launched_at = time.time()
         if self.DIRECT:
-            self.process = DesktopProcess(exe_path, _thread_desktop.name, arguments)
+            self.process = DesktopProcess(exe_path, _thread_desktop.name, arguments, self.PRIORITY)
         else:
             self.process = subprocess.Popen(
-                str(exe_path), cwd=exe_path.parent, shell=shell, creationflags=WINDOW_PACKER_PRIORITY)
+                str(exe_path), cwd=exe_path.parent, shell=shell, creationflags=self.PRIORITY)
 
         # Register so a Ctrl+C sweep can find and close this window even if the
         # wrapper is aborted mid-interaction before it reaches close_application.
