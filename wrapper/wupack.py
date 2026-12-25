@@ -89,6 +89,18 @@ class WinUpack(BaseGUI):
                 print(f"  [{elapsed}s] File not found, waiting...")
                 stable_count = 0
 
+            status = self.find_control(1009)
+            said = self._text(status) if status else ""
+            if "ERROR" in said:
+                self.last_error = f"packer refused the file: {said}"
+                print(f"\n[ERROR] {self.last_error}")
+                return None
+
+            question = self.find_own_window(exact_title="WinUpackE", timeout=0)
+            if question:  # "Overwrite backup?": the backup is our own working copy
+                print("[INFO] Answering the backup question with yes")
+                self.press_enter(question)
+
             if self.is_stuck():
                 return None
             time.sleep(check_interval)

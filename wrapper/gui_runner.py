@@ -186,7 +186,7 @@ _done = os.environ.get("PACK_DONE_LIST")
 DONE_ELSEWHERE = frozenset(Path(_done).read_text(encoding="utf-8").lower().splitlines()) if _done else frozenset()
 
 ATTEMPTS = 3
-AUTOMATION_FAILURES = ("file picker not found", "did not start protecting", "did not load the file", "packer hung")
+AUTOMATION_FAILURES = ("file picker not found", "did not start protecting", "did not load the file", "packer hung", "packer crashed", "exited with code")
 
 _THREAD_STATE = threading.local()
 _cancel_event = threading.Event()

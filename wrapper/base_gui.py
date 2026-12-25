@@ -710,6 +710,11 @@ class BaseGUI(ABC):
             self.last_error = f"packer refused the file: {refused}"
             print(f"\n[ERROR] {self.last_error}")
             return True
+        code = self.process.poll() if self.process else None
+        if code is not None and code & 0xC0000000 == 0xC0000000:
+            self.last_error = f"packer crashed: {code & 0xFFFFFFFF:#x}"
+            print(f"\n[ERROR] {self.last_error}")
+            return True
         if self.idle_seconds() < self.IDLE_LIMIT:
             return False
         print(f"\n[ERROR] The packer has done nothing for {self.IDLE_LIMIT}s; giving up.")
