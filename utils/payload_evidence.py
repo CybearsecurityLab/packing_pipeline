@@ -37,6 +37,7 @@ MAGIC = b"PEFP0002"
 
 ANCHORS = (b"\x8b\xe5", b"\x3d\xa7", b"\xd1\x4e", b"\x72\x1b")
 WINDOW = 24
+READ_WHOLE = 400 << 20
 MIN_DISTINCT = 12
 MIN_FOREIGN = 4
 MIN_CODE_SHARE = 0.05
@@ -99,6 +100,9 @@ def _mapped(path):
     with open(path, "rb") as f:
         if not os.fstat(f.fileno()).st_size:
             yield b""
+            return
+        if os.fstat(f.fileno()).st_size < READ_WHOLE:   # a search in a mapped file waits for the disk with all threads stopped
+            yield f.read()
             return
         with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
             yield data

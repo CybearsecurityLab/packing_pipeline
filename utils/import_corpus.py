@@ -8,7 +8,6 @@ source stay. Can be run again at any time; what is already here is left out.
 import argparse
 import collections
 import json
-import os
 import shutil
 import sys
 import uuid
