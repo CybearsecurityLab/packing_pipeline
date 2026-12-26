@@ -1780,7 +1780,7 @@ def print_final_report(rows):
 
 
 def main():
-    global VERBOSE, PACKED_OUTPUT_DIR, BENIGN_SOURCE_DIR
+    global VERBOSE, PACKED_OUTPUT_DIR, BENIGN_SOURCE_DIR, SLOW_CASE_TIMEOUT
     parser = argparse.ArgumentParser(description="Multi-threaded packer runner.")
     parser.add_argument(
         "packer_names",
@@ -1868,6 +1868,10 @@ def main():
         help="Start with the small files: for a second machine that helps with the same list from the other end.",
     )
     parser.add_argument(
+        "--slow-hours", type=float, default=SLOW_CASE_TIMEOUT / 3600, metavar="HOURS",
+        help="Time limit for one job of a test case marked slow, such as a brute force mode (default: %(default)g).",
+    )
+    parser.add_argument(
         "--report-json", metavar="PATH", help="Also write the results as JSON."
     )
     parser.add_argument(
@@ -1879,6 +1883,9 @@ def main():
     )
 
     args = parser.parse_args()
+    if not args.slow_hours > 0:
+        parser.error("--slow-hours must be above 0")
+    SLOW_CASE_TIMEOUT = args.slow_hours * 3600
     VERBOSE = args.verbose
     PACKED_OUTPUT_DIR = os.path.abspath(args.packed_root)
     benign_dir = os.path.abspath(args.benign_dir)
