@@ -5,11 +5,39 @@ ASM Guard GUI Automation Wrapper - Using Base GUI Wrapper
 import ctypes
 import time
 import pywintypes
+from ctypes import wintypes
 import win32con
 import win32gui
 import win32ui
 from pathlib import Path
 from base_gui import BaseGUI
+
+
+class _ProcessEntry(ctypes.Structure):  # PROCESSENTRY32W
+    _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", wintypes.LONG), ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260)]
+
+
+def _processes():
+    """(parent PID, program name) of every running process."""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.Process32FirstW.argtypes = kernel32.Process32NextW.argtypes = wintypes.HANDLE, ctypes.POINTER(_ProcessEntry)
+    kernel32.CloseHandle.argtypes = wintypes.HANDLE,
+    snapshot = kernel32.CreateToolhelp32Snapshot(2, 0)  # TH32CS_SNAPPROCESS
+    if snapshot in (None, wintypes.HANDLE(-1).value):
+        raise ctypes.WinError(ctypes.get_last_error())
+    found, entry = [], _ProcessEntry(dwSize=ctypes.sizeof(_ProcessEntry))
+    try:
+        more = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
+        while more:
+            found.append((entry.th32ParentProcessID, entry.szExeFile))
+            more = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
+    finally:
+        kernel32.CloseHandle(snapshot)
+    return found
 
 
 class AsmGuard(BaseGUI):
@@ -61,7 +89,8 @@ class AsmGuard(BaseGUI):
     DIRECT = True
     # Starts and works slowly while many window packers share one Windows session.
     LONG_TIMEOUT = 900
-    EXTRA_LONG_TIMEOUT = max(1800, BaseGUI.EXTRA_LONG_TIMEOUT)
+    EXTRA_LONG_TIMEOUT = max(1800, BaseGUI.EXTRA_LONG_TIMEOUT)  # goes on for as long as its UPX is running
+    NO_COMPRESSOR_LIMIT = 600  # its log says "compression" but no UPX runs any more
 
     def __init__(self, yaml_path, main_dir):
         """Initialize ASM Guard wrapper with checkbox states"""
@@ -521,6 +550,13 @@ class AsmGuard(BaseGUI):
             print(f"\n[WARNING] Unknown click_mode: {click_mode}")
             return {}
 
+    def _last_line(self):
+        return next((line.strip() for line in reversed(self._log_text().splitlines()) if line.strip()), "")
+
+    def _compressor_runs(self):
+        """Its last step is a renamed UPX (asmg-compiler.dll, --ultra-brute), a process of its own that needs hours for a large file."""
+        return any(parent == self.process.pid and name.lower().startswith("asmg-compiler") for parent, name in _processes())
+
     def wait_for_protection_complete(self, input_file_path, check_interval=15):
         """
         Wait for the protection process to complete with stability verification.
@@ -549,7 +585,8 @@ class AsmGuard(BaseGUI):
         # Initial buffer to let the packer start creating the new file
         time.sleep(10)
 
-        while time.time() - start_time < timeout:
+        compressing = start_time
+        while time.time() - start_time < timeout or self._compressor_runs():
             elapsed = int(time.time() - start_time)
 
             if protected_path.exists():
@@ -597,9 +634,13 @@ class AsmGuard(BaseGUI):
                 # Its random mutation failed and it gave up after its own repeats. Another start may succeed.
                 self.last_error = "ASM Guard gave up: failed to mutate"
                 break
+            if self._compressor_runs() or "compression process has begun" not in self._last_line():
+                compressing = time.time()
+            elif time.time() - compressing > self.NO_COMPRESSOR_LIMIT:
+                self.last_error = "ASM Guard's own UPX ended without a result (it refuses .NET programs, for example) and ASM Guard waits for ever"
+                break
             time.sleep(check_interval)
 
-        last = [line.strip() for line in self._log_text().splitlines() if line.strip()][-1:]
-        self.last_error = self.last_error or f"ASM Guard did not finish; its last message: {''.join(last)}"
+        self.last_error = self.last_error or f"ASM Guard did not finish; its last message: {self._last_line()}"
         print(f"\n[ERROR] {self.last_error}")
         return None
