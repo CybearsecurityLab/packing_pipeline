@@ -2,11 +2,11 @@
   "metadata": {
     "version": "0.1.0",
     "maintainer": "AKOrojo, Abanisenioluwa Kolawole Orojo, Abanisenioluwa_Oroj1, Banny Orojo, GitLab CI Bot, resbears",
-    "last_updated": "2026-09-13"
+    "last_updated": "2026-12-09"
   },
   "basic_counts": {
     "total_packers": 107,
-    "total_test_cases": 221
+    "total_test_cases": 218
   },
   "interface_types": {
     "gui": {
@@ -15,7 +15,7 @@
     },
     "cli": {
       "packers": 77,
-      "tests": 221
+      "tests": 218
     }
   },
   "tag_distribution": {
@@ -74,14 +74,15 @@
     "Commercial (Trial, preserved via archive.org/Tucows)": 1,
     "Commercial": 2,
     "MIT": 10,
-    "Commercial (discontinued)": 2,
+    "Commercial (discontinued, trial)": 1,
     "Freeware": 34,
     "Commercial (Demo)": 2,
     "Shareware": 3,
     "Commercial (free for personal use)": 1,
     "Freeware (Basic)": 1,
     "Shareware (Demo)": 1,
-    "GPL": 50
+    "GPL": 50,
+    "Commercial (discontinued)": 1
   },
   "tests_per_packer": {
     "obsidium_v1.5.2": 2,
@@ -95,7 +96,7 @@
     "upx_v3.96": 9,
     "upx_v4.2.4": 9,
     "upx_v5.1.0": 15,
-    "amber_v2.0": 6,
+    "amber_v2.0": 3,
     "amber_v3.1": 4,
     "beroexepacker": 7,
     "astral_pe": 2,
@@ -229,7 +230,7 @@
     },
     {
       "packer": "amber_v2.0",
-      "issue_count": 2
+      "issue_count": 5
     },
     {
       "packer": "amber_v3.0",
@@ -238,6 +239,10 @@
     {
       "packer": "amber_v3.1",
       "issue_count": 2
+    },
+    {
+      "packer": "armadillo",
+      "issue_count": 1
     },
     {
       "packer": "beroexepacker",
@@ -349,7 +354,7 @@
     },
     {
       "packer": "UPX_Scrambler_RC1.05",
-      "issue_count": 1
+      "issue_count": 2
     },
     {
       "packer": "UPX_Scrambler_RC1b10",
@@ -561,7 +566,7 @@
     },
     {
       "packer": "zprotect",
-      "issue_count": 2
+      "issue_count": 1
     }
   ]
 }
