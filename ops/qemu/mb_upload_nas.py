@@ -13,27 +13,18 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import pathlib
 import sys
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO))
+from empirical_types import nas_config  # noqa: E402
 LOCAL = pathlib.Path("/data/ember2024/binaries")
-REMOTE = "//10.100.99.29/samples/ember2024_testset/binaries"
 LEDGER = pathlib.Path("/data/ember2024/uploaded.jsonl")
 
 
 def smb():
-    import smbclient
-    for line in (REPO / ".env").read_text().splitlines():
-        if line.startswith("PACKER_NAS_"):
-            k, _, v = line.partition("=")
-            os.environ.setdefault(k.strip(), v.strip())
-    smbclient.register_session("10.100.99.29",
-                               username=os.environ["PACKER_NAS_USERNAME"],
-                               password=os.environ["PACKER_NAS_PASSWORD"],
-                               connection_timeout=60)
-    return smbclient
+    return nas_config.session(connection_timeout=60)
 
 
 def main() -> int:
@@ -42,7 +33,8 @@ def main() -> int:
                     help="delete the local copy once the NAS size is confirmed")
     args = ap.parse_args()
     s = smb()
-    for part in ("//10.100.99.29/samples/ember2024_testset", REMOTE):
+    remote = nas_config.root("ember2024_testset/binaries")
+    for part in (nas_config.root("ember2024_testset"), remote):
         try:
             s.makedirs(part, exist_ok=True)
         except Exception as exc:
@@ -53,7 +45,7 @@ def main() -> int:
     with LEDGER.open("a") as ledger:
         for path in local:
             size = path.stat().st_size
-            target = f"{REMOTE}/{path.name}"
+            target = f"{remote}/{path.name}"
             try:
                 if s.stat(target).st_size == size:
                     skipped += 1

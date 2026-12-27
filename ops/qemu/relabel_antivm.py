@@ -20,7 +20,7 @@ import yaml
 REPO = Path(__file__).resolve().parents[2]
 RT = REPO / "empirical_results/qemu_runtime"
 RUNS_ROOT = Path(os.environ.get("ANTIVM_RUNS_ROOT", "/data/antivm_runs"))
-SUDO_PW = "resbears"
+SUDO_PW = os.environ.get("LABEL_SUDO_PW", "")
 
 CONDITIONS = [
     ("themida_v3.2.4.34_3.2.4.34", "themida", "3.2.4.34"),

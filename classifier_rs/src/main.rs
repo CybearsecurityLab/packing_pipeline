@@ -1,6 +1,8 @@
 mod json;
+mod paged;
 
 use json::{Event, Fields, V};
+use paged::{Paged, Rec, Tiny};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -42,9 +44,9 @@ impl Hasher for Fx {
     }
 }
 
-type B = BuildHasherDefault<Fx>;
-type Map<K, T> = HashMap<K, T, B>;
-type Set<K> = HashSet<K, B>;
+pub type B = BuildHasherDefault<Fx>;
+pub type Map<K, T> = HashMap<K, T, B>;
+pub type Set<K> = HashSet<K, B>;
 
 
 const U: u8 = b'U';
@@ -159,14 +161,14 @@ const F_NF: u8 = 8;
 
 type SKey = (u32, i32, u64);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Ent {
     layer: i32,
     state: u8,
     flags: u8,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 enum Layers {
     #[default]
     Zero,
@@ -222,111 +224,99 @@ impl Layers {
     }
 }
 
-const FEW: usize = 16;
-
-enum Tiny<T: Copy + Eq + std::hash::Hash> {
-    Zero,
-    One(T),
-    Few(Box<Vec<T>>),
-    Lots(Box<Set<T>>),
-}
-
-impl<T: Copy + Eq + std::hash::Hash> Default for Tiny<T> {
-    fn default() -> Self {
-        Tiny::Zero
-    }
-}
-
-impl<T: Copy + Eq + std::hash::Hash> Tiny<T> {
-    #[inline]
-    fn insert(&mut self, v: T) {
-        match self {
-            Tiny::Zero => *self = Tiny::One(v),
-            Tiny::One(x) => {
-                if *x != v {
-                    let first = *x;
-                    *self = Tiny::Few(Box::new(vec![first, v]));
-                }
-            }
-            Tiny::Few(items) => {
-                if !items.contains(&v) {
-                    if items.len() < FEW {
-                        items.push(v);
-                    } else {
-                        let mut set: Set<T> = items.iter().copied().collect();
-                        set.insert(v);
-                        *self = Tiny::Lots(Box::new(set));
-                    }
-                }
-            }
-            Tiny::Lots(set) => {
-                set.insert(v);
-            }
-        }
-    }
-
-    #[inline]
-    fn is_empty(&self) -> bool {
-        matches!(self, Tiny::Zero)
-    }
-
-    #[inline]
-    fn for_each(&self, mut f: impl FnMut(T)) {
-        match self {
-            Tiny::Zero => {}
-            Tiny::One(x) => f(*x),
-            Tiny::Few(items) => items.iter().for_each(|&x| f(x)),
-            Tiny::Lots(set) => set.iter().for_each(|&x| f(x)),
-        }
-    }
-
-    #[inline]
-    fn any(&self, mut f: impl FnMut(T) -> bool) -> bool {
-        match self {
-            Tiny::Zero => false,
-            Tiny::One(x) => f(*x),
-            Tiny::Few(items) => items.iter().any(|&x| f(x)),
-            Tiny::Lots(set) => set.iter().any(|&x| f(x)),
-        }
-    }
-}
-
-#[derive(Default)]
+#[derive(Clone)]
 struct MemRec {
     wl: i32,
     writers: Tiny<u32>,
     layers: Layers,
 }
 
-impl MemRec {
-    fn new() -> Self {
+impl Default for MemRec {
+    fn default() -> Self {
         MemRec { wl: NONE, writers: Tiny::Zero, layers: Layers::Zero }
     }
 }
 
+impl Rec for MemRec {
+    #[inline]
+    fn same(&self, other: &Self) -> bool {
+        self.wl == other.wl
+            && self.layers.as_slice() == other.layers.as_slice()
+            && self.writers.same(&other.writers)
+    }
+}
+
+#[derive(Clone)]
 struct PhysRec {
     wl: i32,
     writers: Tiny<u32>,
     locations: Tiny<SKey>,
 }
 
-impl PhysRec {
-    fn new() -> Self {
+impl Default for PhysRec {
+    fn default() -> Self {
         PhysRec { wl: NONE, writers: Tiny::Zero, locations: Tiny::Zero }
     }
 }
 
+impl Rec for PhysRec {
+    #[inline]
+    fn same(&self, other: &Self) -> bool {
+        self.wl == other.wl
+            && self.writers.same(&other.writers)
+            && self.locations.same(&other.locations)
+    }
+}
+
+#[derive(Clone)]
 struct FileRec {
     layer: i32,
     writers: Tiny<u32>,
     version: u64,
 }
 
+impl Default for FileRec {
+    fn default() -> Self {
+        FileRec { layer: -1, writers: Tiny::Zero, version: 0 }
+    }
+}
+
+impl Rec for FileRec {
+    #[inline]
+    fn same(&self, other: &Self) -> bool {
+        self.layer == other.layer
+            && self.version == other.version
+            && self.writers.same(&other.writers)
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Applied {
+    file: Option<(u32, u64)>,
+    version: u64,
+}
+
+impl Rec for Applied {
+    #[inline]
+    fn same(&self, other: &Self) -> bool {
+        self == other
+    }
+}
+
+type Range = (u64, u64);
+
 #[derive(Default)]
 struct Ctx {
     frame: i64,
-    new_frame: Vec<u64>,
-    resettable: Vec<u64>,
+    new_frame: Vec<Range>,
+    resettable: Vec<Range>,
+}
+
+#[derive(Clone, Copy)]
+struct Span {
+    offset: u64,
+    size: u64,
+    address: Option<u64>,
 }
 
 #[inline]
@@ -347,31 +337,102 @@ fn layer_of(v: i128) -> Res<i32> {
     }
 }
 
-fn ranges(mut addresses: Vec<u64>) -> Vec<(u64, u64)> {
-    addresses.sort_unstable();
-    addresses.dedup();
-    let mut out: Vec<(u64, u64)> = Vec::new();
-    for a in addresses {
-        match out.last_mut() {
-            Some(last) if last.1 + 1 == a => last.1 = a,
-            _ => out.push((a, a)),
+#[inline]
+fn push_range(ranges: &mut Vec<Range>, start: u64, size: u64) {
+    let end = start + (size - 1);
+    if let Some(last) = ranges.last_mut() {
+        if last.1.checked_add(1) == Some(start) {
+            last.1 = end;
+            return;
+        }
+        if end.checked_add(1) == Some(last.0) {
+            last.0 = start;
+            return;
         }
     }
-    out
+    ranges.push((start, end));
+}
+
+fn normalize(ranges: &mut Vec<Range>) {
+    ranges.sort_unstable();
+    ranges.dedup_by(|next, last| {
+        if next.0 <= last.1 || last.1 + 1 == next.0 {
+            last.1 = last.1.max(next.1);
+            true
+        } else {
+            false
+        }
+    });
+}
+
+fn covers(ranges: &[Range], address: u64) -> bool {
+    let at = ranges.partition_point(|r| r.1 < address);
+    at < ranges.len() && ranges[at].0 <= address
+}
+
+fn insert_span(spans: &mut Vec<Span>, span: Span) -> bool {
+    let at = match spans.last() {
+        Some(last) if last.offset > span.offset => {
+            spans.partition_point(|s| s.offset <= span.offset)
+        }
+        _ => spans.len(),
+    };
+    if at > 0 && spans[at - 1].offset + spans[at - 1].size > span.offset {
+        return false;
+    }
+    if at < spans.len() && span.offset + span.size > spans[at].offset {
+        return false;
+    }
+    spans.insert(at, span);
+    true
+}
+
+#[inline]
+fn marked(ent: &Ent) -> bool {
+    ent.flags & F_NF != 0 && (ent.state == R || (ent.state == W && ent.flags & F_RS == 0))
+}
+
+fn mark(
+    rec: &mut MemRec,
+    key: (u32, i32),
+    start: u64,
+    size: u64,
+    ctx: &mut Map<(u32, i32), Ctx>,
+    repacked: &mut Set<SKey>,
+) -> bool {
+    let (ent, existed) = rec.layers.upsert(key.1);
+    let current = if existed { ent.state } else { O };
+    if current == U {
+        ent.state = R;
+        for a in start..=start + (size - 1) {
+            repacked.insert((key.0, key.1, a));
+        }
+    } else if current != R {
+        ent.state = W;
+        ent.flags &= !F_RS;
+    }
+    if ent.flags & F_NF == 0 {
+        ent.flags |= F_NF;
+        push_range(&mut ctx.entry(key).or_default().new_frame, start, size);
+    }
+    existed
 }
 
 #[derive(Default)]
 struct St {
     pid_ids: Map<i64, u32>,
     pid_values: Vec<i64>,
-    mem: Map<(u32, u64), MemRec>,
-    phys: Map<u64, PhysRec>,
-    files: Map<(u32, u64), FileRec>,
+    mem: Paged<MemRec>,
+    phys: Paged<PhysRec>,
+    files: Paged<FileRec>,
     ctx: Map<(u32, i32), Ctx>,
     block_ids: Map<SKey, u32>,
     blocks: Vec<SKey>,
     packer: Vec<bool>,
-    unique: Set<(u32, u64, i64)>,
+    sizes: Vec<u64>,
+    other_sizes: Set<(u32, u64)>,
+    last_frame: Vec<i64>,
+    block_frames: Vec<(u32, u32)>,
     sequence: Vec<u32>,
     frame_written: Map<(u32, i32, i64), Vec<(u64, u64)>>,
     frame_blocks: Map<(u32, i32, i64), u64>,
@@ -382,12 +443,11 @@ struct St {
     root_pid: Option<i64>,
     last_sequence: i128,
     cross_process_activity: bool,
-    mapped_applied: Map<(u32, u64), ((u32, u64), u64)>,
+    mapped_applied: Paged<Applied>,
     file_ids: HashMap<String, u32>,
     file_int_ids: Map<i128, u32>,
-    pks: Vec<Option<u64>>,
-    affected: Vec<SKey>,
-    sources: Vec<u32>,
+    spans: Vec<Span>,
+    layer_scratch: Vec<i32>,
     internal_error: bool,
 }
 
@@ -409,6 +469,8 @@ impl St {
         let id = self.blocks.len() as u32;
         self.blocks.push(key);
         self.packer.push(false);
+        self.sizes.push(u64::MAX);
+        self.last_frame.push(-1);
         self.block_ids.insert(key, id);
         id
     }
@@ -440,186 +502,256 @@ impl St {
         }
     }
 
-    fn physical_keys(&mut self, e: &Event, size: usize) -> Res<()> {
-        self.pks.clear();
-        let spans = match opt(e, "physical_spans") {
-            None | Some(V::Null) => None,
-            Some(V::Arr(items)) => Some(items),
+    fn physical_keys(&mut self, e: &Event, size: u64) -> Res<()> {
+        self.spans.clear();
+        let items = match opt(e, "physical_spans") {
+            None | Some(V::Null) => {
+                let address = match opt(e, "physical_address") {
+                    None | Some(V::Null) => None,
+                    Some(base) => Some(span_u64(number(base)?, size as i128)?),
+                };
+                if size > 0 {
+                    self.spans.push(Span { offset: 0, size, address });
+                }
+                return Ok(());
+            }
+            Some(V::Arr(items)) => items,
             Some(_) => return Err(Stop::Fallback("unsupported physical_spans value")),
         };
-        match spans {
-            None => match opt(e, "physical_address") {
-                None | Some(V::Null) => self.pks.resize(size, None),
-                Some(base) => {
-                    let base = number(base)?;
-                    let base = span_u64(base, size as i128)?;
-                    for offset in 0..size as u64 {
-                        self.pks.push(Some(base + offset));
-                    }
-                }
-            },
-            Some(items) => {
-                self.pks.resize(size, None);
-                for span in items {
-                    if !matches!(span, V::Obj(_)) {
-                        return Err(Stop::Fallback("unsupported physical span value"));
-                    }
-                    let offset = int(req(span, "offset")?)?;
-                    let span_size = int(req(span, "size")?)?;
-                    let address = number(req(span, "address")?)?;
-                    if offset < 0 || span_size <= 0 || offset + span_size > size as i128 {
-                        return Err(Stop::Value("physical span lies outside its event"));
-                    }
-                    let address = span_u64(address, span_size)?;
-                    for relative in 0..span_size as u64 {
-                        let index = offset as usize + relative as usize;
-                        if self.pks[index].is_some() {
-                            return Err(Stop::Value("physical spans overlap"));
-                        }
-                        self.pks[index] = Some(address + relative);
-                    }
-                }
-                if self.pks.iter().any(|v| v.is_none()) {
-                    return Err(Stop::Value("physical spans do not cover the complete event"));
-                }
+        let mut covered = 0;
+        for item in items {
+            if !matches!(item, V::Obj(_)) {
+                return Err(Stop::Fallback("unsupported physical span value"));
             }
+            let offset = int(req(item, "offset")?)?;
+            let span_size = int(req(item, "size")?)?;
+            let address = number(req(item, "address")?)?;
+            if offset < 0 || span_size <= 0 || offset + span_size > size as i128 {
+                return Err(Stop::Value("physical span lies outside its event"));
+            }
+            let address = Some(span_u64(address, span_size)?);
+            let span = Span { offset: offset as u64, size: span_size as u64, address };
+            if !insert_span(&mut self.spans, span) {
+                return Err(Stop::Value("physical spans overlap"));
+            }
+            covered += span.size;
+        }
+        if covered != size {
+            return Err(Stop::Value("physical spans do not cover the complete event"));
         }
         Ok(())
     }
 
-    fn invalidated_physical_keys(&mut self, e: &Event, size: usize) -> Res<()> {
-        self.pks.clear();
-        self.pks.resize(size, None);
-        let items = match opt(e, "invalidated_physical_spans") {
-            None => return Ok(()),
+    fn invalidated_physical_keys(&mut self, e: &Event, size: u64) -> Res<()> {
+        self.spans.clear();
+        let items: &[V] = match opt(e, "invalidated_physical_spans") {
+            None => &[],
             Some(V::Arr(items)) => items,
             Some(_) => return Err(Stop::Fallback("unsupported invalidated_physical_spans value")),
         };
-        for span in items {
-            if !matches!(span, V::Obj(_)) {
+        for item in items {
+            if !matches!(item, V::Obj(_)) {
                 return Err(Stop::Fallback("unsupported invalidated physical span value"));
             }
-            let offset = int(req(span, "offset")?)?;
-            let span_size = int(req(span, "size")?)?;
-            let address = number(req(span, "address")?)?;
+            let offset = int(req(item, "offset")?)?;
+            let span_size = int(req(item, "size")?)?;
+            let address = number(req(item, "address")?)?;
             if offset < 0 || span_size <= 0 || offset + span_size > size as i128 {
                 return Err(Stop::Value("invalidated physical span lies outside its event"));
             }
-            let address = span_u64(address, span_size)?;
-            for relative in 0..span_size as u64 {
-                let index = offset as usize + relative as usize;
-                if self.pks[index].is_some() {
-                    return Err(Stop::Value("invalidated physical spans overlap"));
-                }
-                self.pks[index] = Some(address + relative);
+            let address = Some(span_u64(address, span_size)?);
+            let span = Span { offset: offset as u64, size: span_size as u64, address };
+            if !insert_span(&mut self.spans, span) {
+                return Err(Stop::Value("invalidated physical spans overlap"));
             }
         }
+        let mut full = Vec::with_capacity(2 * self.spans.len() + 1);
+        let mut next = 0;
+        for &span in &self.spans {
+            if span.offset > next {
+                full.push(Span { offset: next, size: span.offset - next, address: None });
+            }
+            full.push(span);
+            next = span.offset + span.size;
+        }
+        if next < size {
+            full.push(Span { offset: next, size: size - next, address: None });
+        }
+        self.spans = full;
         Ok(())
     }
 
-    fn mark_written(&mut self, key: SKey, invalidation: bool) {
-        let rec = self.mem.entry((key.0, key.2)).or_insert_with(MemRec::new);
-        let (ent, existed) = rec.layers.upsert(key.1);
-        if invalidation && !existed {
-            self.internal_error = true;
-        }
-        let current = if existed { ent.state } else { O };
-        if current == U {
-            ent.state = R;
-            self.repacked.insert(key);
-        } else if current != R {
-            ent.state = W;
-            ent.flags &= !F_RS;
-        }
-        if ent.flags & F_NF == 0 {
-            ent.flags |= F_NF;
-            self.ctx.entry((key.0, key.1)).or_default().new_frame.push(key.2);
-        }
+    fn mark_locations(&mut self, locations: &Tiny<SKey>, physical: u64, size: u64, invalidation: bool) {
+        let St { mem, ctx, repacked, internal_error, .. } = self;
+        locations.for_each(|(pid, layer, delta)| {
+            let mut address = physical.wrapping_add(delta);
+            let mut left = size;
+            while left > 0 {
+                let (run, rec) = mem.at(pid, address);
+                let run = run.min(left);
+                if !rec.and_then(|r| r.layers.find(layer)).map_or(false, marked) {
+                    mem.update(pid, address, run, true, |start, len, rec| {
+                        if !mark(rec, (pid, layer), start, len, ctx, repacked) && invalidation {
+                            *internal_error = true;
+                        }
+                    });
+                }
+                address = address.wrapping_add(run);
+                left -= run;
+            }
+        });
     }
 
-    fn record_written_byte(
+    fn record_written(
         &mut self,
         target_pid: u32,
-        address: u64,
-        physical_key: Option<u64>,
+        base: u64,
+        offset: u64,
+        size: u64,
         source_layer: i32,
-        sources: &[u32],
+        sources: &Tiny<u32>,
     ) {
-        for &s in sources {
-            let source_pid = self.blocks[s as usize].0;
+        if size == 0 {
+            return;
+        }
+        let (blocks, interactions) = (&self.blocks, &mut self.interactions);
+        sources.for_each(|s| {
+            let source_pid = blocks[s as usize].0;
             if source_pid != target_pid {
-                self.interactions.insert((source_pid, target_pid));
+                interactions.insert((source_pid, target_pid));
+            }
+        });
+        let mut at = self.spans.partition_point(|s| s.offset + s.size <= offset);
+        let end = offset + size;
+        let mut position = offset;
+        while position < end {
+            let span = self.spans[at];
+            at += 1;
+            let stop = end.min(span.offset + span.size);
+            while position < stop {
+                let physical = span.address.map(|p| p + (position - span.offset));
+                let done =
+                    self.record_run(target_pid, base + position, physical, stop - position, source_layer, sources);
+                position += done;
             }
         }
-        let mut affected = std::mem::take(&mut self.affected);
-        affected.clear();
-        let rec = self.mem.entry((target_pid, address)).or_insert_with(MemRec::new);
-        let mut highest = or_minus_one(rec.wl);
-        if let Some(pk) = physical_key {
-            if let Some(p) = self.phys.get(&pk) {
-                let physical_layer = or_minus_one(p.wl);
-                if physical_layer > highest {
-                    highest = physical_layer;
-                }
-            }
-        }
-        if source_layer > highest {
-            highest = source_layer;
-        }
-        rec.wl = highest;
-        for &s in sources {
-            rec.writers.insert(s);
-        }
-        affected.extend(rec.layers.as_slice().iter().map(|e| (target_pid, e.layer, address)));
-        affected.push((target_pid, highest + 1, address));
-        if let Some(pk) = physical_key {
-            let p = self.phys.entry(pk).or_insert_with(PhysRec::new);
-            p.wl = highest;
-            for &s in sources {
-                p.writers.insert(s);
-            }
-            p.locations.for_each(|k| affected.push(k));
-        }
-        for &key in &affected {
-            self.mark_written(key, false);
-        }
-        self.affected = affected;
     }
 
-    fn executed_at(&self, key: SKey) -> bool {
-        self.mem.get(&(key.0, key.2)).map_or(false, |rec| {
-            rec.layers.as_slice().iter().any(|e| e.layer == key.1 && e.flags & F_EXEC != 0)
-        })
+    fn record_run(
+        &mut self,
+        pid: u32,
+        address: u64,
+        physical: Option<u64>,
+        limit: u64,
+        source_layer: i32,
+        sources: &Tiny<u32>,
+    ) -> u64 {
+        let (mut run, rec) = self.mem.at(pid, address);
+        run = run.min(limit);
+        let mut highest = source_layer.max(rec.map_or(-1, |r| or_minus_one(r.wl)));
+        let mut locations = Tiny::Zero;
+        if let Some(pk) = physical {
+            let (physical_run, p) = self.phys.at(0, pk);
+            run = run.min(physical_run);
+            if let Some(p) = p {
+                highest = highest.max(or_minus_one(p.wl));
+                locations = p.locations.clone();
+            }
+            let settled = p.map_or(false, |p| p.wl == highest && p.writers.contains_all(sources));
+            if !settled {
+                self.phys.update(0, pk, run, true, |_, _, p| {
+                    p.wl = highest;
+                    p.writers.union(sources);
+                });
+            }
+        }
+        let settled = rec.map_or(false, |r| {
+            r.wl == highest
+                && r.layers.find(highest + 1).is_some()
+                && r.layers.as_slice().iter().all(marked)
+                && r.writers.contains_all(sources)
+        });
+        if !settled {
+            let St { mem, ctx, repacked, layer_scratch, .. } = self;
+            mem.update(pid, address, run, true, |start, len, rec| {
+                rec.wl = highest;
+                rec.writers.union(sources);
+                layer_scratch.clear();
+                layer_scratch.extend(rec.layers.as_slice().iter().map(|e| e.layer));
+                layer_scratch.push(highest + 1);
+                for &layer in layer_scratch.iter() {
+                    mark(rec, (pid, layer), start, len, ctx, repacked);
+                }
+            });
+        }
+        if let Some(pk) = physical {
+            self.mark_locations(&locations, pk, run, false);
+        }
+        run
     }
 
-    fn invalidate_byte(&mut self, target_pid: u32, address: u64, physical_key: Option<u64>, source: Option<u32>) {
-        let mut affected = std::mem::take(&mut self.affected);
-        affected.clear();
-        if let Some(rec) = self.mem.get(&(target_pid, address)) {
-            affected.extend(rec.layers.as_slice().iter().map(|e| (target_pid, e.layer, address)));
+    fn invalidate_run(
+        &mut self,
+        pid: u32,
+        address: u64,
+        physical: Option<u64>,
+        limit: u64,
+        source: Option<(u32, i32)>,
+    ) -> u64 {
+        let (mut run, rec) = self.mem.at(pid, address);
+        run = run.min(limit);
+        let mut packs = false;
+        let known = rec.is_some();
+        if let (Some(rec), Some((_, source_layer))) = (rec, source) {
+            packs = rec.layers.as_slice().iter().any(|e| e.flags & F_EXEC != 0 && e.layer != source_layer);
         }
-        if let Some(pk) = physical_key {
-            if let Some(p) = self.phys.get(&pk) {
-                p.locations.for_each(|k| affected.push(k));
-            }
-        }
-        let source_layer = source.map(|s| self.blocks[s as usize].1);
-        for &key in &affected {
-            self.mark_written(key, true);
-            if let (Some(s), Some(sl)) = (source, source_layer) {
-                if key.1 != sl && self.executed_at(key) {
-                    self.packer[s as usize] = true;
+        if let Some(pk) = physical {
+            let (physical_run, p) = self.phys.at(0, pk);
+            run = run.min(physical_run);
+            if let Some(p) = p {
+                let locations = p.locations.clone();
+                self.mark_locations(&locations, pk, run, true);
+                if let Some((_, source_layer)) = source {
+                    let mem = &mut self.mem;
+                    locations.for_each(|(other, layer, delta)| {
+                        if layer == source_layer || packs {
+                            return;
+                        }
+                        let mut a = pk.wrapping_add(delta);
+                        let mut left = run;
+                        while left > 0 {
+                            let (n, rec) = mem.at(other, a);
+                            if rec.and_then(|r| r.layers.find(layer)).map_or(false, |e| e.flags & F_EXEC != 0) {
+                                packs = true;
+                                return;
+                            }
+                            let n = n.min(left);
+                            a = a.wrapping_add(n);
+                            left -= n;
+                        }
+                    });
                 }
+                self.phys.update(0, pk, run, false, |_, _, p| *p = PhysRec::default());
             }
         }
-        self.affected = affected;
-        if let Some(rec) = self.mem.get_mut(&(target_pid, address)) {
-            rec.wl = NONE;
-            rec.writers = Tiny::Zero;
+        if known {
+            let St { mem, ctx, repacked, layer_scratch, .. } = self;
+            mem.update(pid, address, run, false, |start, len, rec| {
+                layer_scratch.clear();
+                layer_scratch.extend(rec.layers.as_slice().iter().map(|e| e.layer));
+                for &layer in layer_scratch.iter() {
+                    mark(rec, (pid, layer), start, len, ctx, repacked);
+                }
+                rec.wl = NONE;
+                rec.writers = Tiny::Zero;
+            });
         }
-        if let Some(pk) = physical_key {
-            self.phys.remove(&pk);
+        if packs {
+            if let Some((s, _)) = source {
+                self.packer[s as usize] = true;
+            }
         }
+        run
     }
 
     fn event(&mut self, e: &Event) -> Res<()> {
@@ -692,24 +824,18 @@ impl St {
             let file_offset = number(req(e, "file_offset")?)?;
             let size = event_size(e)?;
             let file_offset = span_u64(file_offset, size)?;
-            for offset in 0..size as u64 {
-                let rec = self
-                    .files
-                    .entry((file_id, file_offset + offset))
-                    .or_insert_with(|| FileRec { layer: -1, writers: Tiny::Zero, version: 0 });
-                if source_layer > rec.layer {
-                    rec.layer = source_layer;
-                }
+            self.files.update(file_id, file_offset, size as u64, true, |_, _, rec| {
+                rec.layer = rec.layer.max(source_layer);
                 rec.writers.insert(source);
                 rec.version += 1;
-            }
+            });
             return Ok(());
         }
         let address = number(req(e, "address")?)?;
         let size = event_size(e)?;
         self.threads.insert((pid, tid));
         let address = span_u64(address, size)?;
-        let n = size as usize;
+        let n = size as u64;
 
         if kind == "invalidate" || kind == "unmap" || kind == "free" {
             let target_pid = match opt(e, "target_pid") {
@@ -721,11 +847,21 @@ impl St {
             };
             let source = self.last_block.get(&(pid, tid)).copied();
             self.invalidated_physical_keys(e, n)?;
-            let pks = std::mem::take(&mut self.pks);
-            for offset in 0..n {
-                self.invalidate_byte(target_pid, address + offset as u64, pks[offset], source);
+            let source = source.map(|s| (s, self.blocks[s as usize].1));
+            let spans = std::mem::take(&mut self.spans);
+            for span in &spans {
+                let mut done = 0;
+                while done < span.size {
+                    done += self.invalidate_run(
+                        target_pid,
+                        address + (span.offset + done),
+                        span.address.map(|p| p + done),
+                        span.size - done,
+                        source,
+                    );
+                }
             }
-            self.pks = pks;
+            self.spans = spans;
             return Ok(());
         }
 
@@ -742,22 +878,16 @@ impl St {
             let file_id = self.file_key(req(e, "file_id")?)?;
             let file_offset = number(req(e, "file_offset")?)?;
             let file_offset = span_u64(file_offset, size)?;
-            let pks = std::mem::take(&mut self.pks);
-            let mut sources = std::mem::take(&mut self.sources);
-            for offset in 0..n {
-                let file_key = (file_id, file_offset + offset as u64);
-                let layer = match self.files.get(&file_key) {
-                    Some(rec) => {
-                        sources.clear();
-                        rec.writers.for_each(|s| sources.push(s));
-                        rec.layer
-                    }
-                    None => continue,
-                };
-                self.record_written_byte(target_pid, address + offset as u64, pks[offset], layer, &sources);
+            let mut offset = 0;
+            while offset < n {
+                let (run, rec) = self.files.at(file_id, file_offset + offset);
+                let run = run.min(n - offset);
+                if let Some(rec) = rec.filter(|r| !r.writers.is_empty()) {
+                    let (layer, sources) = (rec.layer, rec.writers.clone());
+                    self.record_written(target_pid, address, offset, run, layer, &sources);
+                }
+                offset += run;
             }
-            self.sources = sources;
-            self.pks = pks;
             return Ok(());
         }
 
@@ -774,66 +904,65 @@ impl St {
                 None => source.map_or(0, |s| self.blocks[s as usize].1),
                 Some(v) => layer_of(int(v)?)?,
             };
-            let sources: Vec<u32> = source.into_iter().collect();
-            let pks = std::mem::take(&mut self.pks);
-            for offset in 0..n {
-                self.record_written_byte(target_pid, address + offset as u64, pks[offset], source_layer, &sources);
-            }
-            self.pks = pks;
+            let sources = source.map_or(Tiny::Zero, Tiny::One);
+            self.record_written(target_pid, address, 0, n, source_layer, &sources);
             return Ok(());
         }
 
-        let pks = std::mem::take(&mut self.pks);
-        let result = self.exec(e, pid, tid, address, size, &pks);
-        self.pks = pks;
-        result
+        self.exec(e, pid, tid, address, size)
     }
 
-    fn exec(&mut self, e: &Event, pid: u32, tid: i64, address: u64, size: i128, pks: &[Option<u64>]) -> Res<()> {
-        let n = size as usize;
+    fn exec(&mut self, e: &Event, pid: u32, tid: i64, address: u64, size: i128) -> Res<()> {
+        let n = size as u64;
         match opt(e, "file_id") {
             None | Some(V::Null) => {}
             Some(fid) => {
                 let file_id = self.file_key(fid)?;
                 let file_offset = number(req(e, "file_offset")?)?;
                 let file_offset = span_u64(file_offset, size)?;
-                let mut sources = std::mem::take(&mut self.sources);
-                for offset in 0..n {
-                    let file_key = (file_id, file_offset + offset as u64);
-                    let (layer, version) = match self.files.get(&file_key) {
-                        Some(rec) => {
-                            sources.clear();
-                            rec.writers.for_each(|s| sources.push(s));
-                            (rec.layer, rec.version)
+                let mut offset = 0;
+                while offset < n {
+                    let (run, rec) = self.files.at(file_id, file_offset + offset);
+                    let mut run = run.min(n - offset);
+                    if let Some(rec) = rec.filter(|r| !r.writers.is_empty()) {
+                        let start = address + offset;
+                        let applied = Applied {
+                            file: Some((file_id, (file_offset + offset).wrapping_sub(start))),
+                            version: rec.version,
+                        };
+                        let (known_run, known) = self.mapped_applied.at(pid, start);
+                        run = run.min(known_run);
+                        if known != Some(&applied) {
+                            let (layer, sources) = (rec.layer, rec.writers.clone());
+                            self.mapped_applied.update(pid, start, run, true, |_, _, r| *r = applied);
+                            self.record_written(pid, address, offset, run, layer, &sources);
                         }
-                        None => continue,
-                    };
-                    let applied = (file_key, version);
-                    let memory_key = (pid, address + offset as u64);
-                    if self.mapped_applied.get(&memory_key) != Some(&applied) {
-                        self.mapped_applied.insert(memory_key, applied);
-                        self.record_written_byte(pid, address + offset as u64, pks[offset], layer, &sources);
                     }
+                    offset += run;
                 }
-                self.sources = sources;
             }
         }
         let mut layer: i32 = 0;
         {
-            let blocks = &self.blocks;
-            for offset in 0..n {
-                let virt = self.mem.get(&(pid, address + offset as u64)).map_or(-1, |r| or_minus_one(r.wl));
-                let mut phys = -1;
-                if let Some(pk) = pks[offset] {
-                    if let Some(p) = self.phys.get(&pk) {
-                        if p.writers.any(|s| blocks[s as usize].0 != pid) {
-                            phys = or_minus_one(p.wl);
+            let St { mem, phys, blocks, spans, .. } = self;
+            let mut offset = 0;
+            while offset < n {
+                let (run, rec) = mem.at(pid, address + offset);
+                layer = layer.max(rec.map_or(-1, |r| or_minus_one(r.wl)) + 1);
+                offset += run.min(n - offset);
+            }
+            for span in spans.iter() {
+                let Some(base) = span.address else { continue };
+                let mut done = 0;
+                while done < span.size {
+                    let (run, rec) = phys.at(0, base + done);
+                    if let Some(p) = rec {
+                        let byte_layer = or_minus_one(p.wl) + 1;
+                        if byte_layer > layer && p.writers.any(|s| blocks[s as usize].0 != pid) {
+                            layer = byte_layer;
                         }
                     }
-                }
-                let byte_layer = virt.max(phys) + 1;
-                if offset == 0 || byte_layer > layer {
-                    layer = byte_layer;
+                    done += run.min(span.size - done);
                 }
             }
         }
@@ -842,90 +971,125 @@ impl St {
         }
         let layer_key = (pid, layer);
         let mut starts_frame = false;
-        for offset in 0..n {
-            if let Some(rec) = self.mem.get(&(pid, address + offset as u64)) {
-                if let Some(ent) = rec.layers.find(layer) {
-                    if (ent.state == W || ent.state == R) && ent.flags & F_NF != 0 {
-                        starts_frame = true;
-                        break;
-                    }
-                }
+        let mut offset = 0;
+        while offset < n && !starts_frame {
+            let (run, rec) = self.mem.at(pid, address + offset);
+            if let Some(ent) = rec.and_then(|r| r.layers.find(layer)) {
+                starts_frame = (ent.state == W || ent.state == R) && ent.flags & F_NF != 0;
             }
+            offset += run.min(n - offset);
         }
         if starts_frame {
             let ctx = self.ctx.entry(layer_key).or_default();
             ctx.frame += 1;
             let number = ctx.frame;
-            let written = std::mem::take(&mut ctx.new_frame);
+            let mut written = std::mem::take(&mut ctx.new_frame);
             let mut resettable = std::mem::take(&mut ctx.resettable);
-            for &a in &written {
-                if let Some(ent) = self.mem.get_mut(&(pid, a)).and_then(|r| r.layers.find_mut(layer)) {
-                    ent.flags &= !F_NF;
-                }
+            normalize(&mut written);
+            written.shrink_to_fit();
+            for &(start, last) in &written {
+                self.mem.update(pid, start, last - start + 1, false, |_, _, rec| {
+                    if let Some(ent) = rec.layers.find_mut(layer) {
+                        ent.flags &= !F_NF;
+                    }
+                });
             }
-            for &a in &resettable {
-                if let Some(ent) = self.mem.get_mut(&(pid, a)).and_then(|r| r.layers.find_mut(layer)) {
-                    ent.flags &= !F_LISTED;
-                    if ent.flags & F_RS != 0 {
-                        ent.flags &= !F_RS;
-                        if ent.state == U || ent.state == R {
-                            ent.state = W;
-                        } else if ent.state == X {
-                            ent.state = O;
+            for &(start, last) in &resettable {
+                self.mem.update(pid, start, last - start + 1, false, |_, _, rec| {
+                    if let Some(ent) = rec.layers.find_mut(layer) {
+                        ent.flags &= !F_LISTED;
+                        if ent.flags & F_RS != 0 {
+                            ent.flags &= !F_RS;
+                            if ent.state == U || ent.state == R {
+                                ent.state = W;
+                            } else if ent.state == X {
+                                ent.state = O;
+                            }
                         }
                     }
-                }
+                });
             }
             resettable.clear();
             self.ctx.get_mut(&layer_key).unwrap().resettable = resettable;
-            self.frame_written.insert((pid, layer, number), ranges(written));
+            self.frame_written.insert((pid, layer, number), written);
         }
         let frame = self.ctx.get(&layer_key).map_or(0, |c| c.frame);
+        let small_frame =
+            u32::try_from(frame).map_err(|_| Stop::Fallback("frame number outside the supported range"))?;
         let block = self.block((pid, layer, address));
-        self.unique.insert((block, size as u64, frame));
+        let known = &mut self.sizes[block as usize];
+        if *known == u64::MAX {
+            *known = n;
+        } else if *known != n {
+            self.other_sizes.insert((block, n));
+        }
+        if self.last_frame[block as usize] != frame {
+            self.last_frame[block as usize] = frame;
+            self.block_frames.push((block, small_frame));
+        }
         if self.sequence.last() != Some(&block) {
             self.sequence.push(block);
         }
         self.last_block.insert((pid, tid), block);
         *self.frame_blocks.entry((pid, layer, frame)).or_insert(0) += 1;
-        let ctx = self.ctx.entry(layer_key).or_default();
-        let blocks = &self.blocks;
-        let packer = &mut self.packer;
-        let interactions = &mut self.interactions;
-        for offset in 0..n {
-            let a = address + offset as u64;
-            let physical_key = pks[offset];
-            let rec = self.mem.entry((pid, a)).or_insert_with(MemRec::new);
-            rec.writers.for_each(|s| {
-                let source_pid = blocks[s as usize].0;
-                if source_pid != pid {
-                    interactions.insert((source_pid, pid));
+        let St { mem, phys, ctx, blocks, packer, interactions, spans, .. } = self;
+        let ctx = ctx.entry(layer_key).or_default();
+        for span in spans.iter() {
+            let mut done = 0;
+            while done < span.size {
+                let a = address + (span.offset + done);
+                let physical = span.address.map(|p| p + done);
+                let (run, rec) = mem.at(pid, a);
+                let mut run = run.min(span.size - done);
+                let mut cross = false;
+                if let Some(pk) = physical {
+                    let location = (pid, layer, a.wrapping_sub(pk));
+                    let (physical_run, p) = phys.at(0, pk);
+                    run = run.min(physical_run);
+                    if let Some(p) = p {
+                        p.writers.for_each(|s| {
+                            let source_pid = blocks[s as usize].0;
+                            if source_pid != pid {
+                                cross = true;
+                                interactions.insert((source_pid, pid));
+                                packer[s as usize] = true;
+                            }
+                        });
+                    }
+                    if !p.map_or(false, |p| p.locations.contains(location)) {
+                        phys.update(0, pk, run, true, |_, _, p| p.locations.insert(location));
+                    }
                 }
-                packer[s as usize] = true;
-            });
-            let mut cross = false;
-            if let Some(pk) = physical_key {
-                if let Some(p) = self.phys.get(&pk) {
-                    p.writers.for_each(|s| {
+                let mut value = if cross { U } else { X };
+                let mut settled = false;
+                if let Some(rec) = rec {
+                    rec.writers.for_each(|s| {
                         let source_pid = blocks[s as usize].0;
                         if source_pid != pid {
-                            cross = true;
                             interactions.insert((source_pid, pid));
-                            packer[s as usize] = true;
+                        }
+                        packer[s as usize] = true;
+                    });
+                    if rec.wl != NONE {
+                        value = U;
+                    }
+                    settled = rec.layers.find(layer).map_or(false, |ent| {
+                        const ALL: u8 = F_EXEC | F_RS | F_LISTED;
+                        ent.state == value && ent.flags & ALL == ALL
+                    });
+                }
+                if !settled {
+                    mem.update(pid, a, run, true, |start, len, rec| {
+                        let (ent, _) = rec.layers.upsert(layer);
+                        ent.state = value;
+                        ent.flags |= F_EXEC | F_RS;
+                        if ent.flags & F_LISTED == 0 {
+                            ent.flags |= F_LISTED;
+                            push_range(&mut ctx.resettable, start, len);
                         }
                     });
                 }
-            }
-            let value = if rec.wl != NONE || cross { U } else { X };
-            let (ent, _) = rec.layers.upsert(layer);
-            ent.state = value;
-            ent.flags |= F_EXEC | F_RS;
-            if ent.flags & F_LISTED == 0 {
-                ent.flags |= F_LISTED;
-                ctx.resettable.push(a);
-            }
-            if let Some(pk) = physical_key {
-                self.phys.entry(pk).or_insert_with(PhysRec::new).locations.insert((pid, layer, a));
+                done += run;
             }
         }
         Ok(())
@@ -997,24 +1161,29 @@ impl St {
             });
             candidate[id] = !too_close;
         }
-        let mut candidate_lists: Map<(u32, i32), Vec<u64>> = Map::default();
-        let mut candidate_frames: Set<(u32, i32, i64)> = Set::default();
-        for &(block, size, frame) in &self.unique {
+        let mut candidate_lists: Map<(u32, i32), Vec<Range>> = Map::default();
+        let first_sizes = self.sizes.iter().enumerate().map(|(id, &size)| (id as u32, size));
+        for (block, size) in first_sizes.chain(self.other_sizes.iter().copied()) {
             if !candidate[block as usize] {
                 continue;
             }
             let (pid, layer, address) = self.blocks[block as usize];
             let list = candidate_lists.entry((pid, layer)).or_default();
-            for byte in address..address + size {
-                list.push(byte);
+            if size > 0 {
+                list.push((address, address + (size - 1)));
             }
-            candidate_frames.insert((pid, layer, frame));
+        }
+        let mut candidate_frames: Set<(u32, i32, i64)> = Set::default();
+        for &(block, frame) in &self.block_frames {
+            if candidate[block as usize] {
+                let (pid, layer, _) = self.blocks[block as usize];
+                candidate_frames.insert((pid, layer, frame as i64));
+            }
         }
         let mut total_candidate: u64 = 0;
         for list in candidate_lists.values_mut() {
-            list.sort_unstable();
-            list.dedup();
-            total_candidate += list.len() as u64;
+            normalize(list);
+            total_candidate += list.iter().map(|r| r.1 - r.0 + 1).sum::<u64>();
         }
 
         let mut relevant_count: u64 = 0;
@@ -1107,12 +1276,12 @@ impl St {
             }
             let mut region_of: Vec<u32> = Vec::with_capacity(bytes.len());
             let mut region_len: Vec<u64> = Vec::new();
-            for (i, &b) in bytes.iter().enumerate() {
-                if i == 0 || b - bytes[i - 1] > 10 * 4096 {
+            for (i, &(start, last)) in bytes.iter().enumerate() {
+                if i == 0 || start - bytes[i - 1].1 > 10 * 4096 {
                     region_len.push(0);
                 }
                 let r = region_len.len() - 1;
-                region_len[r] += 1;
+                region_len[r] += last - start + 1;
                 region_of.push(r as u32);
             }
             let count = region_len.len();
@@ -1123,8 +1292,8 @@ impl St {
                 continue;
             };
             for &(start, last) in written {
-                let mut idx = bytes.partition_point(|&b| b < start);
-                while idx < bytes.len() && bytes[idx] <= last {
+                let mut idx = bytes.partition_point(|r| r.1 < start);
+                while idx < bytes.len() && bytes[idx].0 <= last {
                     let r = reg.region_of[idx] as usize;
                     match reg.first[r] {
                         None => reg.first[r] = Some(frame),
@@ -1145,7 +1314,8 @@ impl St {
         }
 
         let mut executed_pages: Set<(u32, i32, u64)> = Set::default();
-        for &(block, size, _) in &self.unique {
+        let first_sizes = self.sizes.iter().enumerate().map(|(id, &size)| (id as u32, size));
+        for (block, size) in first_sizes.chain(self.other_sizes.iter().copied()) {
             let (pid, layer, address) = self.blocks[block as usize];
             let low = (address as i128) >> 12;
             let high = (address as i128 + size as i128 - 1) >> 12;
@@ -1185,7 +1355,7 @@ impl St {
         let repacked_candidate = self
             .repacked
             .iter()
-            .filter(|k| candidate_lists.get(&(k.0, k.1)).map_or(false, |v| v.binary_search(&k.2).is_ok()))
+            .filter(|k| candidate_lists.get(&(k.0, k.1)).map_or(false, |v| covers(v, k.2)))
             .count();
         let threads = self.threads.iter().filter(|(p, _)| relevant[*p as usize]).count();
         let layers = if relevant_count > 0 { relevant_max_layer + 1 } else { 0 };
@@ -1279,7 +1449,11 @@ struct TraceReader {
 
 impl TraceReader {
     fn open(path: &str) -> std::io::Result<Self> {
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+        if std::fs::metadata(path)?.file_type().is_fifo() {
+            let file = File::open(path)?;
+            return Ok(TraceReader { path: path.to_string(), file, direct: false, buf: AlignedBuf::new(DIRECT_CHUNK), start: 0, end: 0, offset: 0 });
+        }
         let (file, direct) = match std::fs::OpenOptions::new().read(true).custom_flags(O_DIRECT).open(path) {
             Ok(f) => (f, true),
             Err(_) => (File::open(path)?, false),

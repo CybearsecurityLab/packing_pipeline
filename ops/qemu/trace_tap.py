@@ -7,6 +7,9 @@ sample_start / stop-marker flags, and at EOF the raw SHA-256 and the final summa
 event). The raw stream is never stored, so the trace cap applies to the compressed
 size, and the hash matches what an uncompressed trace.jsonl would have had.
 
+events_sha256 ends at the stop marker. What follows (notes on unrelated processes and the
+summary's whole-machine counters) depends on how fast the host then stops the guest.
+
     trace_tap.py FIFO OUTPUT.zst STATUS.json
 """
 
@@ -15,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import select
 import subprocess
 import sys
 import time
@@ -57,12 +61,21 @@ class Tap:
         self.started = False
         self.stopped = False
         self.digest = hashlib.sha256()
+        self.events = hashlib.sha256()
+        self.events_ended = False
+        self.last_line = b""
         self.carry = b""
         self.tail = bytearray()
         self.published = 0.0
+        self.unpublished = False
 
     def feed(self, data: bytes) -> None:
+        self.unpublished = True
         self.digest.update(data)
+        held = self.last_line + data
+        start = held.rfind(b"\n", 0, max(len(held) - 1, 0)) + 1
+        self.hash_events(held[:start])
+        self.last_line = held[start:]
         window = self.carry + data
         end = self.raw + len(data)
         wrote = fresh_marker(window, WRITE, len(self.carry))
@@ -80,16 +93,30 @@ class Tap:
         if len(self.tail) > 2 * TAIL:
             del self.tail[:-TAIL]
 
+    def hash_events(self, lines: bytes) -> None:
+        if self.events_ended:
+            return
+        stop = lines.find(STOP)
+        if stop >= 0:
+            self.events_ended = True
+            lines = lines[:lines.index(b"\n", stop) + 1]
+        self.events.update(lines)
+
     def publish(self, final: bool = False) -> None:
         now = time.monotonic()
         if not final and now - self.published < STATUS_EVERY:
             return
         self.published = now
+        self.unpublished = False
         state = {"raw_bytes": self.raw, "last_activity_raw": self.last_activity,
                  "last_write_raw": self.last_write, "sample_start": self.started,
                  "stop_marker": self.stopped, "complete": final}
         if final:
             state["sha256"] = self.digest.hexdigest()
+            if b'"event":"summary"' not in self.last_line:
+                self.hash_events(self.last_line + b"\n" * (not self.last_line.endswith(b"\n")))
+                self.last_line = b""
+            state["events_sha256"] = self.events.hexdigest()
             state["summary"] = last_summary(bytes(self.tail[-TAIL:]))
         tmp = self.status.with_suffix(".tmp")
         tmp.write_text(json.dumps(state), encoding="utf-8")
@@ -105,6 +132,9 @@ def main(argv: list[str]) -> int:
                                 stdout=sink)
         with fifo.open("rb", buffering=0) as source:
             while True:
+                if tap.unpublished and not select.select([source], [], [], STATUS_EVERY)[0]:
+                    tap.publish()
+                    continue
                 data = source.read(CHUNK)
                 if not data:
                     break

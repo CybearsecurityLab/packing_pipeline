@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Empirically label EVERY packer family+version in the NAS (one representative
 testcase per family_version -- the Type is invariant across a family+version's
-testcases).  Resumable; commits+pushes each label.  Sample-fallback: if the chosen
+testcases).  Resumable; commits each label, never pushes.  Sample-fallback: if the chosen
 payloads do not yield a consensus Type (a sample that evades/crashes/doesn't
 unpack), it retries with DIFFERENT samples before recording an UNRESOLVED reason.
 
@@ -27,8 +27,12 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO))
+from empirical_types import nas_config  # noqa: E402
+sys.path.insert(0, str(REPO / "ops/qemu"))
+from pe_header import pe_launchability  # noqa: E402
 RT = REPO / "empirical_results/qemu_runtime"
-SUDO_PW = "resbears"
+SUDO_PW = os.environ.get("LABEL_SUDO_PW", "")
 MAX_SAMPLE_ATTEMPTS = int(os.environ.get("LABEL_MAX_ATTEMPTS", "4"))
 REPS = 3
 MIN_MEANINGFUL_EXEC = 50_000
@@ -67,15 +71,7 @@ def sh(cmd, **kw):
 
 
 def _session():
-    import smbclient
-    for line in (REPO / ".env").read_text().splitlines():
-        if line.startswith("PACKER_NAS_"):
-            k, _, v = line.partition("=")
-            os.environ.setdefault(k.strip(), v.strip())
-    smbclient.register_session("10.100.99.29",
-                               username=os.environ["PACKER_NAS_USERNAME"],
-                               password=os.environ["PACKER_NAS_PASSWORD"])
-    return smbclient
+    return nas_config.session()
 
 
 def candidate_samples(w: dict, limit: int = 8):
@@ -92,7 +88,7 @@ def candidate_samples(w: dict, limit: int = 8):
                   and (not NEUTRAL_ONLY or neutral_payload(s["name"]))]
         return [(s["remote"], s["name"]) for s in usable[:limit]]
     smb = _session()
-    base = f"//10.100.99.29/samples/benign_packed/{w['nas_dir']}/{w['testcase']}"
+    base = nas_config.root(f"benign_packed/{w['nas_dir']}/{w['testcase']}")
     cand = []
     for e in smb.scandir(base):
         if e.name.lower().endswith(".exe"):
@@ -105,37 +101,27 @@ def candidate_samples(w: dict, limit: int = 8):
 
 
 LOCAL_MIRROR = os.environ.get("LABEL_LOCAL_MIRROR")
-NAS_ROOT = "//10.100.99.29/samples/benign_packed/"
+NAS_DIR = "benign_packed/"
+
+
+def _mirrored(remote: str) -> Path | None:
+    relative = nas_config.relative(remote)
+    if not LOCAL_MIRROR or not relative.startswith(NAS_DIR):
+        return None
+    return Path(LOCAL_MIRROR) / relative[len(NAS_DIR):]
 
 
 def _truncated_payload(remote: str) -> bool:
-    if not (LOCAL_MIRROR and remote.startswith(NAS_ROOT)):
+    local = _mirrored(remote)
+    if local is None:
         return False
-    local = Path(LOCAL_MIRROR) / remote[len(NAS_ROOT):]
-    try:
-        size = local.stat().st_size
-        with local.open("rb") as handle:
-            head = handle.read(65536)
-        pe = int.from_bytes(head[0x3C:0x40], "little")
-        if head[:2] != b"MZ" or head[pe:pe + 4] != b"PE\0\0":
-            return False
-        sections = int.from_bytes(head[pe + 6:pe + 8], "little")
-        table = pe + 24 + int.from_bytes(head[pe + 20:pe + 22], "little")
-        needed = 0
-        for index in range(sections):
-            entry = table + 40 * index
-            raw_size = int.from_bytes(head[entry + 16:entry + 20], "little")
-            raw_pointer = int.from_bytes(head[entry + 20:entry + 24], "little")
-            if raw_size:
-                needed = max(needed, raw_pointer + raw_size)
-    except (OSError, ValueError):
-        return False
-    return needed > size
+    return pe_launchability(local)[1] in (
+        "truncated_image", "section_size_overflow", "header_cut_off", "section_table_cut_off")
 
 
 def fetch(remote: str, dest: Path) -> str:
-    if LOCAL_MIRROR and remote.startswith(NAS_ROOT):
-        local = Path(LOCAL_MIRROR) / remote[len(NAS_ROOT):]
+    local = _mirrored(remote)
+    if local is not None:
         if local.is_file():
             data = local.read_bytes()
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -146,7 +132,7 @@ def fetch(remote: str, dest: Path) -> str:
         try:
             with SMB_LOCK:
                 smb = _session()
-                with smb.open_file(remote, mode="rb") as sf:
+                with smb.open_file(nas_config.relocate(remote), mode="rb") as sf:
                     data = sf.read()
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(data)
@@ -454,8 +440,6 @@ def label_condition_vmarm(w: dict) -> None:
             sh(["git", "commit", "-q", "-m",
                 f"VM arm: {tag} -> {result['vm_arm_outcome']} "
                 f"({result['vm_arm_type'] or 'no Type'})"])
-            sh(["git", "push", "origin", "feature/empirical-type-backend"],
-               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     rd = REPO / f"{RUNS_ROOT}/{tag}"
     traces = sorted(rd.glob("*/trace.jsonl"))
     keep = {traces[0]} if traces and not result["vm_arm_type"] else set()
@@ -556,8 +540,6 @@ def label_condition(w: dict) -> None:
             sh(["git", "add", f"empirical_results/qemu_runtime/configs/{tag}.json"])
             sh(["git", "commit", "-q", "-m",
                 f"Empirical label: {tag} -> {label} ({w['testcase']})"])
-            sh(["git", "push", "origin", "feature/empirical-type-backend"],
-               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     rd = REPO / f"{RUNS_ROOT}/{tag}"
     traces = sorted(rd.glob("*/trace.jsonl"))
     keep = set()

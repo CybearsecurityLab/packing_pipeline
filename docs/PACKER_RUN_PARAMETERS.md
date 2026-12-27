@@ -128,6 +128,11 @@ packer behaving differently, so payload B needs rerunning with
 `LABEL_DELETE_TRACE=0` and `LABEL_PLUGIN_ARGS=file_io_payload=256` to read what it
 prints before that label is relied on.
 
+Update 2026-12: payload B (`5e519e816087…`) was a bad file. It is named Audacity but
+holds `basename`, packed into the wrong image size, so it crashed. Those runs are not
+evidence. The current 1.2 label comes from the later 30B runs of `comm` and `cksum`;
+see `PACKER_RELABEL_2026-11.md`.
+
 One `hyperion 1.2` payload-A rep ran correctly (102,393,198 exec, eligible, clean
 termination) but produced no classification, and `run_condition_matrix.py` deleted
 its trace anyway — the classifier is invoked with `check=False`, so a failure on a

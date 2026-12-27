@@ -1,7 +1,7 @@
 #!/bin/sh
 cd /home/resbears/projects/corpus
 set -a; . ./.env; set +a
-export CORPUS_RUNLOCK=/tmp/corpus_qemu_runlock_vmprobe MALWARE_WORKLIST=/data/ember_probe_vm/worklist.jsonl \
+export CORPUS_RUNLOCK=$HOME/.local/state/corpus/qemu_runlock_vmprobe MALWARE_WORKLIST=/data/ember_probe_vm/worklist.jsonl \
   MALWARE_VERDICTS=/data/ember_probe_vm/verdicts MALWARE_LOCAL_MIRROR=/data/ember2024/binaries \
   MALWARE_SCRATCH=/data/ember_probe_vm/scratch MALWARE_RUNAS= MALWARE_ARM=vmarm \
   MALWARE_CERTIFIED_VERDICTS=/data/ember_probe/verdicts \

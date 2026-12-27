@@ -6,7 +6,6 @@ still valid."""
 from __future__ import annotations
 
 import json
-import os
 import pathlib
 import shutil
 import sys
@@ -14,6 +13,8 @@ import sys
 import yaml
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO))
+from empirical_types import nas_config  # noqa: E402
 DRY = "--apply" not in sys.argv
 
 
@@ -99,14 +100,8 @@ def main() -> int:
         print(f"revalidated {p}: OK, residual simpledpack entries={len(left)}")
 
     print("\n=== NAS ===")
-    for line in (REPO / ".env").read_text().splitlines():
-        if line.startswith("PACKER_NAS_"):
-            k, _, v = line.partition("=")
-            os.environ[k.strip()] = v.strip()
-    import smbclient
-    smbclient.ClientConfig(username=os.environ["PACKER_NAS_USERNAME"],
-                           password=os.environ["PACKER_NAS_PASSWORD"])
-    base = "//10.100.99.29/samples/benign_packed"
+    smbclient = nas_config.session()
+    base = nas_config.root("benign_packed")
     for e in smbclient.scandir(base):
         if "simpledpack" not in e.name.lower():
             continue

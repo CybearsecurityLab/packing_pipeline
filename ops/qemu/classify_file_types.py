@@ -23,22 +23,23 @@ import csv
 import hashlib
 import io
 import json
-import os
 import pathlib
 import struct
+import sys
 import threading
 import time
 import zipfile
 
-import pyzipper
 from concurrent.futures import (ProcessPoolExecutor, ThreadPoolExecutor,
                                 as_completed)
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO))
+from empirical_types import nas_config  # noqa: E402
 MANIFEST = REPO / "empirical_results/malware/manifest.csv"
 CACHE = REPO / "empirical_results/malware/file_types.jsonl"
 OUT = REPO / "empirical_results/malware/manifest_with_filetypes.csv"
-NAS_DIR = "//10.100.99.29/samples/flat_zip_malware"
+NAS_DIR = "flat_zip_malware"
 # A local mirror of the same archives (ops/qemu/mirror_malware_local.py).  Reading
 # from disk instead of SMB turns a ~3 h pass into minutes and stops competing with
 # the typing campaign for the NAS link.  Falls back to the NAS per-file when a
@@ -63,14 +64,7 @@ def smb():
         return smbclient
     with _SESSION_LOCK:
         if not _REGISTERED:
-            for line in (REPO / ".env").read_text().splitlines():
-                if line.startswith("PACKER_NAS_"):
-                    k, _, v = line.partition("=")
-                    os.environ.setdefault(k.strip(), v.strip())
-            smbclient.register_session(
-                "10.100.99.29", username=os.environ["PACKER_NAS_USERNAME"],
-                password=os.environ["PACKER_NAS_PASSWORD"],
-                connection_timeout=60)
+            nas_config.session(connection_timeout=60)
             _REGISTERED = True
     return smbclient
 
@@ -155,7 +149,7 @@ def inspect(row: dict) -> dict:
             break
         try:
             s = smb()
-            with s.open_file(f"{NAS_DIR}/{row['zip_file']}", mode="rb") as fh:
+            with s.open_file(nas_config.root(f"{NAS_DIR}/{row['zip_file']}"), mode="rb") as fh:
                 blob = fh.read()
             break
         except Exception as exc:
@@ -167,6 +161,7 @@ def inspect(row: dict) -> dict:
     # 80% of these archives are WinZip AES (compress_type 99), which the stdlib
     # cannot read at all -- it raises NotImplementedError, not a bad-password error.
     # pyzipper handles AES and ZipCrypto both, so it is the only reader used.
+    import pyzipper
     try:
         with pyzipper.AESZipFile(io.BytesIO(blob)) as zf:
             members = [i for i in zf.infolist() if not i.is_dir()]

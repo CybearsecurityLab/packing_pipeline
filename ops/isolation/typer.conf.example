@@ -1,0 +1,18 @@
+# Settings of one typer VM. Copy to /etc/corpus-typer.conf, fill in, then: sudo ops/isolation/setup.sh
+OPERATOR=resbears
+
+# Network of the VM. VLAN empty: untagged. MAC empty: the only network card.
+ADDRESS=192.0.2.10/24
+GATEWAY=192.0.2.1
+RESOLVER=192.0.2.53
+VLAN=30
+VLAN_PROTOCOL=802.1ad
+MTU=1496
+MAC=
+
+# Only this network can reach SSH. Nothing else goes in or out, DNS included.
+ADMIN_NET=198.51.100.0/24
+
+# Hard limits per run, for 128 GB RAM and 16 guests.
+GUEST_MEMORY_GB=9
+TOOL_MEMORY_GB=12

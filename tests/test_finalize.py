@@ -133,7 +133,7 @@ class FinalizeTests(unittest.TestCase):
             conditions = finalize_labels(
                 plan, root / "runs", 3, 2, root / "out.json", root / "out.yaml"
             )
-            self.assertIsNone(conditions[0]["label_status"])
+            self.assertEqual(conditions[0]["label_status"], "empirical_max_observed_complexity")
             self.assertEqual(conditions[0]["original_mapped_distinct_samples"], 0)
             self.assertEqual(conditions[0]["exact_trace_resolved_runs"], 6)
             for repetition in range(1, 4):
@@ -155,7 +155,7 @@ class FinalizeTests(unittest.TestCase):
             conditions = finalize_labels(
                 plan, root / "runs", 3, 2, root / "out.json", root / "out.yaml"
             )
-            self.assertIsNone(conditions[0]["label_status"])
+            self.assertEqual(conditions[0]["label_status"], "empirical_max_observed_complexity")
             self.assertEqual(conditions[0]["exact_trace_resolved_runs"], 8)
 
     def test_does_not_copy_labels_across_configurations(self):
@@ -241,7 +241,7 @@ class FinalizeTests(unittest.TestCase):
                 plan, root / "runs", 3, 2, root / "out.json", root / "out.yaml"
             )
             self.assertEqual(conditions[0]["exact_trace_resolved_runs"], 6)
-            self.assertIsNone(conditions[0]["label_status"])
+            self.assertEqual(conditions[0]["label_status"], "empirical_max_observed_complexity")
 
     def test_duplicate_repetition_does_not_satisfy_independent_run_gate(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -288,7 +288,7 @@ class FinalizeTests(unittest.TestCase):
                 plan, root / "runs", 3, 2, root / "out.json", root / "out.yaml"
             )
             self.assertEqual(conditions[0]["exact_trace_resolved_runs"], 6)
-            self.assertIsNone(conditions[0]["label_status"])
+            self.assertEqual(conditions[0]["label_status"], "empirical_max_observed_complexity")
 
 
 if __name__ == "__main__":

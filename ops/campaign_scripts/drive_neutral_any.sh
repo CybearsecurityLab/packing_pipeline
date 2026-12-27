@@ -15,7 +15,7 @@ run_tier() {
       LABEL_TRACE_ARGS="--deterministic --guest-completion --no-start-seconds 1800 --insn-budget $budget --guest-insn-budget 1000000000000 --trace-tap" \
       LABEL_HOST_TIMEOUT=86400 LABEL_CONDITIONS=2 LABEL_JOBS=6 LABEL_ONLY=$only \
       LABEL_DONE_DIR=empirical_results/full_matrix_$name LABEL_RUNS_ROOT=empirical_results/qemu_runtime/runs_$name \
-      LABEL_SUDO_PW=resbears
+      LABEL_SUDO_PW="${LABEL_SUDO_PW:?set LABEL_SUDO_PW in the environment}"
     uv run python ops/qemu/label_all.py >> /data/packer_runs_$name/campaign.log 2>&1
   )
 }

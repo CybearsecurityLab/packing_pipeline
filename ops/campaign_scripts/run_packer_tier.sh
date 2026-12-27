@@ -8,7 +8,7 @@ ln -sfn /data/packer_runs_$TIER empirical_results/qemu_runtime/runs_$TIER
 export LABEL_TRACE_ARGS="--deterministic --guest-completion --no-start-seconds 1800 --insn-budget $BUDGET --guest-insn-budget 200000000000"
 export LABEL_HOST_TIMEOUT=43200 LABEL_ONLY=$ONLY LABEL_CONDITIONS=3 LABEL_JOBS=6 \
   LABEL_DONE_DIR=empirical_results/full_matrix_$TIER LABEL_RUNS_ROOT=empirical_results/qemu_runtime/runs_$TIER \
-  LABEL_SUDO_PW=resbears
+  LABEL_SUDO_PW="${LABEL_SUDO_PW:?set LABEL_SUDO_PW in the environment}"
 echo "$(date -Is) tier $TIER budget $BUDGET start: $ONLY"
 uv run python ops/qemu/label_all.py
 echo "$(date -Is) tier $TIER exited rc=$?"
