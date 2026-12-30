@@ -12,7 +12,7 @@ from utils import benign_source_downloader as dl
 
 def _pe(machine: int, payload: bytes) -> bytes:
     return (b"MZ" + b"\0" * 0x3A + struct.pack("<I", 0x40) + b"PE\0\0"
-            + struct.pack("<H", machine) + payload)
+            + struct.pack("<HHIIIHH", machine, 1, 0, 0, 0, 0, 0) + b"\0" * 40 + payload)
 
 
 def _download(monkeypatch, tmp_path, manifest, app_id, files):
