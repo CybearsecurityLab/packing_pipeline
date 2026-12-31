@@ -89,7 +89,7 @@ class AsmGuard(BaseGUI):
     DIRECT = True
     # Starts and works slowly while many window packers share one Windows session.
     LONG_TIMEOUT = 900
-    EXTRA_LONG_TIMEOUT = max(1800, BaseGUI.EXTRA_LONG_TIMEOUT)  # goes on for as long as its UPX is running
+    EXTRA_LONG_TIMEOUT = max(1800, BaseGUI.EXTRA_LONG_TIMEOUT)  # also ends its UPX: a file that is not packed by then counts as failed
     NO_COMPRESSOR_LIMIT = 600  # its log says "compression" but no UPX runs any more
 
     def __init__(self, yaml_path, main_dir):
@@ -554,7 +554,7 @@ class AsmGuard(BaseGUI):
         return next((line.strip() for line in reversed(self._log_text().splitlines()) if line.strip()), "")
 
     def _compressor_runs(self):
-        """Its last step is a renamed UPX (asmg-compiler.dll, --ultra-brute), a process of its own that needs hours for a large file."""
+        """Its last step is a renamed UPX (asmg-compiler.dll, --ultra-brute), a process of its own that can need hours for a large file."""
         return any(parent == self.process.pid and name.lower().startswith("asmg-compiler") for parent, name in _processes())
 
     def wait_for_protection_complete(self, input_file_path, check_interval=15):
@@ -586,7 +586,7 @@ class AsmGuard(BaseGUI):
         time.sleep(10)
 
         compressing = start_time
-        while time.time() - start_time < timeout or self._compressor_runs():
+        while time.time() - start_time < timeout:
             elapsed = int(time.time() - start_time)
 
             if protected_path.exists():
